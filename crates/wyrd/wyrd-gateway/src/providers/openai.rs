@@ -7,7 +7,7 @@ use skald_spec::ProviderName;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAuth};
 
 use super::Connection;
-use crate::adapter::Wire;
+use crate::protocols::Wire;
 
 /// A deployment served by `OpenAI` itself.
 #[derive(Debug, PartialEq, Eq)]

@@ -416,8 +416,8 @@ Observe zero traffic to excluded targets.
 
 **Agreed first journey.** An application uses the stock OpenAI client to call
 an authorized Anthropic deployment with a function tool, an output limit
-and `stream=true`. Today the [Anthropic](../../../crates/wyrd/wyrd-gateway/src/adapter/anthropic.rs)
-and [Google](../../../crates/wyrd/wyrd-gateway/src/adapter/google.rs)
+and `stream=true`. Today the [Anthropic](../../../crates/wyrd/wyrd-gateway/src/protocols/anthropic/mod.rs)
+and [Google](../../../crates/wyrd/wyrd-gateway/src/protocols/google/mod.rs)
 Chat translators reject tools while streaming. Ordinary streaming and
 non-streamed tools tested separately cannot establish this capability.
 

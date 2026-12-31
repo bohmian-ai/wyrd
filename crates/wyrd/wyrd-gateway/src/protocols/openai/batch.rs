@@ -123,6 +123,11 @@ impl BatchInput {
     /// Each line is written straight into a file buffer reserved from the
     /// lines' length hints with its body's model applied as it serializes, so
     /// no line is copied or encoded twice.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a line does not serialize, which [`Self::parse`] rules out:
+    /// every line is a decoded JSON value, and writing to memory cannot fail.
     fn native(&self, native: &str) -> Vec<u8> {
         let hint = self
             .lines
@@ -192,6 +197,11 @@ pub enum BatchAction {
 impl BatchAction {
     /// Skald route of the action and, for an upload, its input file rewritten
     /// to the `native` model.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an upload's line does not serialize, which
+    /// [`BatchInput::parse`] rules out.
     pub(crate) fn route(&self, native: &str) -> (OpenAiBatchRoute, Option<UploadFile>) {
         match self {
             Self::UploadFile { filename, input } => (

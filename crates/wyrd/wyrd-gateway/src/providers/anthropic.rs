@@ -6,7 +6,7 @@ use skald_spec::ProviderName;
 use wyrd_spec::gateway::ProviderAuth;
 
 use super::Connection;
-use crate::adapter::Wire;
+use crate::protocols::Wire;
 
 /// A deployment served by Anthropic.
 #[derive(Debug, PartialEq, Eq)]

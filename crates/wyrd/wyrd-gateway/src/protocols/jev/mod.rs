@@ -20,7 +20,9 @@ use skald_spec::wire::openai_chat::{
     OpenAiContentPartView, OpenAiMessageContent, OpenAiMessageContentView, OpenAiUsage,
 };
 
-use super::{TokenCounts, UnsupportedRequest, typed};
+use super::UnsupportedRequest;
+use super::openai::chat;
+use super::usage::{TokenCounts, typed};
 use crate::request::RequestJson;
 
 /// Jev request carried in a chat message's text: the typed request without
@@ -47,7 +49,7 @@ fn not_jev(error: serde_json::Error) -> UnsupportedRequest {
 /// Returns [`UnsupportedRequest`] naming `body` when it is not a Jev request
 /// (unknown members or question forms included), or the member that breaks a
 /// documented Jev bound.
-pub(super) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRequest> {
+pub(crate) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRequest> {
     let mut request = body.view::<JevRequestView>().map_err(not_jev)?;
     request.model = model;
     request
@@ -61,7 +63,7 @@ pub(super) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRe
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming `body` when it does not decode.
-pub(super) fn request(body: &RequestJson, model: &str) -> Result<JevRequest, UnsupportedRequest> {
+pub(crate) fn request(body: &RequestJson, model: &str) -> Result<JevRequest, UnsupportedRequest> {
     let mut request = body.view::<JevRequest>().map_err(not_jev)?;
     model.clone_into(&mut request.model);
     Ok(request)
@@ -82,7 +84,7 @@ pub(super) fn request(body: &RequestJson, model: &str) -> Result<JevRequest, Uns
 /// Returns [`UnsupportedRequest`] naming `stream` for a streaming call, or
 /// `messages` when the last user message holds no text that decodes as
 /// `{state, questions}` (a `model` member there included).
-pub(super) fn chat_questions(
+pub(crate) fn chat_questions(
     chat: &OpenAiChatRequestView<'_>,
 ) -> Result<ChatQuestions, UnsupportedRequest> {
     if chat.stream == Some(true) {
@@ -113,7 +115,7 @@ pub(super) fn chat_questions(
 
 /// The Jev request for `model` carrying `questions` that
 /// [`chat_questions`] read from a Chat Completions body.
-pub(super) fn chat_request(questions: ChatQuestions, model: &str) -> JevRequest {
+pub(crate) fn chat_request(questions: ChatQuestions, model: &str) -> JevRequest {
     JevRequest {
         model: model.to_owned(),
         state: questions.state,
@@ -144,7 +146,7 @@ fn text<'a>(content: &OpenAiMessageContentView<'a>) -> Option<Cow<'a, str>> {
 /// `prompt_tokens` and `completion_tokens` and stays absent when Jev omits
 /// it. Returns `None` when the answer does not serialize or its token total
 /// overflows.
-pub(super) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChatResponse> {
+pub(crate) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChatResponse> {
     let content = serde_json::to_string(answer).ok()?;
     let usage = match &answer.usage {
         Some(usage) => Some(OpenAiUsage {
@@ -159,7 +161,7 @@ pub(super) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChat
     Some(OpenAiChatResponse {
         id: id.to_owned(),
         object: "chat.completion".to_owned(),
-        created: super::now(),
+        created: chat::now(),
         model: answer.model.clone(),
         choices: vec![OpenAiChatChoice {
             index: 0,
@@ -178,10 +180,18 @@ pub(super) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChat
 }
 
 /// Token totals of a Jev usage `object`, or `None` when it does not decode.
-pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     typed::<JevUsage>(object).map(|(usage, json)| TokenCounts {
         input: usage.input_tokens,
         output: Some(usage.output_tokens),
         json,
     })
 }
+
+/// The provider's message in a Jev error `body`, if it carries one.
+pub(crate) fn refusal_message(body: &Value) -> Option<&str> {
+    body.pointer("/error/message")?.as_str()
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -24,8 +24,8 @@ use skald_spec::ProviderName;
 use url::Url;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderDeployment};
 
-use crate::adapter::{IngressDialect, Wire};
 use crate::credential::ProviderSecret;
+use crate::protocols::{IngressDialect, Wire};
 
 use anthropic::Anthropic;
 use compatible::Compatible;

@@ -1,207 +1,54 @@
-//! Provider protocol adapters for one attempt.
+//! Shared entry points of one provider attempt.
 //!
-//! [`prepare`] turns a caller body into the request a deployment's adapter
-//! speaks. A body already in the deployment's dialect passes through with only
-//! its model rewritten to the native identifier; `OpenAI` Chat Completions
-//! ingress translates to Anthropic Messages or Google `GenerateContent` through
-//! typed Skald wire structs. Anything the target cannot represent faithfully
-//! is rejected before dispatch rather than dropped. Jev speaks only its own
-//! `systemone` question protocol, carried as typed Skald [`JevRequest`] and
-//! answers; Chat Completions reach it only as a pass-through of that typed
-//! request in the last user message. [`complete`] maps the provider's answer back to the ingress
-//! dialect and extracts usage; streamed answers relay through
-//! [`stream::relay`].
+//! [`check`] judges whether a deployment can represent a caller body,
+//! [`prepare`] builds the request it sends, and [`complete`] maps the answer
+//! back to the ingress dialect with its usage. [`HttpProviderDispatch`] sends
+//! the prepared request, and streamed answers relay through [`stream::relay`].
 //!
-//! Each translated protocol's module owns its checks, request, reply, stream
-//! events, errors and usage, and never reads a peer's; this module checks the
-//! native Embeddings and Decisions bodies that only pass through. A deployment
-//! reaches a protocol through its provider binding, whose
-//! [`Provider::protocol`](crate::providers::Provider::protocol) picks the
-//! [`Wire`] each operation speaks; [`check`] then picks the request form from
-//! that protocol and the ingress dialect. A rule only one provider needs
-//! belongs in its binding, which this module consults; the shared protocol
-//! module and its other providers stay unchanged. A stream reads its protocol
-//! from [`Wire`] alone, but [`complete`] picks a typed buffered reply's
-//! conversion from the [`ProviderResponse`] variant, so providers sharing that
-//! variant differ there only once its arm also matches the distinguished wire.
+//! A body already in the deployment's dialect passes through with only its
+//! model rewritten to the native identifier. `OpenAI` Chat Completions
+//! translates to Anthropic Messages or Google `GenerateContent`, or carries a
+//! typed Jev request in its last user message. Anything the target cannot
+//! represent faithfully is rejected before dispatch rather than dropped.
+//!
+//! Nothing here reads a wire format: [`crate::protocols`] owns every check
+//! and conversion. A deployment reaches a protocol through its provider
+//! binding, whose [`Provider::protocol`](crate::providers::Provider::protocol)
+//! picks the [`Wire`] each operation speaks; [`check`] then picks the request
+//! form from that protocol and the ingress dialect. A rule only one provider
+//! needs belongs in its binding, which this module consults; the shared
+//! protocol module and its other providers stay unchanged. A stream reads its
+//! protocol from [`Wire`] alone, but [`complete`] picks a typed buffered
+//! reply's conversion from the [`ProviderResponse`] variant, so providers
+//! sharing that variant differ there only once its arm also matches the
+//! distinguished wire.
 
-mod anthropic;
-mod batch;
-mod google;
 mod http;
-mod jev;
-mod media;
-mod openai;
 mod stream;
-
-use std::borrow::Cow;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::Serialize;
-use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
-};
+use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
-use serde_json::{Map, Value, json};
 use skald_providers::RequestBody;
 use skald_spec::ProviderResponse;
 use skald_spec::wire::anthropic_messages::AnthropicMessagesRequest;
-use skald_spec::wire::borrowed::IgnoredObject;
-use skald_spec::wire::google_decisions::{GoogleDecisionsRequestView, GoogleDecisionsUsage};
 use skald_spec::wire::google_generate::GoogleGenerateContentRequest;
 use skald_spec::wire::jev::JevRequest;
-use skald_spec::wire::openai_chat::{
-    OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest, OpenAiChatRequestView,
-    OpenAiChatResponse, OpenAiChatStreamChunk, OpenAiChatToolChoiceView, OpenAiContentPart,
-    OpenAiContentPartView, OpenAiImageUrlView, OpenAiMessageContent, OpenAiMessageContentView,
-    OpenAiStop, OpenAiStreamOptionsView, OpenAiToolCall, OpenAiToolCallView, OpenAiToolView,
-    OpenAiUsage,
-};
-use skald_spec::wire::openai_embeddings::{OpenAiEmbeddingsInputView, OpenAiEmbeddingsRequestView};
-use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::{GatewayCallOutcome, GatewayOperation, GatewayUsageAmount};
+use skald_spec::wire::openai_chat::OpenAiChatResponse;
+use wyrd_spec::gateway::GatewayOperation;
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
 use crate::engine::{AttemptUsage, JsonAnswer};
+use crate::protocols::openai::chat;
+use crate::protocols::openai::media::{self, MediaRequest};
+use crate::protocols::usage::{counted, usage, usage_member};
+use crate::protocols::{IngressDialect, UnsupportedRequest, Wire, anthropic, google, jev, openai};
 use crate::request::RequestJson;
 use crate::snapshot::PreparedDeployment;
-use stream::ChatChunks;
 
-pub use anthropic::anthropic_error_body;
-pub use batch::{BATCH_ENDPOINTS, BatchAction, BatchInput};
-pub use google::google_error_body;
 pub use http::HttpProviderDispatch;
-pub use media::MediaRequest;
-pub use openai::openai_error_body;
-
-/// Protocol of the request body a caller submitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngressDialect {
-    /// OpenAI-compatible routes: Chat Completions, Responses, and Embeddings.
-    OpenAi,
-    /// Native Anthropic Messages produced by Skald.
-    AnthropicMessages,
-    /// Native Gemini `GenerateContent` produced by Skald.
-    GeminiGenerateContent,
-    /// Native Vertex `GenerateContent` produced by Skald.
-    VertexGenerateContent,
-    /// Native Jev `systemone` questions.
-    Jev,
-    /// Native Gemini Decisions questions.
-    GeminiDecisions,
-}
-
-/// A requested operation or feature the selected deployment cannot represent.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{field}: {reason}")]
-pub struct UnsupportedRequest {
-    /// Request path of the unsupported member, such as `messages[2].name`.
-    pub field: String,
-    /// Stable human-readable reason.
-    pub reason: String,
-}
-
-impl UnsupportedRequest {
-    /// Builds the rejection of `field`.
-    pub(crate) fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self {
-            field: field.into(),
-            reason: reason.into(),
-        }
-    }
-}
-
-/// Upstream protocol family of a deployment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wire {
-    /// `OpenAI` routes other than Responses, built-in or compatible.
-    OpenAi,
-    /// `OpenAI` Responses, whose stream events differ from Chat Completions.
-    OpenAiResponses,
-    /// Anthropic Messages.
-    Anthropic,
-    /// Google `GenerateContent` on Gemini or Vertex.
-    Google,
-    /// Jev `systemone`.
-    Jev,
-    /// Gemini Decisions, which never streams.
-    GoogleDecisions,
-}
-
-impl Wire {
-    /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
-    /// ends its stream with, or `None` when it is not the terminator. Jev and
-    /// Decisions never stream.
-    fn terminal(self, data: &str, event: Option<&Value>) -> Option<GatewayCallOutcome> {
-        match self {
-            Self::OpenAi => openai::chat_terminal(data),
-            Self::OpenAiResponses => openai::responses_terminal(event?),
-            Self::Anthropic => anthropic::terminal(event?),
-            Self::Google => google::terminal(event?),
-            Self::Jev | Self::GoogleDecisions => None,
-        }
-    }
-
-    /// Whether one stream `event` carries answer content; role-only,
-    /// usage-only, and lifecycle events carry none.
-    fn has_content(self, event: &Value) -> bool {
-        match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::has_content(event),
-            Self::Anthropic => anthropic::has_content(event),
-            Self::Google => google::has_content(event),
-            Self::Jev | Self::GoogleDecisions => false,
-        }
-    }
-
-    /// The usage object one stream `event` carries, if any.
-    fn event_usage(self, event: &Value) -> Option<&Value> {
-        match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::event_usage(event),
-            Self::Anthropic => anthropic::event_usage(event),
-            Self::Google => google::event_usage(event),
-            Self::Jev | Self::GoogleDecisions => None,
-        }
-    }
-
-    /// Chat completion chunks of one stream `event`, built on `chat`, or
-    /// `None` when it has no chat representation or the protocol has no
-    /// translated stream.
-    fn chat_chunks(
-        self,
-        chat: &mut ChatChunks,
-        event: Value,
-    ) -> Option<Vec<OpenAiChatStreamChunk>> {
-        match self {
-            Self::Anthropic => anthropic::chunks(chat, event),
-            Self::Google => google::chunks(chat, event),
-            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
-        }
-    }
-
-    /// Chat completion usage of a translated stream's merged usage `object`,
-    /// or `None` when it does not decode or its totals overflow.
-    fn chat_usage(self, object: &Value) -> Option<OpenAiUsage> {
-        match self {
-            Self::Anthropic => anthropic::stream_usage(object),
-            Self::Google => google::stream_usage(object),
-            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
-        }
-    }
-
-    /// Terminal frame reporting `error` as `message` to a caller speaking this
-    /// protocol, or `None` when the protocol has no in-band error or never
-    /// streams.
-    fn error_frame(self, error: &WyrdError, message: &str) -> Option<Vec<u8>> {
-        match self {
-            Self::OpenAi => Some(openai::chat_error_frame(error, message)),
-            Self::OpenAiResponses => Some(openai::responses_error_frame(error, message)),
-            Self::Anthropic => Some(anthropic::error_frame(error, message)),
-            Self::Google | Self::Jev | Self::GoogleDecisions => None,
-        }
-    }
-}
 
 /// Request ready for one deployment.
 ///
@@ -233,9 +80,9 @@ pub(crate) enum Prepared<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct NativeBody<'a> {
     /// The caller's object body, shared by every attempt of the call.
-    body: &'a RequestJson,
+    pub(crate) body: &'a RequestJson,
     /// The deployment's native model, when the dialect carries it in the body.
-    model: Option<&'a str>,
+    pub(crate) model: Option<&'a str>,
 }
 
 impl NativeBody<'_> {
@@ -319,22 +166,18 @@ pub(crate) fn check<'a>(
 ) -> Result<Target<'a>, UnsupportedRequest> {
     let model = model.as_str();
     media::validate(operation, media, body)?;
-    let chat = operation == GatewayOperation::ChatCompletions;
     if stream && !operation.streams() {
         return Err(UnsupportedRequest::new(
             "stream",
             format!("{operation:?} does not stream"),
         ));
     }
-    // Google dialects carry streaming in the method, not the body.
-    if matches!(
-        ingress,
-        IngressDialect::OpenAi | IngressDialect::AnthropicMessages
-    ) && body
-        .member("stream")
-        .and_then(|member| member.as_bool())
-        .unwrap_or(false)
-        != stream
+    if ingress.streams_in_body()
+        && body
+            .member("stream")
+            .and_then(|member| member.as_bool())
+            .unwrap_or(false)
+            != stream
     {
         return Err(UnsupportedRequest::new(
             "stream",
@@ -348,33 +191,32 @@ pub(crate) fn check<'a>(
         .then(|| provider.protocol(operation));
     match (wire, ingress) {
         (Some(Wire::OpenAi | Wire::OpenAiResponses), IngressDialect::OpenAi) => {
-            if operation == GatewayOperation::Embeddings {
-                embeddings(body)?;
-            }
-            // A batch body carries no model; its input file names the model.
-            let model = (operation != GatewayOperation::Batches).then_some(model);
+            openai::check(operation, body)?;
+            let model = openai::carries_model(operation).then_some(model);
             Ok(Target::Native(native(body, model)?))
         }
         (Some(Wire::Jev), IngressDialect::Jev) if operation == GatewayOperation::SystemOne => {
             jev::check(body, model)?;
             Ok(Target::Jev)
         }
-        (Some(Wire::Jev), IngressDialect::OpenAi) if chat => {
-            Ok(Target::JevChat(jev::chat_questions(&chat_view(body)?)?))
+        (Some(Wire::Jev), IngressDialect::OpenAi)
+            if operation == GatewayOperation::ChatCompletions =>
+        {
+            Ok(Target::JevChat(jev::chat_questions(&chat::view(body)?)?))
         }
         (Some(Wire::GoogleDecisions), IngressDialect::GeminiDecisions) => {
-            decisions(body, model)?;
+            google::decisions::check(body, model)?;
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Anthropic), IngressDialect::OpenAi) => {
-            anthropic::check(&chat_view(body)?)?;
+            anthropic::check(&chat::view(body)?)?;
             Ok(Target::Anthropic)
         }
         (Some(Wire::Anthropic), IngressDialect::AnthropicMessages) => {
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Google), IngressDialect::OpenAi) => {
-            google::check(&chat_view(body)?)?;
+            google::check(&chat::view(body)?)?;
             Ok(Target::Google)
         }
         (
@@ -421,10 +263,10 @@ pub(crate) fn prepare<'a>(
                 Prepared::Jev(Box::new(jev::chat_request(questions, model.as_str())))
             }
             Target::Anthropic => Prepared::Anthropic(Box::new(anthropic::request(
-                chat_request(body)?,
+                chat::request(body)?,
                 model.as_str(),
             ))),
-            Target::Google => Prepared::Google(Box::new(google::request(chat_request(body)?))),
+            Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?))),
         },
     )
 }
@@ -563,9 +405,9 @@ fn native_answer(
 /// only its status. Native
 /// answers keep the remaining provider body (non-JSON text becomes a JSON
 /// string); translated answers become the `OpenAI` error envelope carrying the
-/// provider's message.
+/// provider's message, read as the `translated` protocol it answered in.
 pub(crate) fn refusal(
-    translated: bool,
+    translated: Option<Wire>,
     status: u16,
     body: &str,
     credential: Option<&ProviderSecret>,
@@ -586,25 +428,24 @@ pub(crate) fn refusal(
         Some(value) => holds_encoded_secret(value, secret),
         None => encodes_secret(&body, secret),
     }) {
-        return openai_error_body(
+        return openai::openai_error_body(
             status,
             &format!("upstream provider answered HTTP {status}"),
             None,
             None,
         );
     }
-    if !translated {
+    let Some(wire) = translated else {
         return parsed.unwrap_or(Value::String(body));
-    }
+    };
     let message = parsed
         .as_ref()
-        .and_then(|value| value.pointer("/error/message"))
-        .and_then(Value::as_str)
+        .and_then(|value| wire.refusal_message(value))
         .map_or_else(
             || format!("upstream provider answered HTTP {status}"),
             str::to_owned,
         );
-    openai_error_body(status, &message, None, None)
+    openai::openai_error_body(status, &message, None, None)
 }
 
 /// Removes every exact occurrence of `secret` from the decoded strings and
@@ -699,25 +540,6 @@ fn unsupported_operation(
     )
 }
 
-/// Checks a native Decisions `body` on its borrowed projection, applying the
-/// documented Google bounds with the deployment's native `model`; the body
-/// itself then forwards natively, never decoded into an owned request.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming `body` when it is not a Decisions
-/// request (unknown members, generation options and tools included), or the
-/// member that breaks a documented bound.
-fn decisions(body: &RequestJson, model: &str) -> Result<(), UnsupportedRequest> {
-    let mut request = body.view::<GoogleDecisionsRequestView>().map_err(|error| {
-        UnsupportedRequest::new("body", format!("is not a valid Decisions request: {error}"))
-    })?;
-    request.model = model;
-    request
-        .validate()
-        .map_err(|error| UnsupportedRequest::new(error.field, error.reason))
-}
-
 /// Borrows a native body, applying `model` when the dialect carries it in the
 /// body.
 ///
@@ -734,658 +556,5 @@ fn native<'a>(
     Ok(NativeBody { body, model })
 }
 
-/// Largest number of inputs one embeddings request may carry: the `OpenAI`
-/// per-request maximum, so a compatible provider never receives a batch the
-/// protocol does not define.
-const MAX_EMBEDDING_INPUTS: usize = 2048;
-
-/// Validates an `OpenAI` embeddings body before it passes through unchanged.
-///
-/// The body decodes through the borrowed projection of the typed Skald
-/// request, so input is a string, a token array, or a batch of either, and no
-/// input text is copied; a batch keeps its order because the body
-/// is forwarded as submitted and the provider answers per index.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming `body` when it is not an embeddings
-/// request, `input` when it is empty, carries an empty item, or exceeds
-/// [`MAX_EMBEDDING_INPUTS`], `dimensions` when it is zero, and
-/// `encoding_format` for a format other than `float` or `base64`.
-fn embeddings(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-    let request = body
-        .view::<OpenAiEmbeddingsRequestView>()
-        .map_err(|error| {
-            UnsupportedRequest::new(
-                "body",
-                format!("is not a valid embeddings request: {error}"),
-            )
-        })?;
-    let (count, empty_item) = inputs(&request.input);
-    if count == 0 || empty_item {
-        return Err(UnsupportedRequest::new(
-            "input",
-            "must carry at least one non-empty item",
-        ));
-    }
-    if count > MAX_EMBEDDING_INPUTS {
-        return Err(UnsupportedRequest::new(
-            "input",
-            format!("must carry at most {MAX_EMBEDDING_INPUTS} items"),
-        ));
-    }
-    if request.dimensions == Some(0) {
-        return Err(UnsupportedRequest::new("dimensions", "must be positive"));
-    }
-    if request
-        .encoding_format
-        .is_some_and(|format| !matches!(format, "float" | "base64"))
-    {
-        return Err(UnsupportedRequest::new(
-            "encoding_format",
-            "must be float or base64",
-        ));
-    }
-    Ok(())
-}
-
-/// Counts the items of an embeddings `input` and reports whether any is empty.
-fn inputs(input: &OpenAiEmbeddingsInputView<'_>) -> (usize, bool) {
-    match input {
-        OpenAiEmbeddingsInputView::One(text) => (1, text.is_empty()),
-        OpenAiEmbeddingsInputView::Tokens(tokens) => (1, tokens.is_empty()),
-        OpenAiEmbeddingsInputView::Many(items) => {
-            (items.len(), items.iter().any(|item| item.is_empty()))
-        }
-        OpenAiEmbeddingsInputView::TokenBatches(items) => {
-            (items.len(), items.iter().any(Vec::is_empty))
-        }
-    }
-}
-
-/// True when a successful embeddings `answer` honors its `request`, read
-/// through the request's borrowed projection.
-///
-/// The answer must carry one item per input in input order (`data[i].index ==
-/// i`). Every vector must use the requested representation: an array of
-/// numbers when `encoding_format` is omitted or `float`, a base64 string when
-/// it is `base64`. A base64 vector must decode under the standard padded
-/// alphabet to a whole number of `f32` values. When `dimensions` was requested
-/// every vector must have exactly that many values. A provider silently
-/// ignoring any of these would weaken the request, so the attempt fails
-/// instead of returning the answer.
-pub(crate) fn faithful_embeddings(request: &RequestJson, answer: &str) -> bool {
-    let (Ok(request), Ok(answer)) = (
-        request.view::<OpenAiEmbeddingsRequestView>(),
-        serde_json::from_str::<Value>(answer),
-    ) else {
-        return false;
-    };
-    let (count, _) = inputs(&request.input);
-    let Some(data) = answer.get("data").and_then(Value::as_array) else {
-        return false;
-    };
-    let base64 = request.encoding_format == Some("base64");
-    data.len() == count
-        && data.iter().enumerate().all(|(position, item)| {
-            let ordered = item
-                .get("index")
-                .and_then(Value::as_u64)
-                .is_some_and(|index| usize::try_from(index).ok() == Some(position));
-            let length = match (base64, item.get("embedding")) {
-                (false, Some(Value::Array(vector))) => {
-                    vector.iter().all(Value::is_number).then_some(vector.len())
-                }
-                (true, Some(Value::String(encoded))) => base64_floats(encoded),
-                _ => None,
-            };
-            ordered
-                && length.is_some_and(|length| {
-                    request
-                        .dimensions
-                        .is_none_or(|dimensions| usize::try_from(dimensions).ok() == Some(length))
-                })
-        })
-}
-
-/// Number of little-endian `f32` values a standard padded base64 string
-/// decodes to, or `None` when it does not decode or its bytes are not a whole
-/// number of values.
-fn base64_floats(encoded: &str) -> Option<usize> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    bytes.len().is_multiple_of(4).then_some(bytes.len() / 4)
-}
-
-/// Rejects what a translated stream cannot represent faithfully: obfuscation
-/// padding and streamed tool calls.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming `stream_options.include_obfuscation`
-/// or `tools`.
-fn streamable(
-    adapter: &str,
-    stream: Option<bool>,
-    options: Option<&OpenAiStreamOptionsView<'_>>,
-    tools: bool,
-) -> Result<(), UnsupportedRequest> {
-    let streaming = stream == Some(true);
-    reject_present(
-        adapter,
-        &[
-            (
-                "stream_options.include_obfuscation",
-                options.is_some_and(|options| options.include_obfuscation == Some(true)),
-            ),
-            ("tools", streaming && tools),
-        ],
-    )
-}
-
-/// Decodes an `OpenAI` Chat Completions body through its borrowed
-/// projection, for checks that copy no request text.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming the decode failure.
-fn chat_view(body: &RequestJson) -> Result<OpenAiChatRequestView<'_>, UnsupportedRequest> {
-    body.view().map_err(not_chat)
-}
-
-/// Decodes a checked `OpenAI` Chat Completions body into its typed Skald
-/// form, for the target being built.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming the decode failure.
-fn chat_request(body: &RequestJson) -> Result<OpenAiChatRequest, UnsupportedRequest> {
-    body.view().map_err(not_chat)
-}
-
-/// The rejection of a body that is not a chat completion request.
-fn not_chat(error: serde_json::Error) -> UnsupportedRequest {
-    UnsupportedRequest::new(
-        "body",
-        format!("is not a valid chat completion request: {error}"),
-    )
-}
-
-/// Rejects every present member of `checks`, named by field.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for the first present field.
-fn reject_present(adapter: &str, checks: &[(&str, bool)]) -> Result<(), UnsupportedRequest> {
-    match checks.iter().find(|(_, present)| *present) {
-        Some((field, _)) => Err(UnsupportedRequest::new(
-            *field,
-            format!("is not supported by the {adapter} adapter"),
-        )),
-        None => Ok(()),
-    }
-}
-
-/// Rejects the first unknown pass-through member.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming the first key of `extra`.
-fn reject_extra(adapter: &str, extra: &IgnoredObject<'_>) -> Result<(), UnsupportedRequest> {
-    match &extra.first_key {
-        Some(key) => reject_present(adapter, &[(key, true)]),
-        None => Ok(()),
-    }
-}
-
-/// Whether `role` is that of a system or developer message.
-fn is_system(role: &str) -> bool {
-    matches!(role, "system" | "developer")
-}
-
-/// Checks the leading system and developer messages and returns the index of
-/// the first conversational message.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for a later system message, whose position
-/// no target can represent, or non-text system content.
-fn system_prefix(messages: &[OpenAiChatMessageView<'_>]) -> Result<usize, UnsupportedRequest> {
-    let offset = messages.iter().take_while(|m| is_system(m.role)).count();
-    if let Some(index) = messages.iter().skip(offset).position(|m| is_system(m.role)) {
-        return Err(UnsupportedRequest::new(
-            format!("messages[{}].role", index + offset),
-            "system messages must precede the conversation for this adapter",
-        ));
-    }
-    for (index, message) in messages[..offset].iter().enumerate() {
-        let field = format!("messages[{index}]");
-        plain_message(message, &field)?;
-        text_only(message.content.as_ref(), &field)?;
-    }
-    Ok(offset)
-}
-
-/// Joined text of the leading system and developer messages of checked
-/// `messages`, or `None`, and the index of the first conversational message.
-fn system_text(messages: &[OpenAiChatMessage]) -> (Option<String>, usize) {
-    let offset = messages.iter().take_while(|m| is_system(&m.role)).count();
-    let texts: Vec<String> = messages[..offset]
-        .iter()
-        .map(|message| text_content(message.content.as_ref()).unwrap_or_default())
-        .collect();
-    ((!texts.is_empty()).then(|| texts.join("\n\n")), offset)
-}
-
-/// Rejects message members no translated target represents.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for `name`, `refusal`, `audio`,
-/// annotations, `tool_calls` outside assistant messages, or `tool_call_id`
-/// outside tool messages.
-fn plain_message(
-    message: &OpenAiChatMessageView<'_>,
-    field: &str,
-) -> Result<(), UnsupportedRequest> {
-    let checks = [
-        ("name", message.name.is_some()),
-        ("refusal", message.refusal.is_some()),
-        ("audio", message.audio.is_some()),
-        ("annotations", !message.annotations.is_empty()),
-        (
-            "tool_calls",
-            message.role != "assistant" && message.tool_calls.is_some(),
-        ),
-        (
-            "tool_call_id",
-            message.role != "tool" && message.tool_call_id.is_some(),
-        ),
-    ];
-    match checks.iter().find(|(_, present)| *present) {
-        Some((member, _)) => Err(UnsupportedRequest::new(
-            format!("{field}.{member}"),
-            "is not supported for this message on a translated adapter",
-        )),
-        None => Ok(()),
-    }
-}
-
-/// Checks that content is text only and returns whether its text is
-/// non-empty, as [`text_content`] then yields it.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] when a content part is not text.
-fn text_only(
-    content: Option<&OpenAiMessageContentView<'_>>,
-    field: &str,
-) -> Result<bool, UnsupportedRequest> {
-    match content {
-        None => Ok(false),
-        Some(OpenAiMessageContentView::Text(text)) => Ok(!text.is_empty()),
-        Some(OpenAiMessageContentView::Parts(parts)) => {
-            let mut text = false;
-            for (index, part) in parts.iter().enumerate() {
-                match part {
-                    OpenAiContentPartView::Text { text: part } => text |= !part.is_empty(),
-                    _ => {
-                        return Err(UnsupportedRequest::new(
-                            format!("{field}.content[{index}]"),
-                            "only text content is supported for this message",
-                        ));
-                    }
-                }
-            }
-            Ok(text)
-        }
-    }
-}
-
-/// Text of checked text-only content, or `None` when absent or empty.
-fn text_content(content: Option<&OpenAiMessageContent>) -> Option<String> {
-    let text = match content {
-        None => String::new(),
-        Some(OpenAiMessageContent::Text(text)) => text.clone(),
-        Some(OpenAiMessageContent::Parts(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                OpenAiContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect(),
-    };
-    (!text.is_empty()).then_some(text)
-}
-
-/// Checks an image's detail hint and returns whether its URL is a base64
-/// `data:` URL, which [`data_url`] splits.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for a non-`auto` detail hint.
-fn image(image: &OpenAiImageUrlView<'_>, field: &str) -> Result<bool, UnsupportedRequest> {
-    if image.detail.is_some_and(|detail| detail != "auto") {
-        return Err(UnsupportedRequest::new(
-            format!("{field}.image_url.detail"),
-            "image detail is not supported by a translated adapter",
-        ));
-    }
-    Ok(data_url(image.url).is_some())
-}
-
-/// Splits a base64 `data:` image URL into media type and payload.
-fn data_url(url: &str) -> Option<(&str, &str)> {
-    url.strip_prefix("data:")?.split_once(";base64,")
-}
-
-/// Checks a tool call: a function whose arguments are a JSON object, checked
-/// as raw JSON without building it.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for a non-function call or arguments that
-/// are not a JSON object.
-fn arguments(call: &OpenAiToolCallView<'_>, field: &str) -> Result<(), UnsupportedRequest> {
-    match serde_json::from_str::<&RawValue>(call.function.arguments) {
-        Ok(raw) if call.kind == "function" && raw.get().starts_with('{') => Ok(()),
-        _ => Err(UnsupportedRequest::new(
-            format!("{field}.tool_calls"),
-            "tool calls must be functions whose arguments are a JSON object",
-        )),
-    }
-}
-
-/// Decoded arguments of a checked tool call; [`arguments`] admitted only a
-/// JSON object, so the empty-object fallback is never taken.
-fn arguments_value(call: &OpenAiToolCall) -> Value {
-    serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}))
-}
-
-/// Checks that every tool is a non-strict function.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming the first other tool.
-fn function_tools(adapter: &str, tools: &[OpenAiToolView<'_>]) -> Result<(), UnsupportedRequest> {
-    match tools.iter().position(|tool| {
-        !matches!(tool, OpenAiToolView::Function { function } if function.strict != Some(true))
-    }) {
-        Some(index) => Err(UnsupportedRequest::new(
-            format!("tools[{index}]"),
-            format!("only non-strict function tools are supported by the {adapter} adapter"),
-        )),
-        None => Ok(()),
-    }
-}
-
-/// Checks that a tool choice is a mode or a named function.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for allowed-tools and custom-tool choices.
-fn tool_choice(
-    adapter: &str,
-    choice: Option<&OpenAiChatToolChoiceView<'_>>,
-) -> Result<(), UnsupportedRequest> {
-    match choice {
-        Some(OpenAiChatToolChoiceView::Allowed(_) | OpenAiChatToolChoiceView::Custom(_)) => {
-            Err(UnsupportedRequest::new(
-                "tool_choice",
-                format!(
-                    "allowed-tools and custom-tool choices are not supported by the {adapter} adapter"
-                ),
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Stop sequences of an `OpenAI` `stop` member.
-fn stop_sequences(stop: Option<OpenAiStop>) -> Option<Vec<String>> {
-    stop.map(|stop| match stop {
-        OpenAiStop::One(one) => vec![one],
-        OpenAiStop::Many(many) => many,
-    })
-}
-
-/// JSON Schema of a function's parameters; absent parameters accept an empty
-/// object.
-fn parameters(parameters: Option<Map<String, Value>>) -> Value {
-    parameters.map_or_else(
-        || json!({"type": "object", "properties": {}}),
-        Value::Object,
-    )
-}
-
-/// Current Unix time in seconds for translated completions.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-/// Reads token usage of `wire` from a provider answer.
-///
-/// The usage object decodes through the matching typed Skald usage — chat,
-/// Responses, then embeddings usage for `OpenAI` — and only that projection
-/// is kept, as canonical JSON, so unknown or oversized members never reach
-/// accounting. Normalized input and output tokens feed pricing. A missing
-/// object, one no typed usage decodes, or counts whose sum overflows leave
-/// usage unknown.
-fn usage(wire: Wire, body: &Value) -> AttemptUsage {
-    usage_names(wire)
-        .iter()
-        .find_map(|name| body.get(name))
-        .map_or_else(AttemptUsage::default, |object| counted(wire, object))
-}
-
-/// The top-level members a `wire` answer may carry its usage object in, in
-/// precedence order.
-const fn usage_names(wire: Wire) -> &'static [&'static str] {
-    match wire {
-        Wire::Google => google::USAGE_NAMES,
-        Wire::OpenAi
-        | Wire::OpenAiResponses
-        | Wire::Anthropic
-        | Wire::Jev
-        | Wire::GoogleDecisions => &["usage"],
-    }
-}
-
-/// Reads the usage member of a `wire` answer `body` without decoding the
-/// rest.
-///
-/// `body` is read as `serde_json::from_str::<Value>` reads it, with the same
-/// syntax, number, and nesting checks, top-level arrays and scalars included,
-/// and the last of duplicate members kept, so the member is the one [`usage`]
-/// finds in the whole decode. Only that member is decoded; every other value
-/// is checked and dropped, so a metadata-only answer never owns its content.
-///
-/// # Errors
-///
-/// Returns the JSON error when `body` is not one JSON value or exceeds the
-/// nesting limit.
-fn usage_member(wire: Wire, body: &str) -> serde_json::Result<Option<Value>> {
-    let mut deserializer = serde_json::Deserializer::from_str(body);
-    let member = UsageMember(usage_names(wire)).deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(member)
-}
-
-/// Decodes the first of `names`, at most two, that a JSON object holds, and
-/// checks every other value without keeping it.
-///
-/// Every value is read through `deserialize_any`, so `serde_json` applies the
-/// same nesting limit a [`Value`] decode does. With no names it only checks
-/// a value, which is how nested values are read.
-struct UsageMember(&'static [&'static str]);
-
-impl<'de> DeserializeSeed<'de> for UsageMember {
-    type Value = Option<Value>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for UsageMember {
-    type Value = Option<Value>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON value")
-    }
-
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element_seed(Self(&[]))?.is_some() {}
-        Ok(None)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut found: [Option<Value>; 2] = [None, None];
-        while let Some(Name(name)) = map.next_key()? {
-            match self.0.iter().position(|wanted| *wanted == name) {
-                Some(slot) => found[slot] = Some(map.next_value()?),
-                None => {
-                    map.next_value_seed(Self(&[]))?;
-                }
-            }
-        }
-        Ok(found.into_iter().flatten().next())
-    }
-}
-
-/// An object member name, borrowed from the answer unless it holds escapes.
-#[derive(serde::Deserialize)]
-#[serde(transparent)]
-struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
-
-/// Reads token usage of `wire` from its usage `object`: input and output
-/// totals plus each nonzero subset of [`subset_pointers`].
-fn counted(wire: Wire, object: &Value) -> AttemptUsage {
-    let counts = match wire {
-        Wire::OpenAi | Wire::OpenAiResponses => openai::counts(object),
-        Wire::Anthropic => anthropic::counts(object),
-        Wire::Google => google::counts(object),
-        Wire::Jev => jev::counts(object),
-        Wire::GoogleDecisions => {
-            typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| TokenCounts {
-                input: usage.total_input_tokens,
-                output: Some(usage.total_output_tokens),
-                json,
-            })
-        }
-    };
-    let Some(TokenCounts {
-        input,
-        output,
-        json,
-    }) = counts
-    else {
-        return AttemptUsage::default();
-    };
-    let subsets = subset_pointers(wire).iter().map(|(dimension, pointers)| {
-        let quantity = pointers
-            .iter()
-            .find_map(|pointer| object.pointer(pointer)?.as_u64())
-            .filter(|quantity| *quantity > 0);
-        (*dimension, quantity)
-    });
-    let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
-        .into_iter()
-        .chain(subsets)
-        .filter_map(|(dimension, quantity)| Some((dimension, quantity?)))
-        .map(|(dimension, quantity)| {
-            Some(GatewayUsageAmount {
-                dimension: dimension.to_owned(),
-                unit: "tokens".to_owned(),
-                quantity: wyrd_spec::accounting::Decimal::new(&quantity.to_string()).ok()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(normalized) = normalized else {
-        return AttemptUsage::default();
-    };
-    AttemptUsage {
-        provider_usage_json: Some(json),
-        normalized: Some(normalized),
-    }
-}
-
-/// Token totals a protocol's typed usage decodes to.
-struct TokenCounts {
-    /// Every input token, cached ones included.
-    input: u64,
-    /// Every output token, or `None` for an operation without output tokens.
-    output: Option<u64>,
-    /// The typed projection as canonical JSON.
-    json: String,
-}
-
-/// Usage subset dimensions, each with the JSON pointers into a usage object
-/// that carry it, first match wins.
-type UsageSubsets = &'static [(&'static str, &'static [&'static str])];
-
-/// Usage subset dimensions each wire reports. Each subset is a part of its
-/// parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an addition
-/// to it.
-const fn subset_pointers(wire: Wire) -> UsageSubsets {
-    match wire {
-        Wire::OpenAi | Wire::OpenAiResponses => openai::USAGE_SUBSETS,
-        Wire::Anthropic => anthropic::USAGE_SUBSETS,
-        Wire::Google => google::USAGE_SUBSETS,
-        Wire::Jev | Wire::GoogleDecisions => &[],
-    }
-}
-
-/// Items of a JSON array member, or none for any other value.
-fn items(value: Option<&Value>) -> &[Value] {
-    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
-}
-
-/// Whether a stream event member holds content: neither absent, null, nor an
-/// empty string or array.
-fn present(value: Option<&Value>) -> bool {
-    value.is_some_and(|value| match value {
-        Value::Null => false,
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        _ => true,
-    })
-}
-
-/// Decodes `object` as the typed usage `T` and serializes that projection as
-/// canonical JSON, or `None` when either step fails.
-fn typed<T: DeserializeOwned + Serialize>(object: &Value) -> Option<(T, String)> {
-    let usage = T::deserialize(object).ok()?;
-    let json = serde_jcs::to_string(&usage).ok()?;
-    Some((usage, json))
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

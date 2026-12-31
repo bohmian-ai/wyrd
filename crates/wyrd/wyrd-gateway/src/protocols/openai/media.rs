@@ -5,12 +5,12 @@
 //! adapter-independent: the route must belong to the requested operation, a
 //! media call never streams, and every file must be a field the route accepts
 //! in the number it accepts. Provider-specific support is decided by
-//! [`super::prepare`].
+//! [`crate::adapter::prepare`].
 
 use skald_providers::{OpenAiMediaRoute, UploadFile};
 use wyrd_spec::gateway::GatewayOperation;
 
-use super::UnsupportedRequest;
+use crate::protocols::UnsupportedRequest;
 use crate::request::RequestJson;
 
 /// Route and uploaded files of one Images or Audio call.
@@ -41,7 +41,8 @@ const fn family(route: OpenAiMediaRoute) -> GatewayOperation {
 /// the route.
 ///
 /// Images and Audio require a route of their own family; every other operation
-/// must carry none.
+/// must carry none. Each file rule names at least one field, the first of
+/// which a wrong file count reports.
 ///
 /// # Errors
 ///

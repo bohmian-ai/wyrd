@@ -1,0 +1,325 @@
+//! Provider wire formats, each converted by one owner.
+//!
+//! [`openai`], [`anthropic`], [`google`] and [`jev`] each own their format's
+//! checks, tool and schema representation, request encoding, buffered reply,
+//! refusal, stream events and usage. A module may read the `OpenAI` Chat
+//! Completions form it translates from or to, through [`openai::chat`] and
+//! [`openai::ChatChunks`], and otherwise never reads a peer.
+//!
+//! [`Wire`] is the closed choice among them. A deployment's provider binding
+//! selects it per operation, and the shared adapter and relay only ask it, so
+//! a new event or usage member changes one protocol module. A rule only one
+//! provider needs belongs in that provider's binding, never here.
+
+pub(crate) mod anthropic;
+pub(crate) mod google;
+pub(crate) mod jev;
+pub(crate) mod openai;
+pub(crate) mod usage;
+
+use serde_json::Value;
+use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::gateway::GatewayCallOutcome;
+
+use openai::ChatChunks;
+use usage::{TokenCounts, UsageSubsets};
+
+/// Protocol of the request body a caller submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressDialect {
+    /// OpenAI-compatible routes: Chat Completions, Responses, and Embeddings.
+    OpenAi,
+    /// Native Anthropic Messages produced by Skald.
+    AnthropicMessages,
+    /// Native Gemini `GenerateContent` produced by Skald.
+    GeminiGenerateContent,
+    /// Native Vertex `GenerateContent` produced by Skald.
+    VertexGenerateContent,
+    /// Native Jev `systemone` questions.
+    Jev,
+    /// Native Gemini Decisions questions.
+    GeminiDecisions,
+}
+
+impl IngressDialect {
+    /// Whether a body's `stream` member selects streaming; Google dialects
+    /// carry it in the method instead, and the rest never stream.
+    pub(crate) const fn streams_in_body(self) -> bool {
+        match self {
+            Self::OpenAi | Self::AnthropicMessages => true,
+            Self::GeminiGenerateContent
+            | Self::VertexGenerateContent
+            | Self::Jev
+            | Self::GeminiDecisions => false,
+        }
+    }
+}
+
+/// A requested operation or feature the selected deployment cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {reason}")]
+pub struct UnsupportedRequest {
+    /// Request path of the unsupported member, such as `messages[2].name`.
+    pub field: String,
+    /// Stable human-readable reason.
+    pub reason: String,
+}
+
+impl UnsupportedRequest {
+    /// Builds the rejection of `field`.
+    pub(crate) fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Upstream protocol family of a deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wire {
+    /// `OpenAI` routes other than Responses, built-in or compatible.
+    OpenAi,
+    /// `OpenAI` Responses, whose stream events differ from Chat Completions.
+    OpenAiResponses,
+    /// Anthropic Messages.
+    Anthropic,
+    /// Google `GenerateContent` on Gemini or Vertex.
+    Google,
+    /// Jev `systemone`.
+    Jev,
+    /// Gemini Decisions, which never streams.
+    GoogleDecisions,
+}
+
+impl Wire {
+    /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
+    /// ends its stream with, or `None` when it is not the terminator. Jev and
+    /// Decisions never stream.
+    pub(crate) fn terminal(self, data: &str, event: Option<&Value>) -> Option<GatewayCallOutcome> {
+        match self {
+            Self::OpenAi => openai::chat_terminal(data),
+            Self::OpenAiResponses => openai::responses_terminal(event?),
+            Self::Anthropic => anthropic::terminal(event?),
+            Self::Google => google::terminal(event?),
+            Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Whether one stream `event` carries answer content; role-only,
+    /// usage-only, and lifecycle events carry none.
+    pub(crate) fn has_content(self, event: &Value) -> bool {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::has_content(event),
+            Self::Anthropic => anthropic::has_content(event),
+            Self::Google => google::has_content(event),
+            Self::Jev | Self::GoogleDecisions => false,
+        }
+    }
+
+    /// The usage object one stream `event` carries, if any.
+    pub(crate) fn event_usage(self, event: &Value) -> Option<&Value> {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::event_usage(event),
+            Self::Anthropic => anthropic::event_usage(event),
+            Self::Google => google::event_usage(event),
+            Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Chat completion chunks of one stream `event`, built on `chat`, or
+    /// `None` when it has no chat representation or the protocol has no
+    /// translated stream.
+    pub(crate) fn chat_chunks(
+        self,
+        chat: &mut ChatChunks,
+        event: Value,
+    ) -> Option<Vec<OpenAiChatStreamChunk>> {
+        match self {
+            Self::Anthropic => anthropic::chunks(chat, event),
+            Self::Google => google::chunks(chat, event),
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Chat completion usage of a translated stream's merged usage `object`,
+    /// or `None` when it does not decode or its totals overflow.
+    pub(crate) fn chat_usage(self, object: &Value) -> Option<OpenAiUsage> {
+        match self {
+            Self::Anthropic => anthropic::stream_usage(object),
+            Self::Google => google::stream_usage(object),
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Terminal frame reporting `error` as `message` to a caller speaking this
+    /// protocol, or `None` when the protocol has no in-band error or never
+    /// streams.
+    pub(crate) fn error_frame(self, error: &WyrdError, message: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::OpenAi => Some(openai::chat_error_frame(error, message)),
+            Self::OpenAiResponses => Some(openai::responses_error_frame(error, message)),
+            Self::Anthropic => Some(anthropic::error_frame(error, message)),
+            Self::Google | Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// The top-level members an answer may carry its usage object in, in
+    /// precedence order. At most two, all that [`usage::usage_member`] keeps.
+    pub(crate) const fn usage_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Google => google::USAGE_NAMES,
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::Anthropic
+            | Self::Jev
+            | Self::GoogleDecisions => &["usage"],
+        }
+    }
+
+    /// Token totals of a usage `object`, or `None` when it does not decode or
+    /// a total overflows.
+    fn counts(self, object: &Value) -> Option<TokenCounts> {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::counts(object),
+            Self::Anthropic => anthropic::counts(object),
+            Self::Google => google::counts(object),
+            Self::Jev => jev::counts(object),
+            Self::GoogleDecisions => google::decisions::counts(object),
+        }
+    }
+
+    /// Usage subset dimensions this protocol reports. Each subset is a part of
+    /// its parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an
+    /// addition to it.
+    const fn usage_subsets(self) -> UsageSubsets {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::USAGE_SUBSETS,
+            Self::Anthropic => anthropic::USAGE_SUBSETS,
+            Self::Google => google::USAGE_SUBSETS,
+            Self::Jev | Self::GoogleDecisions => &[],
+        }
+    }
+
+    /// The provider's message in a refused translated call's decoded `body`,
+    /// or `None` when it carries none or the protocol is never translated.
+    pub(crate) fn refusal_message(self, body: &Value) -> Option<&str> {
+        match self {
+            Self::Anthropic => anthropic::refusal_message(body),
+            Self::Google => google::refusal_message(body),
+            Self::Jev => jev::refusal_message(body),
+            Self::OpenAi | Self::OpenAiResponses | Self::GoogleDecisions => None,
+        }
+    }
+}
+
+/// Items of a JSON array member, or none for any other value.
+fn items(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Whether a stream event member holds content: neither absent, null, nor an
+/// empty string or array.
+fn present(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Wire;
+
+    /// Answer deltas, tool calls, and Google parts count as first content;
+    /// role-only, usage-only, empty, and lifecycle events do not.
+    #[test]
+    fn first_content_is_an_answer_delta_not_a_lifecycle_event() {
+        let content = [
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"content": "Hi"}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
+            ),
+            (
+                Wire::OpenAiResponses,
+                json!({"type": "response.output_text.delta", "delta": "Hi"}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "f"}}]}}]}),
+            ),
+        ];
+        let lifecycle = [
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [], "usage": {"prompt_tokens": 1}}),
+            ),
+            (
+                Wire::OpenAiResponses,
+                json!({"type": "response.created", "response": {}}),
+            ),
+            (
+                Wire::OpenAiResponses,
+                json!({"type": "response.output_text.delta", "delta": ""}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "message_start", "message": {}}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": ""}]}}]}),
+            ),
+            (Wire::Jev, json!({"answer": "Hi"})),
+        ];
+        for (wire, event) in content {
+            assert!(wire.has_content(&event), "{event}");
+        }
+        for (wire, event) in lifecycle {
+            assert!(!wire.has_content(&event), "{event}");
+        }
+    }
+
+    /// Provider token counts whose total overflows leave a translated stream
+    /// without a usage chunk instead of reporting a wrapped total.
+    #[test]
+    fn overflowing_provider_counts_have_no_chat_usage() {
+        for (wire, usage) in [
+            (
+                Wire::Anthropic,
+                json!({"input_tokens": u64::MAX, "output_tokens": 1}),
+            ),
+            (
+                Wire::Google,
+                json!({"promptTokenCount": u64::MAX, "candidatesTokenCount": 1}),
+            ),
+        ] {
+            assert!(wire.chat_usage(&usage).is_none(), "{usage}");
+        }
+    }
+}

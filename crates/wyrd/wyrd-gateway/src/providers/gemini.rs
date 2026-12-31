@@ -7,7 +7,7 @@ use skald_spec::ProviderName;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAuth};
 
 use super::Connection;
-use crate::adapter::{IngressDialect, Wire};
+use crate::protocols::{IngressDialect, Wire};
 
 /// A deployment served by the Gemini API.
 #[derive(Debug, PartialEq, Eq)]

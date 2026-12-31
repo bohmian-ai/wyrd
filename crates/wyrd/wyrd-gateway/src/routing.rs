@@ -16,7 +16,9 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::ProviderDeploymentName;
 
-use crate::adapter::{IngressDialect, MediaRequest, UnsupportedRequest, check};
+use crate::adapter::check;
+use crate::protocols::openai::media::MediaRequest;
+use crate::protocols::{IngressDialect, UnsupportedRequest};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 

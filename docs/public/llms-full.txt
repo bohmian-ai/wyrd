@@ -5841,6 +5841,41 @@ These settings are tested with Claude Code 2.1.354 against a local stand-in for 
 - Wyrd does not serve Anthropic's token-counting endpoint.
 - Don't rely on the exit status. Read `is_error` in the last `stream-json` line, and check `outcome` in `bifrost.gateway.calls` to see whether a call was cancelled.
 
+## Use Antigravity CLI
+
+Add a `gemini` deployment from the table above, then add your Wyrd model to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "modelProvider": "gemini",
+  "customModelsConfig": {
+    "customModels": [
+      {"label": "WyrdFlash", "modelName": "gemini-api://gemini/gemini-3.5-flash"}
+    ]
+  }
+}
+```
+
+Point the CLI at your server with a Wyrd API key. Antigravity never holds the Gemini key:
+
+```bash
+export GOOGLE_GEMINI_BASE_URL="$WYRD_SERVER_URL"  # no /v1beta
+export GEMINI_API_KEY="$WYRD_API_KEY"
+export AGY_CLI_DISABLE_AUTO_UPDATE=true  # stay on the tested version
+agy --no-server --mode accept-edits --print-timeout 90s \
+  --model gemini-api://gemini/gemini-3.5-flash \
+  --output-format stream-json \
+  --print "Copy input.txt to output.txt with your file tools"
+```
+
+Write the model as `gemini-api://<deployment>/<model>`, in the settings and in `--model`. Antigravity 1.6.7 rejects `gemini/gemini-3.5-flash` and the label `WyrdFlash`, and a server host inside the model name produces a 404.
+
+These settings are tested with Antigravity CLI 1.6.7 against a local stand-in for Gemini, not the live service. The test covers file reads and writes, thought signatures, the automatic context summary, and interruption. Limits:
+
+- Other Antigravity versions, interactive use without `--print`, and Vertex deployments are untested. Check the model setting again when you upgrade.
+- Antigravity sends usage reports to `play.googleapis.com`, not through Wyrd. We found no setting that stops this for `--print`. The tested commands work with that host blocked.
+- Each context summary is a separate billed call, with its own row in `bifrost.gateway.calls`.
+
 ## If it fails
 
 | You see | Fix |

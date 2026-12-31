@@ -16,6 +16,8 @@
 //! `wyrd-request-id`, zero upstream calls for every refusal, the provider key
 //! (never the caller token) upstream, and ledger usage equal to the mock's.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::time::Duration;
 
 use crate::Bootstrap;

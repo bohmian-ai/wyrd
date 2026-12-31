@@ -15,6 +15,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().with_name("workspace-governance.py")
 OPT_IN = "#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]\n"
 NOT_OPTED_IN = "changed without the Clippy opt-in"
+ROOT_NOT_OPTED_IN = "changed crate root must enable"
 
 
 def load_gov_module():
@@ -283,7 +284,7 @@ def test_clippy_opt_in_new_crate() -> None:
         git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         assert_pass("custom-root-untouched", run_cli(repo))
         (fresh / "other.rs").write_text("fn edited() {}\n")
-        assert_fail("custom-root-edited", run_cli(repo), f"crates/fresh/other.rs [working tree] {NOT_OPTED_IN}")
+        assert_fail("custom-root-edited", run_cli(repo), f"crates/fresh/other.rs [working tree] {ROOT_NOT_OPTED_IN}")
         git(repo, "reset", "-q", "--hard", "origin/main")
 
         # A new virtual workspace manifest has no package and so no roots to check.
@@ -332,8 +333,9 @@ def test_clippy_opt_in_changed_file() -> None:
             "deny": f"#![deny({both})]\n",
             "raw-identifiers": "#![warn(clippy::r#cognitive_complexity, clippy::r#too_many_lines)]\n",
             "comment-in-attribute": f"#! /* why */ [warn({both})]\n",
-            "stringify-inner-allow": f"{OPT_IN}const S: &str = stringify!(#![allow(clippy::too_many_lines)]);\n",
-            "stringify-item-allow": f"{OPT_IN}const S: &str = core::stringify!(#[allow(clippy::too_many_lines)]);\n",
+            "comment-allow": f"{OPT_IN}// #![allow(clippy::too_many_lines)]\n/* #[allow(clippy::too_many_lines)] */\n",
+            "string-allow": f'{OPT_IN}const S: &str = "#![allow(clippy::too_many_lines)]";\n',
+            "raw-string-allow": f'{OPT_IN}const S: &str = r#""#![allow(clippy::too_many_lines)]"#;\n',
             "shebang": f"#!/usr/bin/env run-cargo-script\n{OPT_IN}",
             "item-expect": f'{OPT_IN}#[expect(clippy::too_many_lines, reason = "table")]\n',
         }
@@ -347,17 +349,22 @@ def test_clippy_opt_in_changed_file() -> None:
         assert_pass("crate-root-opt-in", run_cli(repo))
         suppressed = {
             "inner-allow": "#![allow(clippy::too_many_lines)]\n",
-            "inner-group-allow": "#![allow(clippy::pedantic)]\n",
             "inner-expect": "#![expect(clippy::too_many_lines)]\n",
             "conditional-allow": "#![cfg_attr(test, allow(clippy::too_many_lines))]\n",
             "raw-identifier-allow": '#![allow(clippy::r#too_many_lines, reason="fixture")]\n',
-            "macro-body-allow": "fn check() { assert!({ #![allow(clippy::too_many_lines)] true }); }\n",
+            "assert-allow": "fn check() { assert!({ #![allow(clippy::too_many_lines)] true }); }\n",
+            "stringify-inner-allow": "const S: &str = stringify!(#![allow(clippy::too_many_lines)]);\n",
+            "stringify-item-allow": "const S: &str = core::stringify!(#[allow(clippy::too_many_lines)]);\n",
+            "macro-rules-allow": "macro_rules! m { () => { #[allow(clippy::too_many_lines)] fn f() {} } }\n",
             "allow-after-macro": "const S: &str = stringify!(a[0] { b });\n#[allow(clippy::too_many_lines)]\n",
             "item-allow": "#[allow(clippy::too_many_lines)]\n",
         }
         for label, header in suppressed.items():
             work.write_text(OPT_IN + header + body)
             assert_fail(label, run_cli(repo), "crates/legacy/src/work.rs [working tree] suppresses clippy::too_many_lines")
+        for group in ("clippy::all", "clippy::nursery", "clippy::pedantic", "warnings"):
+            work.write_text(f"{OPT_IN}#![allow({group})]\n{body}")
+            assert_fail(group, run_cli(repo), f"crates/legacy/src/work.rs [working tree] suppresses {group}")
         # At the start of the file, `#!` followed by a comment is still an attribute, not a shebang.
         work.write_text('#! /* comment */ [allow(clippy::too_many_lines, reason="fixture")]\n' + body)
         assert_fail("commented-allow", run_cli(repo), "crates/legacy/src/work.rs [working tree] suppresses clippy::too_many_lines")
@@ -365,94 +372,102 @@ def test_clippy_opt_in_changed_file() -> None:
 
         # Removing a crate root's opt-in fails on the root itself.
         (repo / "crates/demo/src/lib.rs").write_text("mod big;\n")
-        assert_fail("root-opt-out", run_cli(repo), f"crates/demo/src/lib.rs [working tree] {NOT_OPTED_IN}")
+        assert_fail("root-opt-out", run_cli(repo), f"crates/demo/src/lib.rs [working tree] {ROOT_NOT_OPTED_IN}")
         git(repo, "reset", "-q", "--hard", "origin/main")
 
-        # A module answers to the root that declares it, not to any opted-in sibling root.
-        lib.write_text(f"{OPT_IN}mod work;\n")
-        main_rs = repo / "crates/legacy/src/main.rs"
-        main_rs.write_text("mod cli;\nmod work {}\nfn main() {}\n")
-        git(repo, "add", "-A")
-        git(repo, "commit", "-qm", "opted-in lib beside legacy bin")
-        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-        work.write_text(body)
-        assert_pass("lib-module", run_cli(repo))
-        (repo / "crates/legacy/src/cli.rs").write_text(body)
-        assert_fail("bin-module", run_cli(repo), f"crates/legacy/src/cli.rs [working tree] {NOT_OPTED_IN}")
-        (repo / "crates/legacy/src/cli.rs").unlink()
 
-
-def test_clippy_opt_in_module_tree() -> None:
-    """A changed file answers to exactly the roots whose module trees compile it.
-
-    Each crate's opted-in lib compiles the target directly, so only the legacy bin's own tree can flag it.
-    """
-    # (label, legacy bin, intermediate files, changed file, whether the bin compiles it)
+def test_clippy_opt_in_policy_matrix() -> None:
+    """Roots opt in themselves; other files opt in themselves or inherit from a fully opted-in package."""
+    code = "fn work() {}\n"
+    opted = OPT_IN + code
+    package = '[package]\nname = "p"\n\n[lints]\nworkspace = true\n'
+    lib, main_rs, work = "src/lib.rs", "src/main.rs", "src/work.rs"
+    root_fail, file_fail = ROOT_NOT_OPTED_IN, NOT_OPTED_IN
+    new_fail = "new crate root must enable"
+    # (label, files at the base, files edited since, expected violation per path)
     cases = [
-        ("path-reuse", '#[path = "work.rs"] mod reused;', {}, "work.rs", True),
-        ("unrelated-inline", "mod work {}", {}, "work/part.rs", False),
-        ("inline-child", "mod work { mod part; }", {}, "work/part.rs", True),
-        ("sibling-of-inline", "mod work { fn f() {} } mod part;", {}, "part.rs", True),
-        ("path-in-inline", 'mod work { #[path = "odd.rs"] mod part; }', {}, "work/odd.rs", True),
-        ("path-on-inline", '#[path = "odd"] mod work { mod part; }', {}, "odd/part.rs", True),
-        ("conditional-path", '#[cfg_attr(unix, path = "a.rs")] mod b;', {}, "a.rs", True),
-        ("conditional-inline", '#[cfg_attr(all(), path = "work")] mod reused { mod part; }', {}, "work/part.rs", True),
-        ("conditional-inline-default", '#[cfg_attr(any(), path = "x")] mod work { mod part; }', {}, "work/part.rs", True),
-        ("nested-file", "mod a;", {"a.rs": "mod b;"}, "a/b.rs", True),
-        ("mod-rs", "mod a;", {"a/mod.rs": "mod b;"}, "a/b.rs", True),
-        ("path-from-nested", "mod a;", {"a.rs": '#[path = "b.rs"] mod c;'}, "b.rs", True),
-        ("path-child-dir", '#[path = "x/a.rs"] mod a;', {"x/a.rs": "mod b;"}, "x/b.rs", True),
-        ("include", 'include!("a.rs");', {}, "a.rs", True),
-        ("raw-identifier", "mod r#type;", {}, "type.rs", True),
-        ("escaped-path", r'#[path = "\x61\u{6_2}.rs"] mod c;', {}, "ab.rs", True),
-        ("escaped-include", r'include!("\u{61}.rs");', {}, "a.rs", True),
-        ("escaped-quote", r'#[path = "a\"b.rs"] mod c;', {}, 'a"b.rs', True),
-        ("line-continuation", '#[path = "a\\\n    b.rs"] mod c;', {}, "ab.rs", True),
-        ("raw-path", '#[path = r#"a.rs"#] mod c;', {}, "a.rs", True),
-        ("raw-path-keeps-escapes", r'#[path = r"\x61.rs"] mod c;', {}, "a.rs", False),
-        ("commented", '// mod a;\nconst S: &str = "mod a;";', {}, "a.rs", False),
-        ("stringify-parens", "const S: &str = stringify!(mod a;);", {}, "a.rs", False),
-        ("stringify-brackets", "const S: &str = std::stringify![{ x } mod a;];", {}, "a.rs", False),
-        ("forwarding-macro", "items! { mod work; }", {}, "work.rs", True),
-        ("forwarding-macro-path", 'items!(#[path = "work.rs"] mod reused;);', {}, "work.rs", True),
-        ("macro-rules", "macro_rules! wrap { () => { mod a; } }", {}, "a.rs", False),
-        ("after-macro", "const S: &str = stringify!(mod b;); mod a;", {}, "a.rs", True),
+        ("new-unopted-root", {}, {"Cargo.toml": package, lib: opted, main_rs: code}, {main_rs: new_fail}),
+        ("new-opted-roots", {}, {"Cargo.toml": package, lib: opted, main_rs: opted, work: code}, {}),
+        ("virtual-to-package", {"Cargo.toml": "[workspace]\n", lib: code}, {"Cargo.toml": package}, {lib: new_fail}),
+        ("manifest-edit", {"Cargo.toml": package, lib: code}, {"Cargo.toml": f"{package}# note\n"}, {}),
+        ("legacy-root", {"Cargo.toml": package, lib: opted, main_rs: code}, {main_rs: f"{code}\n"}, {main_rs: root_fail}),
+        ("opted-root", {"Cargo.toml": package, lib: opted, main_rs: code}, {lib: f"{opted}\n"}, {}),
+        ("all-roots-opted", {"Cargo.toml": package, lib: opted, main_rs: opted}, {work: code}, {}),
+        ("mixed-roots", {"Cargo.toml": package, lib: opted, main_rs: code}, {work: code}, {work: file_fail}),
+        ("mixed-roots-header", {"Cargo.toml": package, lib: opted, main_rs: code}, {work: opted}, {}),
+        ("legacy-roots-header", {"Cargo.toml": package, lib: code, main_rs: code}, {work: opted}, {}),
+        ("no-roots", {"Cargo.toml": package}, {work: code}, {work: file_fail}),
+        (
+            "inherited-suppression",
+            {"Cargo.toml": package, lib: opted},
+            {work: f"#[allow(clippy::too_many_lines)]\n{code}"},
+            {work: "suppresses clippy::too_many_lines"},
+        ),
+        (
+            "inherited-expect",
+            {"Cargo.toml": package, lib: opted},
+            {work: f'#[expect(clippy::too_many_lines, reason = "table")]\n{code}'},
+            {},
+        ),
     ]
     with tempfile.TemporaryDirectory() as d:
         repo = Path(d)
         init_base_repo(repo)
-        sources = [repo / f"crates/tree{index}/src" for index in range(len(cases))]
-        for src, (_, main_rs, between, target, _) in zip(sources, cases, strict=True):
-            lib = f"{OPT_IN}#[path = r#\"{target}\"#] mod covered;\n"
-            files = {"lib.rs": lib, "main.rs": main_rs, **between, target: "fn before() {}\n"}
-            write_crate(src.parent, {f"src/{rel}": body for rel, body in files.items()})
+
+        def write(label: str, files: dict[str, str]) -> None:
+            for rel, body in files.items():
+                path = repo / "crates" / label / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+
+        for label, base, _, _ in cases:
+            write(label, base)
         git(repo, "add", "-A")
-        git(repo, "commit", "-qm", "module trees")
+        git(repo, "commit", "-qm", "packages")
         git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        for label, _, edits, _ in cases:
+            write(label, edits)
+        lines = run_cli(repo).stderr.splitlines()
+        for label, _, _, expected in cases:
+            actual = [line for line in lines if f"FAIL crates/{label}/" in line]
+            assert len(actual) == len(expected), f"[{label}] expected {expected}, got {actual}"
+            for rel, message in expected.items():
+                needle = f"FAIL crates/{label}/{rel} [working tree] {message}"
+                assert any(needle in line for line in actual), f"[{label}] missing {needle!r} in {actual}"
 
-        def flagged_labels() -> set[str]:
-            out = run_cli(repo).stderr
-            return {
-                label
-                for src, (label, _, _, target, _) in zip(sources, cases, strict=True)
-                if f"{(src / target).relative_to(repo)} [working tree] {NOT_OPTED_IN}" in out
-            }
 
-        for src, (_, _, _, target, _) in zip(sources, cases, strict=True):
-            (src / target).write_text("fn after() {}\n")
-        expected = {label for label, _, _, _, compiled in cases if compiled}
-        assert flagged_labels() == expected, f"wrong owners: {sorted(flagged_labels() ^ expected)}"
-
-        # Dropping the bin's declaration leaves only the opted-in lib, so every target passes.
-        for src in sources:
-            (src / "main.rs").write_text("fn main() {}\n")
-        assert not flagged_labels(), f"still flagged without a bin declaration: {sorted(flagged_labels())}"
-
-        # A file no module tree reaches answers to every root of its crate.
-        git(repo, "reset", "-q", "--hard", "origin/main")
-        orphan = sources[0] / "orphan.rs"
-        orphan.write_text("fn after() {}\n")
-        assert_fail("orphan", run_cli(repo), f"{orphan.relative_to(repo)} [working tree] {NOT_OPTED_IN}")
+def test_clippy_inheritance_ignores_module_syntax() -> None:
+    """How a legacy sibling root mentions a module never changes the package-wide decision."""
+    siblings = [
+        "",
+        "mod work;",
+        "mod work { mod part; }",
+        '#[path = "work.rs"] mod reused;',
+        'include!("work.rs");',
+        "items! { mod work; }",
+        "const S: &str = stringify!(mod work;);",
+        "fn f() { if !{ mod work; true } {} }",
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        init_base_repo(repo)
+        crate = repo / "crates/legacy"
+        outcomes = set()
+        for sibling in siblings:
+            write_crate(crate, {"src/lib.rs": f"{OPT_IN}mod work;\n", "src/main.rs": f"{sibling}\n", "src/work.rs": "\n"})
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "sibling")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            (crate / "src/work.rs").write_text("fn after() {}\n")
+            proc = run_cli(repo)
+            outcomes.add((proc.returncode, proc.stderr.replace(git(repo, "rev-parse", "HEAD")[:12], "BASE")))
+        prefix = "lint:workspace:governance:"
+        message = f"{NOT_OPTED_IN}; add {OPT_IN.strip()} to this file or to crates/legacy/src/main.rs"
+        expected = (
+            f"{prefix} FAIL crates/legacy/src/work.rs [working tree] {message}\n"
+            f"{prefix} 1 governance violation(s) found (base=BASE)\n"
+        )
+        assert outcomes == {(1, expected)}, f"decision depends on sibling syntax: {outcomes}"
 
 
 def test_clippy_opt_in_snapshots_and_exemptions() -> None:
@@ -511,7 +526,8 @@ def main() -> int:
     test_ci_base_and_git_failure_and_epoch()
     test_clippy_opt_in_new_crate()
     test_clippy_opt_in_changed_file()
-    test_clippy_opt_in_module_tree()
+    test_clippy_opt_in_policy_matrix()
+    test_clippy_inheritance_ignores_module_syntax()
     test_clippy_opt_in_snapshots_and_exemptions()
     test_real_repository_passes()
     print("test-workspace-governance: OK (all negative-control cases passed)")

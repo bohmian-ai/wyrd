@@ -194,13 +194,21 @@ runs it with `-D warnings`.
   review, never papered over at one site.
 - Complexity limits ratchet in. `clippy.toml` sets cognitive complexity 25,
   function length 100 lines, and 7 arguments. The first two lints are off
-  workspace-wide, so `mise run lint:workspace:governance` requires
-  `#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]` in every
-  new crate's lib and bin roots, and in each added or edited `src/**/*.rs`
-  file or crate root, or in every root that compiles the file. Only `warn` and
-  `deny` count, and not inside `cfg_attr`. The
-  check rejects `allow` of either lint and file-wide `expect`; use
-  `#[expect(..., reason = "...")]` on the one item that needs it.
+  workspace-wide, so `mise run lint:workspace:governance` checks new and
+  changed code for
+  `#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]`:
+  - Every lib and bin root of a new package, and every changed root, carries
+    the attribute itself.
+  - Any other changed `src/**/*.rs` file inherits it only when all lib and bin
+    roots of its package opt in. Otherwise the file adds the attribute itself.
+  - Only `warn` and `deny` in the file's leading attributes count, and not
+    inside `cfg_attr`.
+  - A checked file must not contain `allow` of either lint, or an inner
+    `#![allow(...)]` or `#![expect(...)]` of either lint, `clippy::all`,
+    `clippy::nursery`, `clippy::pedantic`, or `warnings`. The check reads
+    tokens, so this includes macro bodies, even `stringify!`; comments and
+    string literals are ignored. Use `#[expect(..., reason = "...")]` on the
+    one item that needs it.
 
 ## Build and features
 

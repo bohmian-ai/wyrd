@@ -110,6 +110,29 @@ Repeat steps 1 and 2 with that provider's key and authentication:
 | Anthropic | `anthropic` | `{"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}}` |
 | Gemini | `gemini` | `{"api_key_header": {"header": "x-goog-api-key", "credential": "gemini-key"}}` |
 
+## Use Claude Code
+
+Add an `anthropic` deployment from the table above, then point Claude Code at your server with a Wyrd API key. Claude Code never holds the Anthropic key:
+
+```bash
+export ANTHROPIC_BASE_URL="$WYRD_SERVER_URL"  # no /v1
+export ANTHROPIC_API_KEY="$WYRD_API_KEY"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+claude --bare --print "Copy input.txt to output.txt" \
+  --model anthropic/claude-sonnet-4-6 \
+  --tools "Read,Bash" --allowedTools "Read,Bash(cp input.txt output.txt)" \
+  --output-format stream-json --verbose
+```
+
+Without the last variable, Claude Code also connects to `api.anthropic.com` directly for traffic that is not model calls.
+
+These settings are tested with Claude Code 2.1.354 against a local stand-in for Anthropic, not the live service. The test covers file reads, a local command, the automatic context summary, and interruption. Limits:
+
+- Other Claude Code versions, and interactive use without `--bare --print`, are untested. A version that sends a new `anthropic-beta` value gets `WYRD_GATEWAY_400_INVALID_REQUEST` until Wyrd supports it. Claude Code may then retry with fewer features.
+- Each context summary is a separate billed call, with its own row in `bifrost.gateway.calls`.
+- Wyrd does not serve Anthropic's token-counting endpoint.
+- Don't rely on the exit status. Read `is_error` in the last `stream-json` line, and check `outcome` in `bifrost.gateway.calls` to see whether a call was cancelled.
+
 ## If it fails
 
 | You see | Fix |

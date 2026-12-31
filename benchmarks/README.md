@@ -61,6 +61,9 @@ and staged Variant filters), every `ui-sql` page, and the
   the position of the first of them.
 - `--profile cpu|heap|both` attaches the profilers to the routine sweep or
   to a selection. The summary marks every reading diagnostic.
+- `--release` measures the non-LTO `bench:build:release` binaries instead of
+  the default `dist` ones, for a fast local rebuild. The record's
+  `build.profile` names the one measured; compare records of one profile.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
   `--pace <requests/s>` offers every window open loop at that rate.
 

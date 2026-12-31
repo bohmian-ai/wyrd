@@ -7,10 +7,13 @@
 # and, for Verification, the SDK modules once, before any case clock starts,
 # then runs the sweep: the routine cases, or exactly `--cases a,b` in that
 # order, each with its own fresh PostgreSQL, server, storage and clients.
+# `--release` prepares and measures the non-LTO `bench:build:release`
+# binaries instead of the default `dist` ones, for a fast local rebuild; the
+# record's `build.profile` names the one measured.
 set -Eeuo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 <verification|gateway|bifrost-writes|bifrost-reads> [--list-cases | --cases a,b] [--profile cpu|heap|both] [--allow-dirty]" >&2
+  echo "usage: $0 <verification|gateway|bifrost-writes|bifrost-reads> [--list-cases | --cases a,b] [--profile cpu|heap|both] [--allow-dirty] [--release]" >&2
   exit 64
 fi
 readonly category=$1
@@ -48,8 +51,19 @@ for argument in "$@"; do
   fi
 done
 
-mise run bench:build
+profile=dist
+build=bench:build
+arguments=()
+for argument in "$@"; do
+  if [[ $argument == --release ]]; then
+    profile=release
+    build=bench:build:release
+  else
+    arguments+=("$argument")
+  fi
+done
+mise run "$build"
 if [[ $category == verification ]]; then
   mise run bench:build:sdks
 fi
-exec target/profiling/dist/capacity l1 "$category" "$@"
+exec "target/profiling/$profile/capacity" l1 "$category" ${arguments[@]+"${arguments[@]}"}

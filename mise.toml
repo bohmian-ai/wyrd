@@ -348,6 +348,16 @@ description = "Run the official Anthropic and Google GenAI client gateway journe
 dir = "sdks/wyrd-sdk-python"
 run = "uv run python -m pytest -q -m integration tests/integration/gateway/test_gateway_native_clients.py"
 
+[tasks."test:gateway:coding-clients"]
+description = """Complete a stock coding CLI's session through the gateway (`mise run test:gateway:coding-clients claude`).
+Requires the exact CLI version the journey names on PATH and fails naming it otherwise, so no other lane runs it.
+Credential-free: every supplier is a controlled local receiver."""
+usage = 'arg "<client>" help="CLI to qualify" { choices "claude" }'
+depends = ["py:setup"]
+env = { PYTHONPATH = "sdks/wyrd-sdk-python" }
+run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner \
+  && sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-coding-clients.py "$usage_client"'"""
+
 [tasks."test:gateway:journey"]
 description = """The focused gateway lane: every gateway journey across the public surfaces, on one Postgres lifecycle.
 Composes the Rust ingress journeys (OpenAI-compatible, Anthropic Messages, Gemini GenerateContent,

@@ -612,11 +612,14 @@ pub enum Over {
     Median,
     /// Every repetition: correctness and integrity criteria.
     Every,
+    /// Each repetition on its own: current performance goals, which one
+    /// missing repetition misses without making the run invalid.
+    Each,
 }
 
 /// How a criterion judges: an absolute comparison over the median
-/// repetition for a target, or over every repetition for correctness and
-/// integrity.
+/// repetition for a target, over each repetition for a goal, or over every
+/// repetition for correctness and integrity.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
     /// The comparison.
@@ -673,6 +676,20 @@ impl Criterion {
         }
     }
 
+    /// A performance goal that each repetition must meet on its own: one
+    /// that misses it misses the goal, and the run stays valid.
+    #[must_use]
+    pub fn goal(id: &str, metric: &str, steps: &[String], op: Op, limit: f64) -> Self {
+        Self {
+            rule: Rule {
+                op,
+                limit,
+                over: Over::Each,
+            },
+            ..Self::limit(id, metric, steps, op, limit)
+        }
+    }
+
     /// The same criterion reading percentile `percentile` (95 or 99).
     #[must_use]
     pub fn percentile(mut self, percentile: u8) -> Self {
@@ -689,10 +706,10 @@ impl Criterion {
             self.metric,
             op.symbol(),
             number(limit),
-            if over == Over::Every {
-                " every rep"
-            } else {
-                ""
+            match over {
+                Over::Median => "",
+                Over::Every => " every rep",
+                Over::Each => " each rep",
             }
         )
     }
@@ -3361,7 +3378,10 @@ fn summarize(declaration: &Declaration, repetitions: &[Repetition]) -> BTreeMap<
 /// do not apply: a target keeps the aggregate the summary displays as its
 /// observation and is inapplicable once its per-window evidence and sample
 /// floors hold, while correctness and integrity criteria are judged per
-/// window, in a case smoke too.
+/// window, in a case smoke too. A goal ([`Over::Each`]) is a current target:
+/// it is judged per window under every protocol but a smoke's, met only when
+/// every window meets it, missed when any misses it, and unsettled when
+/// none misses it but one straddles the limit.
 fn judge_criterion(
     criterion: &Criterion,
     repetitions: &[Repetition],
@@ -3447,7 +3467,7 @@ fn judge_criterion(
             "previous performance targets do not apply to L1 cases".to_owned(),
         );
     }
-    if mode == Mode::Smoke && aggregate.is_none() {
+    if mode == Mode::Smoke && (aggregate.is_none() || over == Over::Each) {
         return inapplicable(
             judgment,
             "not judged in a smoke: a smoke only shows the workflow runs".to_owned(),
@@ -3464,7 +3484,7 @@ fn judge_criterion(
     let median = judgment.observed.clone();
     let judged: Vec<&Reading> = match over {
         Over::Median => vec![&median],
-        Over::Every => values.iter().collect(),
+        Over::Every | Over::Each => values.iter().collect(),
     };
     let mut outcome = Some(true);
     for (index, reading) in judged.iter().enumerate() {
@@ -3475,7 +3495,7 @@ fn judge_criterion(
         match op.judge(lo, open, hi, limit) {
             Some(true) => {}
             Some(false) => {
-                if over == Over::Every {
+                if over != Over::Median {
                     judgment.observed = (*reading).clone();
                     judgment.reason = Some(format!(
                         "repetition {} read {}, missing {} {}",
@@ -3496,7 +3516,9 @@ fn judge_criterion(
                     op.symbol(),
                     number(limit)
                 ));
-                break;
+                if over != Over::Each {
+                    break;
+                }
             }
         }
     }
@@ -3516,7 +3538,8 @@ fn judge_criterion(
             ));
             Outcome::Missed
         }
-        (None, Over::Median) => Outcome::Unsettled,
+        (Some(false), Over::Each) => Outcome::Missed,
+        (None, Over::Median | Over::Each) => Outcome::Unsettled,
         (_, Over::Every) => Outcome::Invalid,
     });
     judgment
@@ -7815,6 +7838,67 @@ Overloaded: do not compare languages here.
             &options(directory.path()),
         )
         .await
+    }
+
+    /// A current goal is judged strictly in every window of a case and never
+    /// changes its validity: one slow window among good ones, or one exactly
+    /// at the limit, misses it; a bucket straddling the limit leaves it
+    /// unsettled, unless another window misses. A window under the
+    /// percentile's sample floor is still INVALID, and a smoke judges none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a goal pools windows, forgives equality, guesses past its
+    /// precision, or changes the verdict.
+    #[tokio::test(start_paused = true)]
+    async fn goals_judge_every_window_and_leave_the_case_valid() {
+        let declared = |mode| {
+            let mut declaration = case_declaration();
+            declaration.mode = mode;
+            declaration.criteria = vec![
+                Criterion::goal("goal", "p99_ms", &["op-64".to_owned()], Op::Lt, 0.5)
+                    .percentile(99),
+            ];
+            declaration
+        };
+        let fast = window(1_000.0, 30.0, Some(3.0), &samples(2_000, 300_000));
+        let with = |reading: Reading| {
+            let mut window = fast.clone();
+            window.set("p99_ms", reading.with_samples(2_000));
+            window
+        };
+        let slow = with(Reading::exact(0.9));
+        let equal = with(Reading::exact(0.5));
+        let straddling = with(Reading::bounded(490_000.0, 510_000.0, 1e6));
+        for (windows, expected) in [
+            ([&fast, &fast, &fast], Outcome::Met),
+            ([&fast, &slow, &fast], Outcome::Missed),
+            ([&fast, &fast, &equal], Outcome::Missed),
+            ([&straddling, &fast, &fast], Outcome::Unsettled),
+            ([&straddling, &fast, &slow], Outcome::Missed),
+        ] {
+            let record = judged_case(declared(Mode::Full), windows.map(Clone::clone).into()).await;
+            assert_eq!(record.verdict, Verdict::Valid, "{:?}", record.reasons);
+            let judged = &record.steps[0].criteria[0];
+            assert_eq!(judged.outcome, Some(expected), "{judged:?}");
+            assert!(judged.applicable);
+        }
+
+        let short = window(1_000.0, 30.0, Some(3.0), &samples(500, 300_000));
+        let windows = vec![fast.clone(), short, fast.clone()];
+        let floor = judged_case(declared(Mode::Full), windows).await;
+        assert_eq!(floor.verdict, Verdict::Invalid);
+
+        let validity = Validity::default();
+        let smoke = super::judge_criterion(
+            &declared(Mode::Smoke).criteria[0],
+            &[slow],
+            Some(&fast),
+            &validity,
+            1,
+            Mode::Smoke,
+        );
+        assert_eq!((smoke.applicable, smoke.outcome), (false, None));
     }
 
     /// Previous performance targets do not apply to L1 cases: a slow window

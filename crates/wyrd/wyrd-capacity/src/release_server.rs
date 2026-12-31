@@ -779,6 +779,26 @@ impl LocalServer {
         Ok(reqwest::get(url).await?.error_for_status()?.json().await?)
     }
 
+    /// The timings of `boundary` recorded since the server started, read
+    /// through `http` once they exceed `after` or a second passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint does not answer 200 with a count.
+    pub async fn recorded(
+        &self,
+        http: &reqwest::Client,
+        boundary: &str,
+        after: u64,
+    ) -> Result<u64> {
+        let url = format!(
+            "http://127.0.0.1:{}/benchmark/recorded?boundary={boundary}&after={after}",
+            metrics_port()
+        );
+        let answer = http.get(url).send().await?.error_for_status()?;
+        Ok(answer.json().await?)
+    }
+
     /// The loopback URL a `bench` build serves its heap profile at, which
     /// [`crate::profile::HeapProfiler`] starts and reads.
     #[must_use]

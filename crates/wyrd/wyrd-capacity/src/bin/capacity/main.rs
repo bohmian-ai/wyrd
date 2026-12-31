@@ -488,7 +488,7 @@ mod tests {
             .find(|criterion| criterion.id == id)
             .expect("declared criterion");
         match criterion.rule.over {
-            Over::Median => (Some(Outcome::Missed), Verdict::Valid),
+            Over::Median | Over::Each => (Some(Outcome::Missed), Verdict::Valid),
             Over::Every => (Some(Outcome::Invalid), Verdict::Invalid),
         }
     }
@@ -1027,8 +1027,8 @@ mod tests {
 
     /// Previous performance targets apply in neither ordinary nor profiled
     /// sweeps: a case whose pooled p99 would miss the old overhead target
-    /// keeps that target inapplicable in both, its row's Target cell reads
-    /// `none`, and the profiled sweep marks its mode and every VALID row
+    /// keeps that target inapplicable in both, its row's Target cell names
+    /// only the current goal it misses, and the profiled sweep marks its mode and every VALID row
     /// diagnostic while its case report keeps the profile's capture notes.
     ///
     /// # Panics
@@ -1092,14 +1092,16 @@ mod tests {
             "{printed}"
         );
         assert!(
-            row.ends_with("| none | 01-direct-verify-direct-verify-c64.json |"),
+            row.ends_with(
+                "| agent-overhead-p99: missed | 01-direct-verify-direct-verify-c64.json |"
+            ),
             "{row}"
         );
         let target = |record: &crate::summary::CaseRecord| {
             record.record.as_ref().expect("record").steps[0]
                 .criteria
                 .iter()
-                .filter(|judgment| judgment.criterion.contains("overhead"))
+                .filter(|judgment| judgment.criterion == "overhead-p99")
                 .map(|judgment| {
                     (
                         judgment.criterion.clone(),

@@ -272,6 +272,25 @@ impl Envelopes {
         }
     }
 
+    /// The union of the execution's model and tool intervals, overlaps
+    /// between its concurrent Agents counted once; `None` for an execution
+    /// that reached neither.
+    #[cfg(feature = "bench")]
+    fn waits(&self) -> Option<Duration> {
+        let recorded = self
+            .0
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waits: Vec<Interval> = Envelope::ALL
+            .iter()
+            .zip(recorded.iter())
+            .filter(|(envelope, _)| matches!(envelope, Envelope::Model | Envelope::Tool))
+            .flat_map(|(_, intervals)| intervals.iter().copied())
+            .collect();
+        (!waits.is_empty()).then(|| union(&waits))
+    }
+
     /// Each reached envelope's part and the union of its intervals.
     #[cfg(feature = "bench")]
     fn parts(&self) -> Vec<(&'static str, Duration)> {
@@ -409,7 +428,9 @@ impl ExecutionTelemetry {
     /// [`Phase::direct_boundary`] and the time outside every phase at
     /// [`DIRECT_OUTSIDE_BOUNDARY`], so each duration is counted once, then
     /// that outside time's [`DIRECT_OUTSIDE_SPLIT`] diagnostic parts, plus
-    /// each reached [`Envelope`]'s union nested inside the engine; no
+    /// each reached [`Envelope`]'s union nested inside the engine. One whose
+    /// Agents called a model or tool is recorded again at [`AGENT_BOUNDARY`],
+    /// with only those calls excluded; no
     /// benchmark reads a queued execution's timing, so it keeps its
     /// histograms.
     fn emit(&self, outcome: &'static str, failed: bool) {
@@ -460,6 +481,15 @@ impl ExecutionTelemetry {
                 Some(verifier),
                 &parts,
             );
+            if let Some(waits) = self.envelopes.waits() {
+                wyrd_benchmark::record_timing(
+                    &tracing::Span::current(),
+                    AGENT_BOUNDARY,
+                    outcome,
+                    total,
+                    Some(waits),
+                );
+            }
             return;
         }
         for (phase, intervals) in Phase::ALL.iter().zip(ledger.iter()) {
@@ -515,6 +545,12 @@ pub fn record_submission(arrival: Option<RequestArrival>, outcome: &'static str)
             .record(arrival.instant().elapsed().as_secs_f64());
     }
 }
+
+/// The benchmark timing boundary of one direct execution that called a
+/// model or a tool: its whole time, with the union of its model and tool
+/// intervals excluded.
+#[cfg(feature = "bench")]
+const AGENT_BOUNDARY: &str = "verification.agent";
 
 /// The benchmark timing boundary of one durably completed queued execution,
 /// from its admission until its winning completion committed.
@@ -887,6 +923,17 @@ mod tests {
         assert!(
             within("verification.direct", 2, 200, 210),
             "envelopes never reduce the total"
+        );
+        let agent = part(AGENT_BOUNDARY);
+        assert_eq!(agent.count, 1, "an execution without Agent calls has none");
+        let excluded = agent
+            .excluded
+            .as_ref()
+            .and_then(wyrd_benchmark::Distribution::maximum);
+        assert!(
+            excluded
+                .is_some_and(|bucket| bucket.lowest <= 100_000_000 && bucket.highest >= 100_000_000),
+            "70 ms of overlapping model calls and 30 ms of tools, each moment once: {excluded:?}"
         );
     }
 }

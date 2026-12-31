@@ -36,7 +36,7 @@ use wyrd_capacity::capacity::{
     release_binary,
 };
 use wyrd_capacity::experiment::{
-    ExperimentError, Level, Phase, Reading, Repetition, Role, Step, Workload,
+    DRIVER_CORES, ExperimentError, Level, Phase, Reading, Repetition, Role, Step, Workload,
 };
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing, Reply};
 use wyrd_capacity::profile::{ProfileMode, ProfileNote};
@@ -44,6 +44,7 @@ use wyrd_capacity::release_server::{LocalServer, Metrics, PeakSampler, SERVER_UR
 use wyrd_client::Bifrost;
 use wyrd_client::state::WyrdState;
 use wyrd_client::transport::trace::with_benchmark_labels;
+use wyrd_client::verify::Submission;
 use wyrd_spec::card::agent::BuiltinTool;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
@@ -57,7 +58,7 @@ use crate::verification::driver::{Call, ForeignDriver, Language, unsequenced};
 use crate::verification::reconcile::{Owed, reconcile};
 use crate::verification::workload::{
     AGENTS, ASSERT_VERIFIER, Application, Bound, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
-    JUDGE_VERIFIER, SINGLE_VERIFIER, Tenant, canonical_context, connect, context, failing,
+    JUDGE_VERIFIER, Ledger, SINGLE_VERIFIER, Tenant, canonical_context, connect, context, failing,
 };
 use crate::verification::{
     ADMISSION_REFUSAL, APPLICATIONS, BACKLOG_LIMIT_SECONDS, CLIENTS, OVERHEAD_LIMIT_MS,
@@ -93,6 +94,25 @@ const COMPLETED: &str = "completed";
 
 /// The benchmark case of a direct `verify`.
 const DIRECT_CASE: &str = "direct-verify";
+
+/// The server timing boundary of one direct execution whose Agents called a
+/// model or a tool, the union of those calls excluded.
+const AGENT_TIMING: &str = "verification.agent";
+
+/// The server timing boundary of one queued execution, from its admission
+/// until its winning completion committed.
+const COMMITTED: &str = "verification.queued.committed";
+
+/// The outer HTTP middleware's request duration, from arrival until the
+/// encoded response was handed off.
+const HTTP_DURATION: &str = "wyrd_http_request_duration_seconds";
+
+/// The series of an answered direct `verify` request in [`HTTP_DURATION`].
+const EXECUTE_ANSWERED: [(&str, &str); 3] = [
+    ("method", "POST"),
+    ("path", "/v1/verification/execute"),
+    ("status", "200"),
+];
 
 /// The benchmark case of a direct `verify` of the judge Verifier, whose
 /// Agent check makes one local model call.
@@ -206,6 +226,10 @@ pub const FIXTURE_ROOTS: [(&str, bool, &[&str]); 1] = [(FIXTURE_ROOT, false, &["
 /// Why an assertion step has no local provider observations.
 const NO_PROVIDER: &str = "an assertion check calls no provider";
 
+/// Why a queued step judges no verdict as it runs.
+const READ_BACK: &str =
+    "inapplicable: a queued verdict is judged by the complete readback after the last window";
+
 /// Why a step other than the canonical one has no per-request ledger.
 const NOT_CANONICAL: &str = "only the canonical workload's Agents run code";
 
@@ -318,14 +342,15 @@ impl Op {
     }
 
     /// Whether `inputs`, as retained for arrival `sequence`, are exactly
-    /// what that arrival sent.
+    /// what that arrival sent, in the tagged form a JSON slot is stored in.
     pub(super) fn retained(self, sequence: u64, inputs: &serde_json::Value) -> bool {
         let slot = if self == Self::Judge {
             JUDGE_SLOT
         } else {
             "context"
         };
-        inputs[slot] == self.arrival(sequence).1
+        *inputs
+            == serde_json::json!({ slot: { "kind": "json", "value": self.arrival(sequence).1 } })
     }
 
     /// Whether the retained `requirements` hold the tool calls their
@@ -466,6 +491,10 @@ struct Measured {
     /// Result-ready latency of every acknowledged direct call, in the order
     /// of `latencies_us`; empty where the step times only call return.
     ready_us: Vec<u64>,
+    /// In a paced window, every acknowledged call's time from its due slot
+    /// until its result was ready, microseconds, in the order of
+    /// `latencies_us`.
+    scheduled_us: Vec<u64>,
     /// Refused calls by stable code.
     errors: BTreeMap<String, u64>,
     /// Direct judgments whose verdict was not the expected one.
@@ -564,6 +593,10 @@ impl Measured {
         match (call.error, call.execution_id, call.outcome) {
             (Some(code), _, _) => self.record(sample.returned_us, Err(&code), call.late),
             (None, Some(execution), Some(outcome)) => {
+                self.scheduled_us.extend(
+                    call.lateness_ns
+                        .map(|lateness| (lateness + call.ready_ns) / 1_000),
+                );
                 self.acknowledged(op, call.sequence, sample, (execution, &outcome), call.late);
             }
             _ => self.record(sample.returned_us, Err(INCOMPLETE_REPORT), call.late),
@@ -574,6 +607,7 @@ impl Measured {
     fn merge(&mut self, other: Self) {
         self.latencies_us.extend(other.latencies_us);
         self.ready_us.extend(other.ready_us);
+        self.scheduled_us.extend(other.scheduled_us);
         self.executions.extend(other.executions);
         self.lateness_us.extend(other.lateness_us);
         self.woke_us.extend(other.woke_us);
@@ -1061,18 +1095,7 @@ impl Bench {
         }
         set_gateway(&mut repetition, &population, op, clean);
         if op == Op::Canonical {
-            let sequences: Vec<u64> = measured
-                .executions
-                .iter()
-                .map(|owed| owed.sequence)
-                .collect();
-            let (unreconciled, problems) = ledger.unreconciled(&sequences, clean);
-            repetition.set("unreconciled", Reading::count(unreconciled));
-            if !problems.is_empty() {
-                repetition
-                    .observations
-                    .push(format!("unreconciled canonical work: {problems:?}"));
-            }
+            set_ledger(&mut repetition, &ledger, &measured);
         } else {
             repetition.set(
                 "unreconciled",
@@ -1127,7 +1150,19 @@ impl Bench {
                 lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
             });
             set_late(&mut repetition, &measured);
+            repetition.set(
+                "scheduled_ready_p99_ms",
+                Reading::percentile(&measured.scheduled_us, 0.99, 1e3),
+            );
+            if measured.scheduled_us.len() as u64 != acknowledged {
+                repetition.invalid.push(format!(
+                    "client timing: {acknowledged} acknowledged calls but {} timed from their due slot",
+                    measured.scheduled_us.len()
+                ));
+            }
         }
+        set_server_http(&mut repetition, &population, acknowledged);
+        set_agent_overhead(&mut repetition, &population, op, acknowledged);
         repetition.set(
             "server_concurrency",
             server_concurrency(&population, usage.seconds),
@@ -1154,6 +1189,147 @@ impl Bench {
         repetition
             .observations
             .extend(components(&population, measured.latencies_us.len()));
+        if !measured.errors.is_empty() {
+            repetition
+                .observations
+                .push(format!("refusals by code: {:?}", measured.errors));
+        }
+        self.owed.extend(measured.executions);
+        Ok(repetition)
+    }
+
+    /// One queued L1 repetition: `step`'s depth of executions kept
+    /// outstanding for `window` ([`refill`]), then drained. Only completions
+    /// committed between the window's two server snapshots are its work, over
+    /// the seconds between them on that same clock; the server must have
+    /// credited exactly the submissions it accepted once the queue drained,
+    /// or the window is invalid. A canonical step reconciles the provider's
+    /// ledger as a direct one does, and every accepted execution, warmup
+    /// included, is kept for the complete readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for an undeclared depth or a failed read.
+    async fn queued(
+        &mut self,
+        step: &Step,
+        phase: Phase,
+        window: Duration,
+    ) -> Result<Repetition, ExperimentError> {
+        let op = Op::direct(step);
+        let server = self.server()?;
+        let depth = step.number("depth").ok_or_else(|| {
+            ExperimentError::workload(format!("step `{}` declares no depth", step.id))
+        })?;
+        drop(self.conversations.take());
+        let (opened, first) = Window::open(server)
+            .await
+            .map_err(ExperimentError::workload)?;
+        let opening = timings(server).await?;
+        let credited = opening
+            .series
+            .iter()
+            .filter(|series| series.boundary == COMMITTED)
+            .map(|series| series.count)
+            .sum();
+        let client_opened = process_cpu_seconds(std::process::id());
+        let client_memory = PeakSampler::start(std::process::id());
+        let stop = Instant::now() + window;
+        let work = async {
+            let closing = async {
+                tokio::time::sleep_until(stop).await;
+                let cpu = process_cpu_seconds(std::process::id());
+                (timings(server).await, cpu)
+            };
+            let load = refill(
+                server,
+                &self.states,
+                (op, phase.label()),
+                depth,
+                (credited, stop),
+            );
+            tokio::join!(load, closing)
+        };
+        let ((measured, (closing, client_stopped)), usage, at_stop) = opened
+            .measure(server, stop.into_std(), work)
+            .await
+            .map_err(ExperimentError::workload)?;
+        let (measured, closing) = (measured?, closing?);
+        let drained = drain(server, stop).await?;
+        let accepted = measured.executions.len() as u64;
+        let population = Population::collect(
+            server,
+            &opening,
+            &[Expected {
+                boundary: COMMITTED,
+                outcome: wyrd_benchmark::SUCCESS,
+                case: wyrd_benchmark::UNLABELLED,
+                phase: wyrd_benchmark::UNLABELLED,
+                count: accepted,
+            }],
+        )
+        .await;
+        let last = scrape(server).await?;
+        let ledger = self.conversations.take();
+        let seconds = closing.taken_ns.saturating_sub(opening.taken_ns) as f64 / 1e9;
+        let within = Population::between(&opening, closing).map_err(ExperimentError::workload)?;
+        let mut repetition = Repetition {
+            seconds,
+            processes: vec![PROCESS.to_owned()],
+            server_cpu_seconds: usage.server_cpu_seconds,
+            peak_memory_bytes: usage.peak_memory_bytes,
+            opening_memory_bytes: usage.opening_memory_bytes,
+            memory_interval_ms: PEAK_SAMPLE_INTERVAL_MS,
+            driver_cpu_seconds: usage.driver_cpu_seconds,
+            ..Repetition::default()
+        };
+        set_workers(
+            &mut repetition,
+            usage.worker_cpu_seconds,
+            usage.worker_peak_memory_bytes,
+        );
+        set_worker_churn(
+            &mut repetition,
+            &worker_events(&first),
+            &worker_events(&at_stop),
+        );
+        set_client_process(
+            &mut repetition,
+            None,
+            elapsed(client_opened, client_stopped),
+            client_memory,
+        );
+        population.validate(&mut repetition, "measured");
+        let backlog = backlog(&first);
+        if backlog > 0.0 {
+            repetition.invalid.push(format!(
+                "the window opened with {backlog} queued items, not a drained queue"
+            ));
+        }
+        set_commits(&mut repetition, &within, &population, seconds);
+        set_client(&mut repetition, &measured);
+        repetition.set(
+            "driver_headroom",
+            usage.driver_cpu_seconds.map_or_else(
+                || Reading::missing("the driver CPU was unreadable"),
+                |cpu| Reading::exact(1.0 - cpu / usage.seconds / f64::from(DRIVER_CORES)),
+            ),
+        );
+        if op == Op::Canonical {
+            set_ledger(&mut repetition, &ledger, &measured);
+        } else {
+            repetition.set(
+                "unreconciled",
+                Reading::missing(format!("inapplicable: {NOT_CANONICAL}")),
+            );
+        }
+        repetition.set("wrong", Reading::missing(READ_BACK));
+        repetition.set("errors", Reading::count(measured.unexpected(None)));
+        repetition.set("lost_writes", lost_writes(&first, &last));
+        repetition.set("drain_seconds", drained);
+        repetition
+            .observations
+            .extend(components(&population, measured.executions.len()));
         if !measured.errors.is_empty() {
             repetition
                 .observations
@@ -1516,7 +1692,8 @@ impl Workload for Bench {
         note
     }
 
-    /// Runs `step` for `window`: closed loop at L1, the whole open-loop
+    /// Runs `step` for `window`: direct calls or refilled submissions at
+    /// L1, the whole open-loop
     /// sequence and its drain at L2. A warmup runs the same work.
     ///
     /// # Errors
@@ -1532,6 +1709,9 @@ impl Workload for Bench {
         window: Duration,
     ) -> Result<Repetition, ExperimentError> {
         match self.level {
+            Level::One if step.text("op") == Some("submit") => {
+                Box::pin(self.queued(step, phase, window)).await
+            }
             Level::One => self.closed(step, phase, window).await,
             Level::Two => Box::pin(self.competing(step, window)).await,
         }
@@ -1931,11 +2111,7 @@ async fn drive(
                         break;
                     }
                     tokio::time::sleep_until(due).await;
-                    let offset = due.saturating_duration_since(pace.start);
-                    let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
-                    let late = micros(due);
-                    measured.lateness_us.push((offset, late));
-                    measured.woke_us.push(late);
+                    measured.woke_us.push(micros(due));
                 } else if Instant::now() >= stop {
                     break;
                 }
@@ -1956,8 +2132,17 @@ async fn drive(
                     phase,
                     observe.verify(verifier, inputs),
                 ));
+                let due = pace.map(|pace| (pace.start, pace.due(index, k)));
+                if let Some((start, due)) = due {
+                    let offset = due.saturating_duration_since(start);
+                    let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
+                    measured.lateness_us.push((offset, micros(due)));
+                }
                 let (returned, sample) =
                     Sample::take(call, async |result| materialize(result)).await;
+                if let (Some((_, due)), Ok(_)) = (due, &returned) {
+                    measured.scheduled_us.push(micros(due));
+                }
                 measured.judged(op, next, sample, returned, Instant::now() >= stop);
             }
             measured
@@ -2006,6 +2191,23 @@ fn unrecorded(requirements: &[RequirementDetails]) -> impl Iterator<Item = &'sta
                         && record.output_sha256.is_some())
         })
     })
+}
+
+/// Sets `unreconciled`, the provider `ledger`'s disagreements with every
+/// acknowledged canonical execution of `measured`, naming the first.
+fn set_ledger(repetition: &mut Repetition, ledger: &Ledger, measured: &Measured) {
+    let sequences: Vec<u64> = measured
+        .executions
+        .iter()
+        .map(|owed| owed.sequence)
+        .collect();
+    let (unreconciled, problems) = ledger.unreconciled(&sequences, measured.errors.is_empty());
+    repetition.set("unreconciled", Reading::count(unreconciled));
+    if !problems.is_empty() {
+        repetition
+            .observations
+            .push(format!("unreconciled canonical work: {problems:?}"));
+    }
 }
 
 /// Sets the client call-return percentiles from `measured`.
@@ -2258,6 +2460,186 @@ fn set_envelopes(repetition: &mut Repetition, population: &Population, op: Op) {
             ));
         }
     }
+}
+
+/// Sets the outer HTTP p99 of the `acknowledged` direct requests; a count
+/// other than theirs makes the repetition invalid, since the middleware
+/// records each request before its response leaves.
+fn set_server_http(repetition: &mut Repetition, population: &Population, acknowledged: u64) {
+    let answered = population.histogram(HTTP_DURATION, &EXECUTE_ANSWERED);
+    let recorded = answered.as_ref().map_or(0, Distribution::len);
+    if recorded != acknowledged {
+        repetition.invalid.push(format!(
+            "the server timed {recorded} answered `verify` requests for {acknowledged} acknowledged calls"
+        ));
+    }
+    repetition.set(
+        "server_http_p99_ms",
+        answered.map_or_else(Reading::missing, |answered| {
+            Reading::quantile(&answered, 0.99, NANOS_PER_MS)
+        }),
+    );
+}
+
+/// Sets the p99 of each canonical execution's time less the union of its
+/// model and tool intervals. Every one of the `acknowledged` executions must
+/// have recorded it, or the repetition is invalid; a step without tool work
+/// has none.
+fn set_agent_overhead(
+    repetition: &mut Repetition,
+    population: &Population,
+    op: Op,
+    acknowledged: u64,
+) {
+    const ID: &str = "agent_overhead_p99_ms";
+    if op != Op::Canonical {
+        repetition.set(
+            ID,
+            Reading::missing(format!("inapplicable: {NOT_CANONICAL}")),
+        );
+        return;
+    }
+    let residuals = population.residuals(AGENT_TIMING, COMPLETED);
+    let recorded = residuals.as_ref().map_or(0, Distribution::len);
+    if recorded != acknowledged {
+        repetition.invalid.push(format!(
+            "{recorded} executions timed their model and tool calls for {acknowledged} acknowledged calls"
+        ));
+    }
+    repetition.set(
+        ID,
+        residuals.map_or_else(Reading::missing, |residuals| {
+            Reading::quantile(&residuals, 0.99, NANOS_PER_MS)
+        }),
+    );
+}
+
+/// Submits `op` arrivals through `states` in turn, keeping `depth`
+/// executions outstanding on `server` until `stop`: the first `depth` at
+/// once, then one for each execution whose completion the server credits
+/// past `opening`, the credits it had recorded before any was sent. It
+/// waits on that one count and never asks after an execution. A refused
+/// submission is not replaced, so its slot stays empty. Returns once every
+/// submission sent was answered.
+///
+/// # Errors
+///
+/// Returns a workload error when the server's count is unreadable.
+async fn refill(
+    server: &LocalServer,
+    states: &[WyrdState],
+    (op, phase): (Op, &'static str),
+    depth: u64,
+    (opening, stop): (u64, Instant),
+) -> Result<Measured, ExperimentError> {
+    let http = reqwest::Client::new();
+    let mut tasks = JoinSet::new();
+    let mut measured = Measured::default();
+    let mut committed = opening;
+    let mut sent = 0;
+    let mut answered = |joined: Result<_, tokio::task::JoinError>| match joined {
+        Ok((sequence, latency_us, Ok(execution))) => {
+            measured.executions.push(Owed {
+                execution,
+                sequence,
+                op,
+            });
+            measured.record(latency_us, Ok(true), false);
+        }
+        Ok((_, latency_us, Err(code))) => {
+            let code: String = code;
+            measured.record(latency_us, Err(&code), false);
+        }
+        Err(_) => measured.record(0, Err("panicked"), false),
+    };
+    loop {
+        while sent < depth + committed.saturating_sub(opening) && Instant::now() < stop {
+            let sequence = sent;
+            sent += 1;
+            let state = states[usize::try_from(sequence).unwrap_or(0) % states.len()].clone();
+            tasks.spawn(async move {
+                let sending = Instant::now();
+                let submitted = with_benchmark_labels(QUEUED_CASE, phase, async {
+                    let run = state.run_for_card("model")?;
+                    let (verifier, inputs) = op.arrival(sequence);
+                    run.observe().submit(verifier, inputs).await
+                })
+                .await;
+                let submitted = match submitted {
+                    Ok(Submission::Queued(execution)) => Ok(*execution.id()),
+                    Ok(Submission::Recorded) => Err("recorded-not-queued".to_owned()),
+                    Err(error) => Err(error.code().to_owned()),
+                };
+                (sequence, micros(sending), submitted)
+            });
+        }
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(stop) => break,
+            count = server.recorded(&http, COMMITTED, committed) => {
+                committed = count.map_err(ExperimentError::workload)?;
+            }
+        }
+        while let Some(joined) = tasks.try_join_next() {
+            answered(joined);
+        }
+    }
+    while let Some(joined) = tasks.join_next().await {
+        answered(joined);
+    }
+    Ok(measured)
+}
+
+/// Sets what a queued window's commits show: `within`, those between its two
+/// snapshots, `seconds` apart on the server's clock, are the durable
+/// completions it earns and its mean outstanding depth; `drained` adds the
+/// ones that committed in the drain, so every submission's latency and
+/// queue wait is in its percentiles.
+fn set_commits(
+    repetition: &mut Repetition,
+    within: &Population,
+    drained: &Population,
+    seconds: f64,
+) {
+    let earned = within.count(COMMITTED);
+    repetition.set("verifications", Reading::count(earned));
+    repetition.set(
+        "verifications_after_window",
+        Reading::count(drained.count(COMMITTED).saturating_sub(earned)),
+    );
+    let commits = drained.elapsed(COMMITTED, wyrd_benchmark::SUCCESS);
+    let waits = drained.histogram(QUEUE_WAIT, &[SUBMITTED]);
+    for (id, q) in [
+        ("commit_p50_ms", 0.5),
+        ("commit_p95_ms", 0.95),
+        ("commit_p99_ms", 0.99),
+    ] {
+        repetition.set(
+            id,
+            commits.as_ref().map_or_else(
+                || Reading::missing("no queued execution committed"),
+                |commits| Reading::quantile(commits, q, NANOS_PER_MS),
+            ),
+        );
+    }
+    for (id, q) in [("queue_wait_p50_ms", 0.5), ("queue_wait_p99_ms", 0.99)] {
+        repetition.set(
+            id,
+            waits.as_ref().map_or_else(Reading::missing, |waits| {
+                Reading::quantile(waits, q, NANOS_PER_MS)
+            }),
+        );
+    }
+    repetition.set(
+        "outstanding_depth",
+        match within.elapsed(COMMITTED, wyrd_benchmark::SUCCESS) {
+            Some(commits) if seconds > 0.0 => {
+                let (low, high) = commits.total_bounds();
+                Reading::bounded(low as f64, high as f64, seconds * 1e9).with_samples(commits.len())
+            }
+            _ => Reading::missing("no queued execution committed in the window"),
+        },
+    );
 }
 
 /// Sets each [`OVERHEAD_TAILS`] count of completed direct executions whose
@@ -2998,6 +3380,26 @@ mod tests {
             "whole microseconds, rounded down"
         );
         assert_eq!(measured.ready_us, [6_000, 12_000, 8_000]);
+        assert!(
+            measured.scheduled_us.is_empty(),
+            "an unpaced call has no due slot"
+        );
+        let mut paced = Measured::default();
+        let mut started_late = call(
+            0,
+            4_000_000,
+            6_000_000,
+            true,
+            Some(outcome(0, "passed", &AGENTS)),
+            None,
+        );
+        started_late.lateness_ns = Some(1_500_000);
+        paced.reported(Op::Canonical, started_late);
+        assert_eq!(
+            (paced.ready_us[0], paced.scheduled_us[0], paced.late),
+            (6_000, 7_500, 1),
+            "a late start counts from the due slot, and a late answer keeps its latency"
+        );
         let sequences: Vec<u64> = measured
             .executions
             .iter()
@@ -3256,6 +3658,110 @@ mod tests {
             !super::observed_components(&wyrd_capacity::capacity::Population::default()),
             "an empty window has no component"
         );
+    }
+
+    /// A queued window earns only the completions committed between its two
+    /// snapshots; one committing in the drain keeps its latency but adds no
+    /// throughput, and nothing committed earns zero, whatever was submitted.
+    ///
+    /// # Panics
+    /// Panics when a drain commit is credited to the window or lost from the
+    /// percentiles.
+    #[test]
+    fn only_commits_inside_the_window_are_its_work() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let commit = |millis| {
+            wyrd_benchmark::record_timing(
+                &tracing::Span::none(),
+                super::COMMITTED,
+                wyrd_benchmark::SUCCESS,
+                Duration::from_millis(millis),
+                None,
+            );
+        };
+        let population = |from: &_, to| {
+            wyrd_capacity::capacity::Population::between(from, to).expect("one process")
+        };
+        let opening = wyrd_benchmark::snapshot();
+        let held = population(&opening, wyrd_benchmark::snapshot());
+        commit(100);
+        commit(100);
+        let closing = wyrd_benchmark::snapshot();
+        commit(900);
+        let drained = population(&opening, wyrd_benchmark::snapshot());
+
+        let mut window = Repetition::default();
+        let within = population(&opening, closing);
+        super::set_commits(&mut window, &within, &drained, 0.1);
+        assert_eq!(window.reading("verifications").value, Some(2.0));
+        assert_eq!(
+            window.reading("verifications_after_window").value,
+            Some(1.0)
+        );
+        let p99 = window.reading("commit_p99_ms");
+        assert_eq!(p99.samples, Some(3));
+        assert!(p99.value.is_some_and(|high| high >= 900.0), "{p99:?}");
+        let depth = window.reading("outstanding_depth");
+        assert!(
+            depth.above.is_some_and(|low| low < 2.0) && depth.value.is_some_and(|high| high >= 2.0),
+            "two 100 ms executions over 100 ms: {depth:?}"
+        );
+
+        let mut blocked = Repetition::default();
+        super::set_commits(&mut blocked, &held, &drained, 0.1);
+        assert_eq!(blocked.reading("verifications").value, Some(0.0));
+        assert_eq!(
+            blocked.reading("verifications_after_window").value,
+            Some(3.0)
+        );
+    }
+
+    /// The server's own p99s are evidence only when it timed every
+    /// acknowledged call: the HTTP duration counts the answered `verify`
+    /// requests alone, the Agent overhead excludes its waits, and one call
+    /// either misses makes the window invalid.
+    ///
+    /// # Panics
+    /// Panics when another request is counted, a wait reaches the overhead,
+    /// or an untimed call passes.
+    #[test]
+    fn server_latencies_must_cover_every_acknowledged_call() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let before = wyrd_benchmark::snapshot();
+        for (path, status) in [
+            ("/v1/verification/execute", "200"),
+            ("/v1/verification/execute", "503"),
+            ("/v1/verification/submit", "200"),
+        ] {
+            metrics::histogram!(super::HTTP_DURATION, "method" => "POST", "path" => path, "status" => status)
+                .record(0.000_3);
+        }
+        wyrd_benchmark::record_timing(
+            &tracing::Span::none(),
+            super::AGENT_TIMING,
+            super::COMPLETED,
+            Duration::from_millis(10),
+            Some(Duration::from_micros(9_600)),
+        );
+        let population =
+            wyrd_capacity::capacity::Population::between(&before, wyrd_benchmark::snapshot())
+                .expect("one process");
+        for (acknowledged, problems) in [(1, 0), (2, 2)] {
+            let mut window = Repetition::default();
+            super::set_server_http(&mut window, &population, acknowledged);
+            super::set_agent_overhead(&mut window, &population, Op::Canonical, acknowledged);
+            assert_eq!(window.invalid.len(), problems, "{:?}", window.invalid);
+            for (id, limit) in [
+                ("server_http_p99_ms", 0.31),
+                ("agent_overhead_p99_ms", 0.41),
+            ] {
+                let reading = window.reading(id);
+                assert!(
+                    reading.value.is_some_and(|high| high < limit),
+                    "{id}: {reading:?}"
+                );
+            }
+        }
     }
 
     /// A judge step reports each recorded Gateway phase and wait under its

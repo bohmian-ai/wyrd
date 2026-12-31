@@ -504,7 +504,7 @@ mod tests {
         let counts: Vec<(usize, usize)> = Category::ALL
             .map(|category| (category.routine().len(), category.cases().len()))
             .to_vec();
-        assert_eq!(counts, [(5, 23), (5, 8), (12, 14), (7, 42)]);
+        assert_eq!(counts, [(5, 27), (5, 8), (12, 14), (7, 42)]);
     }
 
     /// `--list-cases` names every exact selector once with its routine or

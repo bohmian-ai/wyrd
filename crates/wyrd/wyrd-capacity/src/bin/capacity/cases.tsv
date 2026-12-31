@@ -27,6 +27,10 @@ verification	direct-verify	direct-verify-assert-python-r4000	targeted
 verification	direct-verify	direct-verify-assert-typescript-r2000	targeted
 verification	direct-verify	direct-verify-assert-typescript-r3000	targeted
 verification	direct-verify	direct-verify-assert-typescript-r4000	targeted
+verification	direct-verify	queued-verify-assert-d32	targeted
+verification	direct-verify	queued-verify-assert-d64	targeted
+verification	direct-verify	queued-verify-assert-d128	targeted
+verification	direct-verify	queued-verify-d64	targeted
 gateway	overhead	buffered-1kib-capture-metadata.c1	routine
 gateway	overhead	buffered-1kib-capture-metadata.c64	routine
 gateway	overhead	streamed-1kib-capture-metadata.c64	routine

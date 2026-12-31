@@ -485,6 +485,11 @@ mod tests {
         json!({ "evidence": {}, "requirements": requirements, "steps": [] })
     }
 
+    /// The retained input of arrival `sequence`, as a JSON slot is stored.
+    fn input(sequence: u64) -> String {
+        json!({ "context": { "kind": "json", "value": canonical_context(sequence) } }).to_string()
+    }
+
     /// Reads the right rows of every execution of `owed` but those `skip`
     /// picks into a slice.
     fn read(owed: &[Owed], skip: impl Fn(&Owed) -> bool) -> Slice<'_> {
@@ -497,8 +502,7 @@ mod tests {
                 "passed"
             };
             slice.summary(&id, "completed", verdict);
-            let inputs = json!({ "context": canonical_context(owed.sequence) });
-            slice.history(&id, "input", &inputs.to_string());
+            slice.history(&id, "input", &input(owed.sequence));
             slice.history(
                 &id,
                 "output",
@@ -548,7 +552,6 @@ mod tests {
                 .to_string()
         };
         let id = of(0);
-        let input = |sequence: u64| json!({ "context": canonical_context(sequence) }).to_string();
         let judge = |verdict: &str, input: &str, output: &str| {
             let mut slice = read(&owed, |owed| owed.sequence == 0);
             slice.summary(&id, "completed", verdict);

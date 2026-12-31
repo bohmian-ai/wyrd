@@ -1,3 +1,5 @@
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

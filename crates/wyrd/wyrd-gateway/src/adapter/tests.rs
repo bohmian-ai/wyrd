@@ -3,6 +3,8 @@
 //! Agreement between `check` and `prepare`, native pass-through, the relay,
 //! and the fixtures each protocol's own tests also drive.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod capture;
 
 use std::num::NonZeroU32;

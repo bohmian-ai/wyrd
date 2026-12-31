@@ -4,6 +4,8 @@
 //! [`TokenCounts`] and which subsets it reports, through its [`Wire`]. This
 //! module finds that object in an answer and normalizes the counts once.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::borrow::Cow;
 
 use serde::Serialize;

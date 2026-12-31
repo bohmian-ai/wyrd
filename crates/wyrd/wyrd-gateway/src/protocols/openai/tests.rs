@@ -1,6 +1,8 @@
 //! `OpenAI` pass-through, Embeddings, Images, Audio, Batches and Responses
 //! through HTTP dispatch.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -30,10 +32,6 @@ use crate::{BuiltinEndpoints, PreparedDeployment, RequestJson};
 /// An OpenAI-compatible deployment receives the caller body unchanged except
 /// for the native model, authenticated only by the provider credential, and
 /// its usage is normalized and kept canonically.
-///
-/// A large body with escapes and extension members reaches the provider
-/// byte-identical apart from its model, serialized once into a buffer sized
-/// up front that never grows and keeps little spare capacity.
 #[tokio::test]
 async fn compatible_passthrough_rewrites_model_and_uses_provider_credential() {
     let server = MockServer::start().await;
@@ -90,7 +88,28 @@ async fn compatible_passthrough_rewrites_model_and_uses_provider_credential() {
             .all(|name| !name.as_str().starts_with("wyrd-")),
         "no gateway or caller headers reach the provider"
     );
+}
 
+/// A large body with escapes and extension members reaches an
+/// OpenAI-compatible provider byte-identical apart from its model, serialized
+/// once into a buffer sized up front that never grows and keeps little spare
+/// capacity.
+#[tokio::test]
+async fn compatible_passthrough_keeps_a_large_extended_body() {
+    let server = MockServer::start().await;
+    answer(
+        &server,
+        "/compat/chat/completions",
+        "authorization",
+        "Bearer sk-deepseek",
+        json!({"id": "c1", "choices": []}),
+    )
+    .await;
+    let target = deployment(
+        "deepseek/deepseek-chat",
+        json!({"openai_compatible": {"base_url": format!("{}/compat/", server.uri())}}),
+        bearer(),
+    );
     let extended = json!({
         "messages": [{"role": "user", "content": format!("{}\"\\\n☃\u{0}", "x".repeat(1 << 20))}],
         "model": "deepseek/deepseek-chat",
@@ -112,7 +131,7 @@ async fn compatible_passthrough_rewrites_model_and_uses_provider_credential() {
     let mut expected = extended.clone();
     expected["model"] = json!("deepseek-chat");
     assert_eq!(
-        String::from_utf8(requests[1].body.clone()).expect("utf-8 body"),
+        String::from_utf8(requests[0].body.clone()).expect("utf-8 body"),
         serde_json::to_string(&expected).expect("serializes"),
         "only the model changes, escapes and extensions included"
     );

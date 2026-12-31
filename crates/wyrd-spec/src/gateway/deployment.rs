@@ -1,5 +1,7 @@
 //! Provider deployment, adapter, and upstream authentication contracts.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Deserializer, Serialize};

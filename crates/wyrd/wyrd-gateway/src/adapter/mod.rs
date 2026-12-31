@@ -23,6 +23,8 @@
 //! sharing that variant differ there only once its arm also matches the
 //! distinguished wire.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod http;
 mod stream;
 

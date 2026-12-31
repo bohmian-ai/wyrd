@@ -1,5 +1,7 @@
 //! `OpenAI` Chat Completions translation to and from Anthropic Messages.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod stream;
 
 use serde::Deserialize;

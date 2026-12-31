@@ -11,6 +11,8 @@
 //! a new event or usage member changes one protocol module. A rule only one
 //! provider needs belongs in that provider's binding, never here.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 pub(crate) mod anthropic;
 pub(crate) mod google;
 pub(crate) mod jev;

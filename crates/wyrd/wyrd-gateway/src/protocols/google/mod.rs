@@ -1,6 +1,8 @@
 //! `OpenAI` Chat Completions translation to and from Google `GenerateContent`,
 //! shared by the Gemini and Vertex providers, and Gemini [`decisions`].
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 pub(crate) mod decisions;
 
 use std::collections::{HashMap, HashSet};

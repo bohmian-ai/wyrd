@@ -1,5 +1,7 @@
 //! Chat Completions translation to Anthropic Messages through HTTP dispatch.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
@@ -227,14 +229,16 @@ async fn interleaved_calls_keep_their_own_index_and_arguments() {
     assert_eq!(end.usage.normalized, Some(tokens_with(10, 9, &[])));
 }
 
-/// A broken tool stream ends in the terminal error, never in a finish reason a
-/// caller could act on, and reports no usage.
-#[tokio::test]
-async fn broken_tool_streams_never_finish() {
+/// Name, events after `message_start`, and whether `message_stop` follows, of
+/// one broken stream.
+type Broken = (&'static str, Vec<Value>, bool);
+
+/// Streams that end early or complete a call no caller could run.
+fn incomplete_calls() -> Vec<Broken> {
     let open = call(0, "toolu_a", "weather");
     let whole = [open.clone(), fragment(0, "{}"), end(0)];
     let with = |more: &[Value]| [&whole[..], more].concat();
-    let cases = [
+    vec![
         ("missing message_stop", with(&[stop("tool_use")]), false),
         ("missing stop reason", with(&[]), true),
         (
@@ -273,6 +277,16 @@ async fn broken_tool_streams_never_finish() {
             true,
         ),
         ("tool finish without a call", vec![stop("tool_use")], true),
+    ]
+}
+
+/// Streams whose blocks are reused, reopened, ended out of turn, or extended
+/// where no block of that kind is open.
+fn misordered_blocks() -> Vec<Broken> {
+    let open = call(0, "toolu_a", "weather");
+    let whole = [open.clone(), fragment(0, "{}"), end(0)];
+    let with = |more: &[Value]| [&whole[..], more].concat();
+    vec![
         (
             "reused call id",
             with(&[call(1, "toolu_a", "time"), end(1), stop("tool_use")]),
@@ -347,8 +361,14 @@ async fn broken_tool_streams_never_finish() {
             with(&[stop("tool_use"), call(1, "toolu_b", "time")]),
             true,
         ),
-    ];
-    for (name, sent, terminated) in cases {
+    ]
+}
+
+/// A broken tool stream ends in the terminal error, never in a finish reason a
+/// caller could act on, and reports no usage.
+#[tokio::test]
+async fn broken_tool_streams_never_finish() {
+    for (name, sent, terminated) in incomplete_calls().into_iter().chain(misordered_blocks()) {
         let (chunks, end) = turn(&sent, terminated).await;
         assert!(
             chunks

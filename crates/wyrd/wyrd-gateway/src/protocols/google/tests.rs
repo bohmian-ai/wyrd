@@ -1,5 +1,7 @@
 //! `GenerateContent` translation and Gemini Decisions through HTTP dispatch.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -427,37 +429,31 @@ fn decisions_compact_and_decoded_bodies_validate_alike() {
     }
 }
 
-/// Decisions bodies with unknown members, Google-undocumented forms, broken
-/// bounds, or streaming are refused by preparation; a Decisions body never
-/// reaches another adapter, and another dialect never reaches Decisions.
-///
-/// # Panics
-///
-/// Panics when an unrepresentable request prepares or names another field.
-#[tokio::test]
-async fn decisions_bad_forms_are_rejected_before_provider_io() {
-    let gemini = decisions_deployment();
-    let decisions = GatewayOperation::Decisions;
-    let with = |member: &str, value: Value| {
-        let mut body = decisions_body();
-        body[member] = value;
-        body
-    };
+/// [`decisions_body`] with its `member` set to `value`.
+fn decisions_with(member: &str, value: Value) -> Value {
+    let mut body = decisions_body();
+    body[member] = value;
+    body
+}
+
+/// Decisions bodies preparation refuses, whether each streams, and the field
+/// its refusal names.
+fn bad_decisions() -> Vec<(Value, bool, &'static str)> {
     let question = |value: Value| {
         let mut body = decisions_body();
         body["questions"]["billing"] = value;
         body
     };
-    let cases = [
+    vec![
         (
-            with("generation_config", json!({"temperature": 0.1})),
+            decisions_with("generation_config", json!({"temperature": 0.1})),
             false,
             "body",
         ),
-        (with("tools", json!([])), false, "body"),
-        (with("input", json!([])), false, "input"),
+        (decisions_with("tools", json!([])), false, "body"),
+        (decisions_with("input", json!([])), false, "input"),
         (
-            with(
+            decisions_with(
                 "input",
                 json!({"type": "image", "uri": "gs://bucket/a.png", "mime_type": "image/png"}),
             ),
@@ -477,7 +473,7 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
             "questions.billing.criteria",
         ),
         (
-            with(
+            decisions_with(
                 "questions",
                 json!({"bad key": {"type": "noul", "instructions": "x"}}),
             ),
@@ -485,8 +481,21 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
             "questions.bad key",
         ),
         (decisions_body(), true, "stream"),
-    ];
-    for (body, stream, field) in cases {
+    ]
+}
+
+/// Decisions bodies with unknown members, Google-undocumented forms, broken
+/// bounds, or streaming are refused by preparation; a Decisions body never
+/// reaches another adapter, and another dialect never reaches Decisions.
+///
+/// # Panics
+///
+/// Panics when an unrepresentable request prepares or names another field.
+#[tokio::test]
+async fn decisions_bad_forms_are_rejected_before_provider_io() {
+    let gemini = decisions_deployment();
+    let decisions = GatewayOperation::Decisions;
+    for (body, stream, field) in bad_decisions() {
         let error = prepare(
             IngressDialect::GeminiDecisions,
             decisions,
@@ -535,7 +544,12 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
         .expect(0)
         .mount(&server)
         .await;
-    let result = decisions_attempt(&dispatch(&server), &gemini, &with("tools", json!([]))).await;
+    let result = decisions_attempt(
+        &dispatch(&server),
+        &gemini,
+        &decisions_with("tools", json!([])),
+    )
+    .await;
     assert!(
         matches!(
             result,

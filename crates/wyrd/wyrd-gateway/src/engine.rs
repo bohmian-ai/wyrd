@@ -17,6 +17,8 @@
 //! - a rejection of the request or a failure after visible output ends the
 //!   call without another attempt.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -670,6 +672,20 @@ pub struct CallInput<'a> {
     pub memory: &'a ByteCharge,
 }
 
+impl CallInput<'_> {
+    /// The outcome of a call that may start no further attempt, because its
+    /// deadline passed or its caller cancelled, or `None` while it may.
+    fn ended(&self) -> Option<GatewayCallOutcome> {
+        if Instant::now() >= self.deadline {
+            Some(GatewayCallOutcome::TimedOut)
+        } else if self.cancel.is_cancelled() {
+            Some(GatewayCallOutcome::Cancelled)
+        } else {
+            None
+        }
+    }
+}
+
 /// Dependency-owning gateway execution component.
 ///
 /// It owns attempt ordering, retry, deadline, and credential lifetime around
@@ -771,12 +787,25 @@ impl GatewayEngine {
         execution
     }
 
+    /// The plan's candidates in the order one call tries them: healthy ones in
+    /// plan order, then cooling ones in plan order.
+    fn ordered<'a>(
+        &self,
+        input: &CallInput<'a>,
+    ) -> impl Iterator<Item = &'a PlannedCandidate> + use<'a> {
+        let (healthy, cooling): (Vec<_>, Vec<_>) =
+            input.plan.candidates.iter().partition(|candidate| {
+                self.health
+                    .is_healthy(input.tenant, &candidate.deployment.name)
+            });
+        healthy.into_iter().chain(cooling)
+    }
+
     /// Walks the plan's candidates as [`Self::execute`] describes, folding
     /// each attempt's timing into `timing`.
     ///
-    /// Healthy candidates run first in plan order, then cooling ones in plan
-    /// order, so a breaker only reorders attempts and each candidate runs at
-    /// most once.
+    /// Candidates run in the order [`Self::ordered`] gives, so a breaker only
+    /// reorders attempts and each candidate runs at most once.
     ///
     /// # Panics
     ///
@@ -787,24 +816,11 @@ impl GatewayEngine {
         let mut attempts: Vec<AttemptRecord> = Vec::new();
         let mut refusal = None;
         let mut pending = false;
-        let retry_safe = matches!(
-            input.plan.operation,
-            GatewayOperation::ChatCompletions
-                | GatewayOperation::Responses
-                | GatewayOperation::Embeddings
-        );
-        let (healthy, cooling): (Vec<_>, Vec<_>) =
-            input.plan.candidates.iter().partition(|candidate| {
-                self.health
-                    .is_healthy(input.tenant, &candidate.deployment.name)
-            });
-        for candidate in healthy.into_iter().chain(cooling) {
+        let retry_safe = retry_safe(input.plan.operation);
+        for candidate in self.ordered(input) {
             let deployment = &candidate.deployment;
-            if Instant::now() >= input.deadline {
-                return finish(GatewayCallOutcome::TimedOut, attempts, None, None, None);
-            }
-            if input.cancel.is_cancelled() {
-                return finish(GatewayCallOutcome::Cancelled, attempts, None, None, None);
+            if let Some(outcome) = input.ended() {
+                return finish(outcome, attempts, None, None, None);
             }
             let ordinal = NonZeroU32::new(u32::try_from(attempts.len() + 1).unwrap_or(u32::MAX))
                 .unwrap_or(NonZeroU32::MIN);
@@ -879,10 +895,7 @@ impl GatewayEngine {
             attempts.push(record(
                 GatewayCallOutcome::Failed,
                 Some(class),
-                !matches!(
-                    class,
-                    FailureClass::BeforeDispatch | FailureClass::CredentialPending
-                ),
+                billable(class),
                 usage,
             ));
             match self.after_failure(input.tenant, deployment, class, retry_safe) {
@@ -1002,6 +1015,26 @@ impl GatewayEngine {
             }
         }
     }
+}
+
+/// Whether an upstream failure of `operation` may move to another candidate,
+/// because repeating the operation has no lasting effect at the provider.
+const fn retry_safe(operation: GatewayOperation) -> bool {
+    matches!(
+        operation,
+        GatewayOperation::ChatCompletions
+            | GatewayOperation::Responses
+            | GatewayOperation::Embeddings
+    )
+}
+
+/// Whether the provider may bill an attempt that failed with `class`, which it
+/// can once the request was sent.
+const fn billable(class: FailureClass) -> bool {
+    !matches!(
+        class,
+        FailureClass::BeforeDispatch | FailureClass::CredentialPending
+    )
 }
 
 /// Builds the call result from the completing attempt's body, model, and

@@ -44,19 +44,28 @@ struct Observed {
     lane: Option<WorkContext>,
 }
 
+/// The queue and record one attempt advances together.
+#[derive(Default)]
+struct Progress {
+    /// Remaining queued steps.
+    script: VecDeque<Step>,
+    /// Every dispatched attempt, in dispatch order.
+    observed: Vec<Observed>,
+}
+
 /// Script of provider attempts that records everything dispatched to it.
 ///
 /// Queued steps play in dispatch order; once they run out, every further
-/// attempt plays the repeated step, or hangs when there is none. Entries and
-/// releases are counted, so concurrent parked attempts are never conflated.
+/// attempt plays the repeated step, or hangs when there is none. One lock covers
+/// recording an attempt and taking its step, so the nth recorded attempt plays
+/// the nth step. Parked attempts and releases are counted, so concurrent holds
+/// are never conflated.
 pub struct Scripted {
-    /// Remaining queued steps.
-    script: Mutex<VecDeque<Step>>,
+    /// Queue and record, advanced under one lock.
+    progress: Mutex<Progress>,
     /// Builds the step of each attempt past the queue.
     repeated: fn() -> Step,
-    /// Every dispatched attempt, in dispatch order.
-    observed: Mutex<Vec<Observed>>,
-    /// One permit per attempt entered and not yet awaited by the test.
+    /// One permit per attempt parked and not yet awaited by the test.
     entered: Semaphore,
     /// One permit per parked attempt the test released.
     released: Semaphore,
@@ -73,9 +82,8 @@ impl Scripted {
     #[must_use]
     pub fn repeating(step: fn() -> Step) -> Arc<Self> {
         Arc::new(Self {
-            script: Mutex::default(),
+            progress: Mutex::default(),
             repeated: step,
-            observed: Mutex::default(),
             entered: Semaphore::new(0),
             released: Semaphore::new(0),
         })
@@ -86,10 +94,15 @@ impl Scripted {
     /// # Panics
     /// Panics when a previous dispatch poisoned the lock.
     pub fn push(&self, step: Step) {
-        self.script.lock().expect("script").push_back(step);
+        self.progress
+            .lock()
+            .expect("progress")
+            .script
+            .push_back(step);
     }
 
-    /// Waits for the next attempt to enter dispatch, once per attempt.
+    /// Waits for the next attempt to park, once per [`Step::Park`]; attempts
+    /// that return or hang are never reported.
     ///
     /// # Panics
     /// Panics when the entry semaphore is closed, which a script never does.
@@ -107,8 +120,8 @@ impl Scripted {
     /// # Panics
     /// Panics when a previous dispatch poisoned the lock.
     fn observed<T>(&self, project: impl Fn(&Observed) -> T) -> Vec<T> {
-        let observed = self.observed.lock().expect("observed");
-        observed.iter().map(project).collect()
+        let progress = self.progress.lock().expect("progress");
+        progress.observed.iter().map(project).collect()
     }
 
     /// Deployments dispatched so far.
@@ -133,12 +146,13 @@ impl Scripted {
         self.observed(|attempt| attempt.lane)
     }
 
-    /// Records `attempt`, reports its entry, and plays the next step.
+    /// Records `attempt` and plays the next step, reporting its entry when it
+    /// parks.
     ///
     /// # Panics
-    /// Panics when a panicking holder poisoned the observation or script lock.
+    /// Panics when a panicking holder poisoned the lock.
     pub(crate) async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
-        self.observed.lock().expect("observed").push(Observed {
+        let observed = Observed {
             deployment: attempt.deployment.name.as_str().to_owned(),
             credential: attempt
                 .credential
@@ -146,12 +160,16 @@ impl Scripted {
                 .map(str::to_owned),
             deadline: attempt.deadline,
             lane: WorkContext::current(),
-        });
-        let step = self.script.lock().expect("script").pop_front();
-        self.entered.add_permits(1);
+        };
+        let step = {
+            let mut progress = self.progress.lock().expect("progress");
+            progress.observed.push(observed);
+            progress.script.pop_front()
+        };
         match step.unwrap_or_else(self.repeated) {
             Step::Return(result) => result,
             Step::Park(result) => {
+                self.entered.add_permits(1);
                 self.released
                     .acquire()
                     .await

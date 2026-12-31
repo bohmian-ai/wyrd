@@ -7,6 +7,8 @@ published ``bifrost.gateway.calls`` rows once.
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any, Literal
 
 from wyrd.bifrost import Bifrost
@@ -77,6 +79,12 @@ def deploy(
 def access_token(server: WyrdTestServer, api_key: str) -> str:
     """A Wyrd access token for ``api_key``, from the public client the way a third-party caller gets one."""
     return client_of(server, api_key).access_token()
+
+
+def subject(token: str) -> str:
+    """The principal id a Wyrd access token identifies, from its unverified claims."""
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
 
 
 def calls(server: WyrdTestServer, where: str, columns: str) -> list[dict[str, Any]]:

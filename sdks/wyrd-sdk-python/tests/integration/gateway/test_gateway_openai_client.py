@@ -23,6 +23,7 @@ from .support import (
     assert_upstream_credentials,
     calls,
     deploy,
+    subject,
     usage,
 )
 
@@ -130,7 +131,7 @@ def test_openai_client_reaches_the_backend_through_the_server(
         } == expected_usage
     assert [delivery.path for delivery in upstream.deliveries] == paths
     assert_upstream_credentials(upstream, *header, token)
-    assert len({row["sub_principal_id"] for row in rows} - {None}) == 1
+    assert [row["sub_principal_id"] for row in rows] == [subject(token)] * 2
     assert sorted(row["streaming"] for row in rows) == [False, True]
     assert {row["outcome"] for row in rows} == {"succeeded"}
     assert [usage([row]) for row in rows] == [expected_usage, expected_usage]

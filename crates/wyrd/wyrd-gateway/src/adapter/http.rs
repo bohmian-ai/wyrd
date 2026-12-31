@@ -679,6 +679,12 @@ impl HttpProviderDispatch {
     /// the caller's dialect. Every outcome, including upstream failures, is an
     /// [`AttemptResult`] for the engine to account and retry.
     ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled:
+    /// the exchange needs both, and a streamed or speech answer spawns its
+    /// relay on that runtime.
+    ///
     /// # Cancellation
     ///
     /// Dropping the future abandons the provider exchange, which the provider

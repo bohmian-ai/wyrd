@@ -752,6 +752,10 @@ impl GatewayEngine {
     /// In a benchmark process every provider exchange forwards the closed
     /// classification of the request that admitted the call, so a local
     /// provider keeps a late call in its cohort; it carries no authority.
+    ///
+    /// # Panics
+    /// Panics when polled outside a Tokio runtime with IO and time enabled,
+    /// which the deadline and [`HttpProviderDispatch::dispatch`] need.
     pub async fn execute(&self, input: CallInput<'_>) -> CallExecution {
         let mut timing = ExecutionTiming::default();
         let forwarded = if wyrd_benchmark::enabled() {

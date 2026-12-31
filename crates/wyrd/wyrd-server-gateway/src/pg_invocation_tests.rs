@@ -21,6 +21,7 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -200,6 +201,19 @@ async fn window_tokens(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
     tokens
 }
 
+/// Sums requests every server persisted across every limit window of `tenant`.
+async fn window_requests(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(requests), 0)::bigint FROM wyrd.gateway_usage_windows",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("window requests read");
+    conn.commit().await.expect("window read commits");
+    requests
+}
+
 /// Asserts a decimal equals `expected` numerically.
 fn assert_cost(actual: &Decimal, expected: &str) {
     assert_eq!(
@@ -248,7 +262,8 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
         &scribe,
         replica(&fixture, dispatch.clone()).await,
     );
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    let limits = json!([{"subject": "tenant", "target": "all", "requests_per_minute": 9}]);
+    configure(&state, tenant, limits, daily_budget("1"), "reject").await;
     capture_metadata(&state, tenant).await;
     let invocation = GatewayInvocation::new(&state);
     let decision = |outcome: &str| ("gateway.invoke".to_owned(), outcome.to_owned());
@@ -280,6 +295,15 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     assert!(dispatch.seen().is_empty(), "a denial never dispatches");
     drain_gateway(&state).await;
     assert_eq!(invokes(), [decision("denied")]);
+    assert_eq!(
+        (
+            window_requests(&fixture, tenant).await,
+            day_spend(&fixture, tenant).await
+        ),
+        (0, GatewayCost::parse("0").expect("cost")),
+        "a denial reserves nothing under an active limit and budget"
+    );
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
 
     dispatch.push(Step::Return(failed(1000, 0)));
     let narrow = invoker(tenant, 1, [model_access("dep-a/a")]);
@@ -324,6 +348,11 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     );
     assert_eq!(dispatch.seen(), ["dep-a", "dep-a", "dep-b"]);
     drain_gateway(&fresh).await;
+    assert_eq!(
+        invokes()[3..],
+        [decision("allowed"), decision("allowed")],
+        "one audit each for the requested and the fallback model"
+    );
     let row = captured(&scribe, response.call_id);
     assert_eq!(
         (&row["outcome"], &row["attempt_count"]),
@@ -1065,16 +1094,9 @@ async fn gateway_drain_retries_usage_writes_until_commit_or_deadline() {
         restore,
     );
     assert!(drained, "a write that recovers before the deadline drains");
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let requests: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(requests), 0)::bigint FROM wyrd.gateway_usage_windows",
-    )
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("window requests read");
-    conn.commit().await.expect("window read commits");
     assert_eq!(
-        requests, 1,
+        window_requests(&fixture, tenant).await,
+        1,
         "the recovered server's call is persisted once and the lost one never"
     );
 }
@@ -1115,6 +1137,7 @@ async fn gateway_ledger_settles_unknown_cost_at_reservation() {
     };
     let call_id: GatewayCallId =
         serde_json::from_value(details["call_id"].clone()).expect("call id detail");
+    assert_eq!(dispatch.seen(), ["dep-a"], "it timed out after dispatch");
 
     drain_gateway(&state).await;
     let row = captured(&scribe, call_id);
@@ -2591,7 +2614,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         let gateway = &gateway;
         let admin = &admin;
         async move {
-            let (port, upstream, _) = held_upstream(frame).await;
+            let (port, upstream, _, listener) = held_upstream(frame).await;
             gateway
                 .put_deployment(
                     admin,
@@ -2606,7 +2629,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
                 )
                 .await
                 .expect("deployment stores");
-            (name, upstream)
+            (listener, upstream)
         }
     };
     let open = |name: &str| {
@@ -2639,7 +2662,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         )
         .await
         .expect("governance stores");
-    let (_, hanging) = held("deepseek-hang").await;
+    let (listener, hanging) = held("deepseek-hang").await;
     let dropped = open("deepseek-hang").await;
     assert_eq!(dropped.status(), StatusCode::OK);
     let mut body = dropped.into_body().into_data_stream();
@@ -2670,6 +2693,13 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
     assert!(
         row.get("usage").is_none(),
         "a dropped stream's usage is unknown: {row}"
+    );
+    assert_eq!(row["outcome"], "cancelled", "{row}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "nothing replays the dropped stream through drain"
     );
 
     // Drain: an open public stream ends with the terminal error frame and
@@ -2715,20 +2745,23 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
 
 /// Serves one streaming chat answer that sends `frame` and then holds the
 /// connection open; the task reports whether the gateway closed it, and the
-/// returned [`Notify`] fires once the whole request was received.
+/// returned [`Notify`] fires once the whole request was received. The returned
+/// listener stays bound, so it queues any further connection, such as a
+/// replay's, for the test to accept.
 ///
 /// # Panics
 ///
 /// Panics when the listener cannot bind, accept, read, or write.
-async fn held_upstream(frame: &'static str) -> (u16, JoinHandle<bool>, Arc<Notify>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
+async fn held_upstream(
+    frame: &'static str,
+) -> (u16, JoinHandle<bool>, Arc<Notify>, Arc<TcpListener>) {
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+    let accepting = Arc::clone(&listener);
     let port = listener.local_addr().expect("addr").port();
     let received = Arc::new(Notify::new());
     let entered = Arc::clone(&received);
     let upstream = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
+        let (mut socket, _) = accepting.accept().await.expect("accept");
         let (mut request, mut buffer) = (Vec::new(), [0_u8; 4096]);
         loop {
             let read = socket.read(&mut buffer).await.expect("read");
@@ -2756,7 +2789,7 @@ async fn held_upstream(frame: &'static str) -> (u16, JoinHandle<bool>, Arc<Notif
         socket.write_all(head.as_bytes()).await.expect("write");
         matches!(socket.read(&mut buffer).await, Ok(0) | Err(_))
     });
-    (port, upstream, received)
+    (port, upstream, received, listener)
 }
 
 /// Builds a replica over `fixture` whose engine dispatches over HTTP and whose
@@ -6126,7 +6159,7 @@ async fn gateway_terminal_spans_classify_every_call_and_attempt() {
         let gateway = &gateway;
         let admin = &admin;
         async move {
-            let (port, upstream, received) = held_upstream(frame).await;
+            let (port, upstream, received, _) = held_upstream(frame).await;
             gateway
                 .put_deployment(
                     admin,

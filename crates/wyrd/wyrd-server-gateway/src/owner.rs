@@ -93,7 +93,7 @@ impl Gateway {
     /// each configured secret backend's CA bundle once.
     ///
     /// # Errors
-    /// Returns [`GatewayBootError::GatewayTransport`] when a secret backend's
+    /// Returns [`GatewayBootError::Transport`] when a secret backend's
     /// CA bundle is unreadable or does not parse, a backend client cannot be
     /// built, or the HTTP provider dispatch transport cannot be built.
     pub fn from_config(

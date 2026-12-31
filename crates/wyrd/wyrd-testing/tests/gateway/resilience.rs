@@ -22,6 +22,8 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use futures_util::StreamExt as _;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
+use tokio::net::TcpListener;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_spec::DataTenantId;
@@ -59,7 +61,7 @@ const CALL_PHASES: [&str; 10] = [
 /// public server.
 ///
 /// The requested deployment falls back to a sibling; the first provider exchange of the
-/// call refuses with a retryable `503`, so the call completes on the sibling
+/// call is throttled with a retryable `429`, so the call completes on the sibling
 /// deployment and the caller never sees the refusal. Both attempts are
 /// captured on the call row, and because the refused attempt reached its
 /// provider with no reported usage the call total stays unknown rather than
@@ -80,9 +82,8 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
     Mock::given(method("POST"))
         .and(path("/first/v1/chat/completions"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(
-                json!({"error": {"message": "upstream busy", "type": "server_error"}}),
-            ),
+            ResponseTemplate::new(429)
+                .set_body_json(json!({"error": {"message": "slow down", "type": "rate_limit"}})),
         )
         .up_to_n_times(1)
         .with_priority(1)
@@ -138,11 +139,6 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
         "the sibling deployment's answer is the caller's"
     );
     assert_eq!(
-        journey.upstream_calls().await.len(),
-        2,
-        "the refused attempt and the completing one both dispatched"
-    );
-    assert_eq!(
         journey.settled_calls(1).await,
         vec![(2, Value::Null)],
         "the call is captured once with both attempts; a dispatched attempt \
@@ -150,7 +146,6 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
          unknown rather than understated"
     );
 
-    let dispatched = journey.upstream_calls().await.len();
     refusal(
         journey
             .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
@@ -160,11 +155,32 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
         openai_code,
     )
     .await;
+    // Read after drain, so an attempt made during settlement is seen too.
+    journey.drain_calls().await;
+    let attempts = journey.upstream_calls().await;
     assert_eq!(
-        journey.upstream_calls().await.len(),
-        dispatched,
-        "a limited call reaches no provider"
+        attempts
+            .iter()
+            .map(|attempt| attempt.url.path())
+            .collect::<Vec<_>>(),
+        ["/first/v1/chat/completions", "/second/v1/chat/completions"],
+        "the throttled attempt, then its fallback, and nothing for the limited call"
     );
+    for attempt in &attempts {
+        for credential in ["authorization", "x-api-key", "x-goog-api-key"] {
+            assert!(
+                !attempt.headers.contains_key(credential),
+                "an unauthenticated deployment receives no {credential}"
+            );
+        }
+        assert!(
+            attempt
+                .headers
+                .values()
+                .all(|value| !value.to_str().is_ok_and(|v| v.contains(&journey.caller))),
+            "no target receives the caller's Wyrd token"
+        );
+    }
 }
 
 /// Proves Gateway budgets charge and refuse per target through the public
@@ -664,36 +680,42 @@ async fn persisted_requests(journey: &Journey, tenant: DataTenantId) -> i64 {
 
 /// Proves that a caller who goes away mid-call leaves settled accounting.
 ///
-/// The provider holds the exchange open; once the upstream has recorded the
-/// dispatch the caller's request is dropped, which cancels the call. The
-/// gateway still settles it on its tracked task, so the tenant's captured
-/// row carries the call with no usage rather than losing it, and the server
-/// keeps serving.
+/// The provider reads the request and never answers; the caller's request is
+/// then dropped, which cancels the call and closes the provider connection.
+/// The gateway still settles it on its tracked task, so the tenant's captured
+/// row carries one cancelled attempt with no usage rather than losing it,
+/// nothing replays it, and the tenant's only concurrent call returns to the
+/// next caller.
 ///
 /// # Panics
-/// Panics when the dispatch is not recorded within the bound, or a captured
-/// row or status expectation fails.
+/// Panics when the dispatch or its connection's close is not observed within
+/// the bound, or a captured row, status, or replay expectation fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
     let journey = Journey::start().await;
     journey.capture_metadata().await;
-    Mock::given(method("POST"))
-        .and(path("/held/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(GatewayCapture::completion())
-                .set_delay(Duration::from_mins(1)),
-        )
-        .mount(&journey.upstream)
-        .await;
+    let inspector = api_key(&journey.server, "cancel_inspector", &["admin"]).await;
+    let held = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let held_url = format!("http://{}/v1", held.local_addr().expect("address"));
     Mock::given(method("POST"))
         .and(path("/prompt/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
         .mount(&journey.upstream)
         .await;
-    deploy_compatible(&journey, "acme-held", "/held").await;
+    deploy_at(&journey, &journey.admin, "acme-held", &held_url).await;
     deploy_compatible(&journey, "acme-prompt", "/prompt").await;
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [{"subject": "tenant", "target": "all", "concurrent_calls": 1}],
+                "budgets": [],
+                "pricing": [],
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
     let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
 
     let (http, base, token) = (
@@ -712,24 +734,43 @@ async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
             .send()
             .await
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while journey.upstream_calls().await.is_empty() {
-            tokio::task::yield_now().await;
+    let mut socket = tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut socket, _) = held.accept().await.expect("accept");
+        let mut request = Vec::new();
+        while !request.ends_with(b"}") {
+            assert_ne!(socket.read_buf(&mut request).await.expect("read"), 0);
         }
+        socket
     })
     .await
     .expect("the held call dispatched");
     abandoned.abort();
+    let closed = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut [0; 1]))
+        .await
+        .expect("cancelling the call closes its provider connection");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
 
     // The gateway settles a cancelled call on the task tracker, so its
     // capture is staged once the tracker drains.
+    let settled = async |expected| {
+        journey.drain_calls().await;
+        journey
+            .captured_json(
+                &inspector,
+                "SELECT outcome, attempt_count, usage FROM bifrost.gateway.calls \
+                 ORDER BY started_at",
+                expected,
+            )
+            .await
+    };
+    let cancelled = json!({"outcome": "cancelled", "attempt_count": 1});
     assert_eq!(
-        journey.settled_usage(1).await,
-        vec![Value::Null],
-        "the cancelled call is accounted with no usage"
+        settled(1).await,
+        std::slice::from_ref(&cancelled),
+        "the cancelled call settles once, with no usage"
     );
 
-    // The server still serves the next caller.
+    // The cancelled call returned the tenant's only concurrent call.
     let answered = journey
         .post("/v1/chat/completions", &bearer, &chat("acme-prompt/m"))
         .await;
@@ -741,6 +782,19 @@ async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
     assert_eq!(
         answered.json::<Value>().await.expect("answer json"),
         GatewayCapture::completion()
+    );
+    let rows = settled(2).await;
+    assert_eq!(rows.len(), 2, "each call settles once: {rows:?}");
+    assert_eq!(
+        (&rows[0], &rows[1]["outcome"]),
+        (&cancelled, &json!("succeeded"))
+    );
+    assert_eq!(journey.upstream_calls().await.len(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), held.accept())
+            .await
+            .is_err(),
+        "nothing replays the cancelled call through drain"
     );
 }
 

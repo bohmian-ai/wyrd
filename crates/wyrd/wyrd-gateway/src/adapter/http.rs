@@ -6,7 +6,6 @@
 //! screens tenant-supplied base URLs, and maps the outcome to attempt
 //! evidence.
 
-use async_trait::async_trait;
 use reqwest::header::HeaderName;
 use serde_json::value::RawValue;
 use skald_providers::auth::{
@@ -29,8 +28,7 @@ use super::{
 };
 use crate::credential::ProviderSecret;
 use crate::engine::{
-    AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ProviderDispatch, ResponseBody,
-    ResponseCapture,
+    AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
 use skald_providers::EndpointPolicy;
 
@@ -669,8 +667,7 @@ impl Client {
     }
 }
 
-#[async_trait]
-impl ProviderDispatch for HttpProviderDispatch {
+impl HttpProviderDispatch {
     /// Sends one admitted attempt to its deployment over HTTP.
     ///
     /// The body is first prepared for the deployment's adapter; an
@@ -681,7 +678,20 @@ impl ProviderDispatch for HttpProviderDispatch {
     /// any other answer is decoded and, on an OpenAI ingress, translated back to
     /// the caller's dialect. Every outcome, including upstream failures, is an
     /// [`AttemptResult`] for the engine to account and retry.
-    async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled:
+    /// the exchange needs both, and a streamed or speech answer spawns its
+    /// relay on that runtime.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the provider exchange, which the provider
+    /// may already have received and may bill; the engine records that attempt.
+    /// A returned stream outlives this call and ends through `attempt`'s
+    /// deadline or cancellation.
+    pub async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
         let deployment = attempt.deployment;
         let failed = |class| AttemptResult::Failed {
             class,

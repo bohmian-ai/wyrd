@@ -23,6 +23,7 @@ from .support import (
     assert_upstream_credentials,
     calls,
     deploy,
+    subject,
     usage,
 )
 
@@ -121,13 +122,43 @@ def test_openai_client_reaches_the_backend_through_the_server(
         "stop",
     )
     assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "hi"
-    assert chunks[-1].usage is not None
+    assert [c.choices[0].finish_reason for c in chunks if c.choices][-1] == "stop"
+    for reported in (completion.usage, chunks[-1].usage):
+        assert reported is not None
+        assert {
+            ("input_tokens", str(reported.prompt_tokens)),
+            ("output_tokens", str(reported.completion_tokens)),
+        } == expected_usage
     assert [delivery.path for delivery in upstream.deliveries] == paths
     assert_upstream_credentials(upstream, *header, token)
-    assert len({row["sub_principal_id"] for row in rows} - {None}) == 1
+    assert [row["sub_principal_id"] for row in rows] == [subject(token)] * 2
     assert sorted(row["streaming"] for row in rows) == [False, True]
     assert {row["outcome"] for row in rows} == {"succeeded"}
-    assert usage(rows) == expected_usage
+    assert [usage([row]) for row in rows] == [expected_usage, expected_usage]
+
+
+def test_translated_tool_stream_is_refused_without_dispatch(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        openai_client(server, server.access_token()).chat.completions.create(
+            model="anthropic/claude-sonnet-5",
+            messages=MESSAGES,
+            max_completion_tokens=16,
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "rune", "parameters": {"type": "object"}},
+                }
+            ],
+        )
+
+    assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+    assert "tools" in refused.value.message
+    assert upstream.deliveries == []
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(

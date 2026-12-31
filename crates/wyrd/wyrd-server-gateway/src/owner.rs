@@ -93,7 +93,7 @@ impl Gateway {
     /// each configured secret backend's CA bundle once.
     ///
     /// # Errors
-    /// Returns [`GatewayBootError::GatewayTransport`] when a secret backend's
+    /// Returns [`GatewayBootError::Transport`] when a secret backend's
     /// CA bundle is unreadable or does not parse, a backend client cannot be
     /// built, or the HTTP provider dispatch transport cannot be built.
     pub fn from_config(
@@ -108,13 +108,11 @@ impl Gateway {
                 .credential_resolver()
                 .map_err(|error| transport(&error))?,
             wyrd_gateway::DeploymentHealth::default(),
-            Arc::new(
-                wyrd_gateway::HttpProviderDispatch::new(
-                    skald_providers::EndpointPolicy::new(profile.is_production()),
-                    config.endpoints.clone(),
-                )
-                .map_err(|error| transport(&error))?,
-            ),
+            wyrd_gateway::HttpProviderDispatch::new(
+                skald_providers::EndpointPolicy::new(profile.is_production()),
+                config.endpoints.clone(),
+            )
+            .map_err(|error| transport(&error))?,
         );
         Ok(Self::new(config, engine, kms))
     }

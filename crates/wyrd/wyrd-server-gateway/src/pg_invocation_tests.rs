@@ -6,10 +6,9 @@ use std::fs::Permissions;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -22,7 +21,8 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -34,7 +34,7 @@ use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_gateway::{
     AttemptRecord, AttemptResult, AttemptUsage, CallExecution, CallPlan, CredentialResolver,
     DeploymentHealth, ExecutionTiming, FailureClass, GatewayCost, GatewayEngine, IngressDialect,
-    MediaAnswer, ProviderAttempt, ProviderDispatch, ResponseBody, ResponseCapture,
+    MediaAnswer, ResponseBody, ResponseCapture,
 };
 use wyrd_runtime::{Action, Permission, PermissionSet, Principal, PrincipalKind, Resource};
 use wyrd_spec::DataTenantId;
@@ -54,7 +54,7 @@ use wyrd_storage::{LocalSigner, StorageHandle};
 use super::ledger::{Accounted, GatewayLedger, LedgerCall};
 use super::pg_administration_tests::test_state;
 use super::pg_gateway_support::{
-    Held, Scripted, Step, admin, amount, audit_decisions, capture_metadata, completed, configure,
+    Scripted, Step, admin, amount, audit_decisions, capture_metadata, completed, configure,
     drain_gateway, failed, gateway_over, invoker, model, model_access, open_access, persist,
     principal, reloaded, request, serving, settle_gateway_tasks, usage, warm,
 };
@@ -73,37 +73,8 @@ use observers::{SeriesRecorder, TraceBuffer};
 
 mod observers;
 
-/// Dispatch recording the CPU lane context each attempt runs in, then
-/// waiting until released, as an attempt waits on its provider.
-#[derive(Default)]
-struct LaneProbe {
-    /// The lane context of each dispatched attempt, in dispatch order.
-    contexts: Mutex<Vec<Option<wyrd_runtime::resources::WorkContext>>>,
-    /// Notified when an attempt starts.
-    entered: Notify,
-    /// Releases a waiting attempt.
-    release: Notify,
-}
-
-#[async_trait]
-impl ProviderDispatch for LaneProbe {
-    /// Records the attempt's lane context, waits for release, then completes.
-    ///
-    /// # Panics
-    /// Panics when the contexts lock is poisoned by a panicking holder.
-    async fn dispatch(&self, _attempt: ProviderAttempt<'_>) -> AttemptResult {
-        self.contexts
-            .lock()
-            .expect("contexts")
-            .push(wyrd_runtime::resources::WorkContext::current());
-        self.entered.notify_one();
-        self.release.notified().await;
-        completed(10, 5)
-    }
-}
-
 /// Builds one serving replica over `fixture` whose engine uses `dispatch`.
-async fn replica(fixture: &PgFixture, dispatch: Arc<dyn ProviderDispatch>) -> GatewayState {
+async fn replica(fixture: &PgFixture, dispatch: impl Into<GatewayEngine>) -> GatewayState {
     serving(test_state(fixture).await.with_owners_for_test(|owners| {
         owners.gateway = gateway_over(dispatch, None);
     }))
@@ -230,6 +201,19 @@ async fn window_tokens(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
     tokens
 }
 
+/// Sums requests every server persisted across every limit window of `tenant`.
+async fn window_requests(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(requests), 0)::bigint FROM wyrd.gateway_usage_windows",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("window requests read");
+    conn.commit().await.expect("window read commits");
+    requests
+}
+
 /// Asserts a decimal equals `expected` numerically.
 fn assert_cost(actual: &Decimal, expected: &str) {
     assert_eq!(
@@ -250,7 +234,7 @@ fn assert_cost(actual: &Decimal, expected: &str) {
 async fn managed_replica(
     fixture: &PgFixture,
     kms: Option<Arc<wyrd_kms::WyrdKms>>,
-    dispatch: Arc<dyn ProviderDispatch>,
+    dispatch: impl Into<GatewayEngine>,
 ) -> GatewayState {
     let state = test_state(fixture).await;
     let state =
@@ -278,7 +262,8 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
         &scribe,
         replica(&fixture, dispatch.clone()).await,
     );
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    let limits = json!([{"subject": "tenant", "target": "all", "requests_per_minute": 9}]);
+    configure(&state, tenant, limits, daily_budget("1"), "reject").await;
     capture_metadata(&state, tenant).await;
     let invocation = GatewayInvocation::new(&state);
     let decision = |outcome: &str| ("gateway.invoke".to_owned(), outcome.to_owned());
@@ -310,6 +295,15 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     assert!(dispatch.seen().is_empty(), "a denial never dispatches");
     drain_gateway(&state).await;
     assert_eq!(invokes(), [decision("denied")]);
+    assert_eq!(
+        (
+            window_requests(&fixture, tenant).await,
+            day_spend(&fixture, tenant).await
+        ),
+        (0, GatewayCost::parse("0").expect("cost")),
+        "a denial reserves nothing under an active limit and budget"
+    );
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
 
     dispatch.push(Step::Return(failed(1000, 0)));
     let narrow = invoker(tenant, 1, [model_access("dep-a/a")]);
@@ -354,6 +348,11 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     );
     assert_eq!(dispatch.seen(), ["dep-a", "dep-a", "dep-b"]);
     drain_gateway(&fresh).await;
+    assert_eq!(
+        invokes()[3..],
+        [decision("allowed"), decision("allowed")],
+        "one audit each for the requested and the fallback model"
+    );
     let row = captured(&scribe, response.call_id);
     assert_eq!(
         (&row["outcome"], &row["attempt_count"]),
@@ -421,7 +420,7 @@ async fn a_price_change_values_only_calls_admitted_after_it() {
     dispatch.push(Step::Park(completed(100, 50)));
     let early = invocation.invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)));
     let change = async {
-        dispatch.entered.notified().await;
+        dispatch.entered().await;
         let entry = GatewayAdministration::new(&state)
             .add_price(&admin(tenant), write)
             .await
@@ -432,7 +431,7 @@ async fn a_price_change_values_only_calls_admitted_after_it() {
             .invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)))
             .await
             .expect("later call completes");
-        dispatch.release.notify_one();
+        dispatch.release(1);
         (entry, late)
     };
     let (early, (entry, late)) = tokio::join!(early, change);
@@ -493,7 +492,7 @@ async fn exhausted_resource_budget_refuses_new_calls_before_dispatch() {
                 .await
         }
     });
-    dispatch.entered.notified().await;
+    dispatch.entered().await;
     exhaust_ingress(&fixture, &state, "reject").await;
 
     dispatch.push(Step::Return(failed(1, 1)));
@@ -507,7 +506,7 @@ async fn exhausted_resource_budget_refuses_new_calls_before_dispatch() {
     assert_eq!(details["violations"][0]["resource"], "bifrost_ingress");
     assert_eq!(dispatch.seen(), ["dep-a"], "no candidate dispatched");
 
-    dispatch.release.notify_one();
+    dispatch.release(1);
     parked
         .await
         .expect("parked task joins")
@@ -572,7 +571,7 @@ async fn exhausted_budgets_refuse_new_capturing_calls_and_keep_admitted_captures
                 .await
         }
     });
-    dispatch.entered.notified().await;
+    dispatch.entered().await;
     let rules = json!({
         "bifrost_ingress": {"period": "calendar_day_utc", "bytes": 10, "on_exhaustion": "reject"},
         "object_storage": {"bytes": 10, "on_exhaustion": "reject"},
@@ -610,7 +609,7 @@ async fn exhausted_budgets_refuse_new_capturing_calls_and_keep_admitted_captures
         "the refused call dispatched nothing"
     );
 
-    dispatch.release.notify_one();
+    dispatch.release(1);
     let admitted = parked
         .await
         .expect("parked task joins")
@@ -670,7 +669,7 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
         let (a, held, request) = (a.clone(), held.clone(), bounded());
         async move { GatewayInvocation::new(&a).invoke(&held, request).await }
     });
-    first.entered.notified().await;
+    first.entered().await;
     sync(&a, tenant).await;
     GatewayAdministration::new(&b).warm(tenant).await;
 
@@ -705,7 +704,7 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
         "refused admissions never dispatch"
     );
 
-    first.release.notify_one();
+    first.release(1);
     parked
         .await
         .expect("parked task joins")
@@ -781,7 +780,7 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
         let (a, caller, request) = (a.clone(), caller.clone(), call());
         async move { GatewayInvocation::new(&a).invoke(&caller, request).await }
     });
-    first.entered.notified().await;
+    first.entered().await;
     sync(&a, tenant).await;
     let dispatch = Scripted::shared();
     let restarted = replica(&fixture, dispatch.clone()).await;
@@ -807,7 +806,7 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
         .await
         .expect("the raised limit admits beside the running call");
 
-    first.release.notify_one();
+    first.release(1);
     parked
         .await
         .expect("parked task joins")
@@ -1095,16 +1094,9 @@ async fn gateway_drain_retries_usage_writes_until_commit_or_deadline() {
         restore,
     );
     assert!(drained, "a write that recovers before the deadline drains");
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let requests: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(requests), 0)::bigint FROM wyrd.gateway_usage_windows",
-    )
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("window requests read");
-    conn.commit().await.expect("window read commits");
     assert_eq!(
-        requests, 1,
+        window_requests(&fixture, tenant).await,
+        1,
         "the recovered server's call is persisted once and the lost one never"
     );
 }
@@ -1145,6 +1137,7 @@ async fn gateway_ledger_settles_unknown_cost_at_reservation() {
     };
     let call_id: GatewayCallId =
         serde_json::from_value(details["call_id"].clone()).expect("call id detail");
+    assert_eq!(dispatch.seen(), ["dep-a"], "it timed out after dispatch");
 
     drain_gateway(&state).await;
     let row = captured(&scribe, call_id);
@@ -1590,7 +1583,7 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
                 .await
         }
     });
-    dispatch.entered.notified().await;
+    dispatch.entered().await;
     sync(&state, tenant).await;
     assert_eq!(window_tokens(&fixture, tenant).await, 3000);
     let invocation = GatewayInvocation::new(&state);
@@ -1610,7 +1603,7 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         matches!(unbounded, WyrdError::GatewayCostUnbounded { .. }),
         "{unbounded:?}"
     );
-    dispatch.release.notify_one();
+    dispatch.release(1);
     parked
         .await
         .expect("parked task joins")
@@ -1847,11 +1840,7 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
 async fn race_admissions(limits: Value, budgets: Value) -> (usize, Vec<WyrdError>) {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let (entered, mut dispatched) = mpsc::unbounded_channel();
-    let held = Arc::new(Held {
-        entered,
-        release: Semaphore::new(0),
-    });
+    let held = Scripted::repeating(|| Step::Park(completed(100, 50)));
     let state = replica(&fixture, held.clone()).await;
     configure(&state, tenant, limits, budgets, "allow_unpriced").await;
 
@@ -1881,14 +1870,14 @@ async fn race_admissions(limits: Value, budgets: Value) -> (usize, Vec<WyrdError
     let (mut admitted, mut rejected) = (0, Vec::new());
     while admitted + rejected.len() < RACE_CALLS {
         tokio::select! {
-            Some(()) = dispatched.recv() => admitted += 1,
+            () = held.entered() => admitted += 1,
             Some(joined) = calls.join_next() => match joined.expect("call task joins") {
                 Err(error) => rejected.push(error),
                 Ok(response) => panic!("an unreleased call cannot finish: {:?}", response.status),
             },
         }
     }
-    held.release.add_permits(RACE_CALLS);
+    held.release(RACE_CALLS);
     while let Some(joined) = calls.join_next().await {
         let response = joined
             .expect("call task joins")
@@ -1953,7 +1942,8 @@ async fn warm_governance_uses_local_reservations_without_database_waits() {
 /// reach the caller unchanged with the stream accounted once it ends, an
 /// unrepresentable request or an undeclared operation fails before dispatch,
 /// and dropping a public stream after one frame aborts the upstream connection
-/// while the call and attempt are still accounted with unknown usage.
+/// while the call and attempt are still accounted once with unknown usage and
+/// return the tenant's only concurrent call.
 ///
 /// # Panics
 ///
@@ -2023,13 +2013,11 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
-                Arc::new(
-                    wyrd_gateway::HttpProviderDispatch::new(
-                        skald_providers::EndpointPolicy::new(false),
-                        wyrd_gateway::BuiltinEndpoints::default(),
-                    )
-                    .expect("gateway dispatch builds"),
-                ),
+                wyrd_gateway::HttpProviderDispatch::new(
+                    skald_providers::EndpointPolicy::new(false),
+                    wyrd_gateway::BuiltinEndpoints::default(),
+                )
+                .expect("gateway dispatch builds"),
             ),
             None,
         ));
@@ -2626,7 +2614,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         let gateway = &gateway;
         let admin = &admin;
         async move {
-            let (port, upstream, _) = held_upstream(frame).await;
+            let (port, upstream, _, listener) = held_upstream(frame).await;
             gateway
                 .put_deployment(
                     admin,
@@ -2641,7 +2629,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
                 )
                 .await
                 .expect("deployment stores");
-            (name, upstream)
+            (listener, upstream)
         }
     };
     let open = |name: &str| {
@@ -2661,7 +2649,20 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
             }))),
         )
     };
-    let (_, hanging) = held("deepseek-hang").await;
+    // One concurrent call: only its settlement admits the drained stream below.
+    drain_gateway(&state).await;
+    gateway
+        .put_governance(
+            &admin,
+            serde_json::from_value(json!({
+                "limits": [{"subject": "tenant", "target": "all", "concurrent_calls": 1}],
+                "budgets": [], "pricing": [], "unknown_cost": "allow_unpriced",
+            }))
+            .expect("governance decodes"),
+        )
+        .await
+        .expect("governance stores");
+    let (listener, hanging) = held("deepseek-hang").await;
     let dropped = open("deepseek-hang").await;
     assert_eq!(dropped.status(), StatusCode::OK);
     let mut body = dropped.into_body().into_data_stream();
@@ -2679,18 +2680,26 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
     // tracker that shutdown drain waits for: once it drains, the row is present.
     drain_gateway(&state).await;
     let rows = scribe.calls();
-    let row = rows
+    let settled: Vec<Value> = rows
         .iter()
         .cloned()
         .map(Value::Object)
-        .find(|row| row["requested_model"]["deployment"] == "deepseek-hang")
-        .unwrap_or_else(|| {
-            panic!("drained accounting captured the dropped stream's call: {rows:?}")
-        });
+        .filter(|row| row["requested_model"]["deployment"] == "deepseek-hang")
+        .collect();
+    let [row] = settled.as_slice() else {
+        panic!("drained accounting captures the dropped stream's call once: {rows:?}")
+    };
     assert_eq!(row["attempt_count"], 1, "{row}");
     assert!(
         row.get("usage").is_none(),
         "a dropped stream's usage is unknown: {row}"
+    );
+    assert_eq!(row["outcome"], "cancelled", "{row}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "nothing replays the dropped stream through drain"
     );
 
     // Drain: an open public stream ends with the terminal error frame and
@@ -2736,20 +2745,23 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
 
 /// Serves one streaming chat answer that sends `frame` and then holds the
 /// connection open; the task reports whether the gateway closed it, and the
-/// returned [`Notify`] fires once the whole request was received.
+/// returned [`Notify`] fires once the whole request was received. The returned
+/// listener stays bound, so it queues any further connection, such as a
+/// replay's, for the test to accept.
 ///
 /// # Panics
 ///
 /// Panics when the listener cannot bind, accept, read, or write.
-async fn held_upstream(frame: &'static str) -> (u16, JoinHandle<bool>, Arc<Notify>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
+async fn held_upstream(
+    frame: &'static str,
+) -> (u16, JoinHandle<bool>, Arc<Notify>, Arc<TcpListener>) {
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+    let accepting = Arc::clone(&listener);
     let port = listener.local_addr().expect("addr").port();
     let received = Arc::new(Notify::new());
     let entered = Arc::clone(&received);
     let upstream = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
+        let (mut socket, _) = accepting.accept().await.expect("accept");
         let (mut request, mut buffer) = (Vec::new(), [0_u8; 4096]);
         loop {
             let read = socket.read(&mut buffer).await.expect("read");
@@ -2777,7 +2789,7 @@ async fn held_upstream(frame: &'static str) -> (u16, JoinHandle<bool>, Arc<Notif
         socket.write_all(head.as_bytes()).await.expect("write");
         matches!(socket.read(&mut buffer).await, Ok(0) | Err(_))
     });
-    (port, upstream, received)
+    (port, upstream, received, listener)
 }
 
 /// Builds a replica over `fixture` whose engine dispatches over HTTP and whose
@@ -2810,13 +2822,11 @@ async fn http_replica(fixture: &PgFixture, tenant: DataTenantId, secret: &Path) 
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
-                Arc::new(
-                    wyrd_gateway::HttpProviderDispatch::new(
-                        skald_providers::EndpointPolicy::new(false),
-                        wyrd_gateway::BuiltinEndpoints::default(),
-                    )
-                    .expect("gateway dispatch builds"),
-                ),
+                wyrd_gateway::HttpProviderDispatch::new(
+                    skald_providers::EndpointPolicy::new(false),
+                    wyrd_gateway::BuiltinEndpoints::default(),
+                )
+                .expect("gateway dispatch builds"),
             ),
             None,
         ));
@@ -4357,7 +4367,7 @@ async fn gateway_correlation_is_authorized_before_dispatch_and_captured() {
 /// uses.
 async fn replica_with_fixture_catalog(
     fixture: &PgFixture,
-    dispatch: Arc<dyn ProviderDispatch>,
+    dispatch: impl Into<GatewayEngine>,
 ) -> GatewayState {
     let postgres = Arc::new(wyrd_server_foundation::ServerPostgres::from_parts(
         fixture.wyrd_postgres().clone(),
@@ -4836,13 +4846,11 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
     let (state, scribe) = crate::state::test_support::attach_recording_scribe(
         replica_with_fixture_catalog(
             &fixture,
-            Arc::new(
-                wyrd_gateway::HttpProviderDispatch::new(
-                    skald_providers::EndpointPolicy::new(false),
-                    wyrd_gateway::BuiltinEndpoints::default(),
-                )
-                .expect("gateway dispatch builds"),
-            ),
+            wyrd_gateway::HttpProviderDispatch::new(
+                skald_providers::EndpointPolicy::new(false),
+                wyrd_gateway::BuiltinEndpoints::default(),
+            )
+            .expect("gateway dispatch builds"),
         )
         .await,
     );
@@ -4997,13 +5005,11 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     let (state, scribe) = crate::state::test_support::attach_recording_scribe(
         replica_with_fixture_catalog(
             &fixture,
-            Arc::new(
-                wyrd_gateway::HttpProviderDispatch::new(
-                    skald_providers::EndpointPolicy::new(false),
-                    wyrd_gateway::BuiltinEndpoints::default(),
-                )
-                .expect("gateway dispatch builds"),
-            ),
+            wyrd_gateway::HttpProviderDispatch::new(
+                skald_providers::EndpointPolicy::new(false),
+                wyrd_gateway::BuiltinEndpoints::default(),
+            )
+            .expect("gateway dispatch builds"),
         )
         .await,
     );
@@ -5339,12 +5345,12 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
                 .await
         }
     });
-    dispatch.entered.notified().await;
+    dispatch.entered().await;
     gateway
         .put_capture(&admin(tenant), write(GatewayCaptureMode::Disabled))
         .await
         .expect("disabled policy stores");
-    dispatch.release.notify_one();
+    dispatch.release(1);
     let first = in_flight
         .await
         .expect("call task joins")
@@ -5525,13 +5531,11 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
                 GatewayEngine::new(
                     CredentialResolver::default(),
                     DeploymentHealth::default(),
-                    Arc::new(
-                        wyrd_gateway::HttpProviderDispatch::new(
-                            skald_providers::EndpointPolicy::new(false),
-                            wyrd_gateway::BuiltinEndpoints::default(),
-                        )
-                        .expect("gateway dispatch builds"),
-                    ),
+                    wyrd_gateway::HttpProviderDispatch::new(
+                        skald_providers::EndpointPolicy::new(false),
+                        wyrd_gateway::BuiltinEndpoints::default(),
+                    )
+                    .expect("gateway dispatch builds"),
                 ),
                 None,
             ));
@@ -6130,16 +6134,13 @@ async fn gateway_terminal_spans_classify_every_call_and_attempt() {
     );
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let dispatch: Arc<dyn ProviderDispatch> = Arc::new(
-        wyrd_gateway::HttpProviderDispatch::new(
-            skald_providers::EndpointPolicy::new(false),
-            wyrd_gateway::BuiltinEndpoints::default(),
-        )
-        .expect("gateway dispatch builds"),
-    );
-    let (state, scribe) = crate::state::test_support::attach_recording_scribe(
-        replica(&fixture, Arc::clone(&dispatch)).await,
-    );
+    let dispatch = wyrd_gateway::HttpProviderDispatch::new(
+        skald_providers::EndpointPolicy::new(false),
+        wyrd_gateway::BuiltinEndpoints::default(),
+    )
+    .expect("gateway dispatch builds");
+    let (state, scribe) =
+        crate::state::test_support::attach_recording_scribe(replica(&fixture, dispatch).await);
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     let admin = admin(tenant);
     let gateway = GatewayAdministration::new(&state);
@@ -6158,7 +6159,7 @@ async fn gateway_terminal_spans_classify_every_call_and_attempt() {
         let gateway = &gateway;
         let admin = &admin;
         async move {
-            let (port, upstream, received) = held_upstream(frame).await;
+            let (port, upstream, received, _) = held_upstream(frame).await;
             gateway
                 .put_deployment(
                     admin,
@@ -6837,7 +6838,7 @@ async fn public_ingress_fallback_override() {
         },
     )
     .expect("gateway dispatch builds");
-    let state = managed_replica(&fixture, Some(seeded_kms(1, &[])), Arc::new(dispatch)).await;
+    let state = managed_replica(&fixture, Some(seeded_kms(1, &[])), dispatch).await;
     let admin = admin(tenant);
     let gateway = GatewayAdministration::new(&state);
     for (provider, auth, capabilities, served) in [
@@ -7271,11 +7272,7 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
     use wyrd_runtime::resources::Workload;
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let (entered, mut dispatched) = mpsc::unbounded_channel();
-    let held = Arc::new(Held {
-        entered,
-        release: Semaphore::new(0),
-    });
+    let held = Scripted::repeating(|| Step::Park(completed(100, 50)));
     let state = replica(&fixture, held.clone()).await;
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     let caller = invoker(tenant, 1, [open_access()]);
@@ -7304,14 +7301,14 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
                 .map(drop)
         }
     });
-    dispatched.recv().await.expect("the nested call dispatches");
+    held.entered().await;
     assert_eq!(
         workloads.workload_bytes(Workload::Verification),
         body,
         "the nested call's body is verification work"
     );
     assert_eq!(workloads.workload_bytes(Workload::Gateway), 0);
-    held.release.add_permits(1);
+    held.release(1);
     running
         .await
         .expect("joins")
@@ -7335,10 +7332,7 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
                 .map(drop)
         }
     });
-    dispatched
-        .recv()
-        .await
-        .expect("the standalone call dispatches");
+    held.entered().await;
     assert!(
         custody.take().is_none(),
         "the call took the HTTP body's charge"
@@ -7348,7 +7342,7 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
         4096,
         "the HTTP body's charge is the call's, counted once"
     );
-    held.release.add_permits(1);
+    held.release(1);
     running
         .await
         .expect("joins")
@@ -7375,11 +7369,7 @@ async fn critical_pressure_cancels_a_running_gateway_call() {
     use wyrd_runtime::resources::{PressureState, Workload};
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let (entered, mut dispatched) = mpsc::unbounded_channel();
-    let held = Arc::new(Held {
-        entered,
-        release: Semaphore::new(0),
-    });
+    let held = Scripted::repeating(|| Step::Park(completed(100, 50)));
     let state = replica(&fixture, held.clone()).await;
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     let caller = invoker(tenant, 1, [open_access()]);
@@ -7396,7 +7386,7 @@ async fn critical_pressure_cancels_a_running_gateway_call() {
                 .map(drop)
         }
     });
-    dispatched.recv().await.expect("the call dispatches");
+    held.entered().await;
     assert!(workloads.workload_bytes(Workload::Gateway) > 0);
 
     let overcommitted = workloads.observe_commitment();
@@ -7430,7 +7420,7 @@ async fn provider_attempts_run_on_shared_cpu_lanes_and_wait_off_them() {
     use wyrd_runtime::resources::Workload;
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let probe = Arc::new(LaneProbe::default());
+    let probe = Scripted::repeating(|| Step::Park(completed(10, 5)));
     let state = replica(&fixture, probe.clone()).await;
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     warm(&state, [tenant]).await;
@@ -7463,15 +7453,15 @@ async fn provider_attempts_run_on_shared_cpu_lanes_and_wait_off_them() {
     .expect("the call's CPU work queues for a held lane");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        probe.contexts.lock().expect("contexts").is_empty(),
+        probe.lanes().is_empty(),
         "no attempt runs while every lane is held"
     );
 
     held.clear();
-    tokio::time::timeout(Duration::from_secs(10), probe.entered.notified())
+    tokio::time::timeout(Duration::from_secs(10), probe.entered())
         .await
         .expect("the attempt runs once a lane frees");
-    let context = probe.contexts.lock().expect("contexts")[0].expect("the attempt runs on a lane");
+    let context = probe.lanes()[0].expect("the attempt runs on a lane");
     assert_eq!(
         (context.workload, context.tenant),
         (Workload::Gateway, Some(tenant)),
@@ -7485,7 +7475,7 @@ async fn provider_attempts_run_on_shared_cpu_lanes_and_wait_off_them() {
     .await
     .expect("a provider wait holds no lane");
 
-    probe.release.notify_one();
+    probe.release(1);
     tokio::time::timeout(Duration::from_secs(10), call)
         .await
         .expect("the call settles")
@@ -7558,13 +7548,11 @@ async fn relayed_stream_frames_wait_for_a_shared_cpu_lane() {
     use wyrd_runtime::resources::Workload;
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let dispatch: Arc<dyn ProviderDispatch> = Arc::new(
-        wyrd_gateway::HttpProviderDispatch::new(
-            skald_providers::EndpointPolicy::new(false),
-            wyrd_gateway::BuiltinEndpoints::default(),
-        )
-        .expect("gateway dispatch builds"),
-    );
+    let dispatch = wyrd_gateway::HttpProviderDispatch::new(
+        skald_providers::EndpointPolicy::new(false),
+        wyrd_gateway::BuiltinEndpoints::default(),
+    )
+    .expect("gateway dispatch builds");
     let state = replica(&fixture, dispatch).await;
     let lanes = state.resources.workloads().lanes().free();
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;

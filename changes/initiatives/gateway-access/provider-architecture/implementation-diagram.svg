@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1580" height="1220" viewBox="0 0 1580 1220" role="img" aria-labelledby="title desc">
+<title id="title">Wyrd AI gateway • Proposed provider architecture</title>
+<desc id="desc">One authorized call selects one built-in provider, which reuses a protocol module and the Skald transport. The response returns to the client. Usage settles separately and Scribe records evidence in Bifrost.</desc>
+<defs>
+<style>text{font-family:Inter,"Liberation Sans",Arial,sans-serif} .mono{font-family:"IBM Plex Mono","Liberation Mono",monospace}</style>
+<marker id="a0" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#131014"/></marker><marker id="a1" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#642D66"/></marker>
+</defs>
+<rect x="0" y="0" width="1580" height="1220" rx="0" fill="#FFFCF8" stroke="none" stroke-width="0"/>
+<g transform="translate(40,26) scale(.57)"><path d="M42 92 L30 92 L6 8 L22 8 Z M58 92 L70 92 L94 8 L78 8 Z" fill="#642d66" stroke="#131014" stroke-width="2"/><path d="M44 8 h12 v84 h-12 z" fill="#c5e557" stroke="#131014" stroke-width="2"/></g>
+<text x="120" y="39" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">WYRD   /   PROPOSED ARCHITECTURE</text>
+<text x="118" y="83" font-size="43" font-weight="700" fill="#131014" text-anchor="start">AI gateway · provider modules</text>
+<rect x="840" y="28" width="17" height="17" rx="2" fill="#FFFFFF" stroke="#131014" stroke-width="1.3"/>
+<text x="866" y="42" font-size="18" font-weight="400" fill="#131014" text-anchor="start">Existing</text>
+<rect x="973" y="28" width="17" height="17" rx="2" fill="#F1E6EF" stroke="#131014" stroke-width="1.3"/>
+<text x="999" y="42" font-size="18" font-weight="400" fill="#131014" text-anchor="start">Extended</text>
+<rect x="1121" y="28" width="17" height="17" rx="2" fill="#C5E557" stroke="#131014" stroke-width="1.3"/>
+<text x="1147" y="42" font-size="18" font-weight="400" fill="#131014" text-anchor="start">New built-in</text>
+<path d="M840 73H886" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<text x="898" y="79" font-size="18" font-weight="400" fill="#131014" text-anchor="start">Call or response</text>
+<path d="M1089 73H1135" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)" stroke-dasharray="7 6"/>
+<text x="1147" y="79" font-size="18" font-weight="400" fill="#131014" text-anchor="start">Contract or accounting</text>
+<path d="M42 103H1538" fill="none" stroke="#CBBDC4" stroke-width="1.5"/>
+<rect x="42" y="125" width="1112" height="65" rx="4" fill="#131014" stroke="#131014" stroke-width="1.7"/>
+<text x="66" y="164" font-size="17" font-weight="700" fill="#C5E557" text-anchor="start" class="mono">CLIENTS</text>
+<text x="204" y="165" font-size="24" font-weight="700" fill="#FFFCF8" text-anchor="start">OpenAI SDK     /     Anthropic SDK     /     Gemini SDK     /     Direct HTTP</text>
+<path d="M709 190V225" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="42" y="225" width="276" height="105" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="62" y="257" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">wyrd-spec</text>
+<text x="62" y="288" font-size="21" font-weight="700" fill="#131014" text-anchor="start">Provider identities</text>
+<text x="62" y="313" font-size="20" font-weight="400" fill="#131014" text-anchor="start">Capability contracts</text>
+<path d="M318 276H360" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)" stroke-dasharray="7 6"/>
+<rect x="361" y="225" width="793" height="105" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<circle cx="392" cy="256" r="16" fill="#131014"/>
+<text x="392" y="262" font-size="18" font-weight="700" fill="#FFFCF8" text-anchor="middle" class="mono">1</text>
+<text x="420" y="262" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">wyrd-server-gateway</text>
+<text x="387" y="302" font-size="25" font-weight="700" fill="#131014" text-anchor="start">Coordinate authentication, permissions and credit holds</text>
+<rect x="42" y="369" width="1112" height="557" rx="4" fill="#FAF4EA" stroke="#131014" stroke-width="2"/>
+<path d="M709 330V349H346V422" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<circle cx="79" cy="398" r="16" fill="#131014"/>
+<text x="79" y="404" font-size="18" font-weight="700" fill="#FFFCF8" text-anchor="middle" class="mono">2</text>
+<text x="106" y="404" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">wyrd-gateway</text>
+<text x="1126" y="404" font-size="18" font-weight="400" fill="#625760" text-anchor="end">Static dispatch · one provider per attempt</text>
+<rect x="68" y="424" width="325" height="82" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="230.5" y="456" font-size="22" font-weight="700" fill="#131014" text-anchor="middle" class="mono">CallPlan</text>
+<text x="230.5" y="485" font-size="19" font-weight="400" fill="#625760" text-anchor="middle">Filter before admission</text>
+<rect x="435" y="424" width="326" height="82" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="598" y="456" font-size="22" font-weight="700" fill="#131014" text-anchor="middle" class="mono">GatewayEngine</text>
+<text x="598" y="485" font-size="19" font-weight="400" fill="#625760" text-anchor="middle">Run admitted attempts</text>
+<rect x="803" y="424" width="325" height="82" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="965.5" y="456" font-size="22" font-weight="700" fill="#131014" text-anchor="middle" class="mono">HttpProviderDispatch</text>
+<text x="965.5" y="485" font-size="19" font-weight="400" fill="#625760" text-anchor="middle">Direct async call</text>
+<path d="M393 465H433" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<path d="M761 465H801" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<path d="M966 506V538" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="68" y="540" width="1060" height="65" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<circle cx="96" cy="572" r="16" fill="#131014"/>
+<text x="96" y="578" font-size="18" font-weight="700" fill="#FFFCF8" text-anchor="middle" class="mono">3</text>
+<text x="125" y="579" font-size="23" font-weight="700" fill="#131014" text-anchor="start">Provider modules</text>
+<text x="369" y="579" font-size="21" font-weight="400" fill="#131014" text-anchor="start">Typed rules   ·   endpoint, auth, pricing ID and restrictions</text>
+<path d="M283 625H1052" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M598 605V625" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M283 625V645" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="68" y="647" width="430" height="104" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="1.7"/>
+<path d="M283 751V787" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="68" y="789" width="430" height="81" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="283" y="822" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">OpenAI protocol</text>
+<text x="283" y="851" font-size="19" font-weight="400" fill="#131014" text-anchor="middle">Chat · Responses</text>
+<path d="M283 870V897" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M613.5 625V645" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="516" y="647" width="195" height="104" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="1.7"/>
+<path d="M613.5 751V787" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="516" y="789" width="195" height="81" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="613.5" y="822" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Anthropic</text>
+<text x="613.5" y="851" font-size="19" font-weight="400" fill="#131014" text-anchor="middle">Messages</text>
+<path d="M613.5 870V897" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M843.5 625V645" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="729" y="647" width="229" height="104" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="1.7"/>
+<path d="M843.5 751V787" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="729" y="789" width="229" height="81" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="843.5" y="822" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Google</text>
+<text x="843.5" y="851" font-size="19" font-weight="400" fill="#131014" text-anchor="middle">GenerateContent</text>
+<path d="M843.5 870V897" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M1052 625V645" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="976" y="647" width="152" height="104" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="1.7"/>
+<path d="M1052 751V787" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="976" y="789" width="152" height="81" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="1052" y="822" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Jev</text>
+<text x="1052" y="851" font-size="19" font-weight="400" fill="#131014" text-anchor="middle">SystemOne</text>
+<path d="M1052 870V897" fill="none" stroke="#131014" stroke-width="2.4"/>
+<text x="186" y="686" font-size="20" font-weight="700" fill="#131014" text-anchor="middle">OpenAI</text>
+<rect x="236" y="661" width="73" height="36" rx="3" fill="#C5E557" stroke="none" stroke-width="0"/>
+<text x="272.5" y="686" font-size="18" font-weight="700" fill="#131014" text-anchor="middle">Grok</text>
+<rect x="318" y="661" width="113" height="36" rx="3" fill="#C5E557" stroke="none" stroke-width="0"/>
+<text x="374.5" y="686" font-size="18" font-weight="700" fill="#131014" text-anchor="middle">DeepSeek</text>
+<rect x="164" y="704" width="95" height="36" rx="3" fill="#C5E557" stroke="none" stroke-width="0"/>
+<text x="211.5" y="729" font-size="18" font-weight="700" fill="#131014" text-anchor="middle">Mistral</text>
+<rect x="268" y="704" width="134" height="36" rx="3" fill="#C5E557" stroke="none" stroke-width="0"/>
+<text x="335" y="729" font-size="18" font-weight="700" fill="#131014" text-anchor="middle">Meta Muse</text>
+<text x="613.5" y="706" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Anthropic</text>
+<text x="843.5" y="689" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Gemini</text>
+<text x="843.5" y="724" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Vertex AI</text>
+<text x="1052" y="706" font-size="22" font-weight="700" fill="#131014" text-anchor="middle">Jev</text>
+<path d="M283 897H1052" fill="none" stroke="#131014" stroke-width="2.4"/>
+<path d="M598 897V956" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="42" y="958" width="1112" height="102" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="2"/>
+<circle cx="76" cy="989" r="16" fill="#131014"/>
+<text x="76" y="995" font-size="18" font-weight="700" fill="#FFFCF8" text-anchor="middle" class="mono">4</text>
+<text x="104" y="995" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">skald-spec</text>
+<text x="70" y="1033" font-size="22" font-weight="700" fill="#131014" text-anchor="start">Typed wire formats</text>
+<path d="M344 1009H423" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)" stroke-dasharray="7 6"/>
+<text x="462" y="995" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">skald-providers</text>
+<text x="462" y="1033" font-size="22" font-weight="700" fill="#131014" text-anchor="start">Shared HTTP transport · auth · bounded stream decoding</text>
+<path d="M598 1060V1101" fill="none" stroke="#131014" stroke-width="2.4" marker-end="url(#a0)"/>
+<rect x="42" y="1103" width="1112" height="66" rx="4" fill="#131014" stroke="#131014" stroke-width="1.7"/>
+<text x="67" y="1143" font-size="17" font-weight="700" fill="#C5E557" text-anchor="start" class="mono">UPSTREAM</text>
+<text x="221" y="1144" font-size="24" font-weight="700" fill="#FFFCF8" text-anchor="start">One authorized supplier endpoint per attempt</text>
+<path d="M1154 1136H1347V1062" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)"/>
+<text x="1347" y="1164" font-size="18" font-weight="700" fill="#642D66" text-anchor="middle">Provider reply</text>
+<rect x="1195" y="958" width="304" height="102" rx="4" fill="#FFFFFF" stroke="#131014" stroke-width="1.7"/>
+<text x="1217" y="991" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">skald-providers</text>
+<text x="1217" y="1029" font-size="22" font-weight="700" fill="#131014" text-anchor="start">Read reply or events</text>
+<path d="M1347 958V887" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)"/>
+<rect x="1195" y="669" width="304" height="216" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<circle cx="1227" cy="702" r="16" fill="#131014"/>
+<text x="1227" y="708" font-size="18" font-weight="700" fill="#FFFCF8" text-anchor="middle" class="mono">5</text>
+<text x="1255" y="708" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">wyrd-gateway</text>
+<text x="1217" y="752" font-size="23" font-weight="700" fill="#131014" text-anchor="start">Return the response</text>
+<text x="1217" y="788" font-size="20" font-weight="400" fill="#131014" text-anchor="start">Relay native frames or</text>
+<text x="1217" y="815" font-size="20" font-weight="400" fill="#131014" text-anchor="start">translate to the caller’s</text>
+<text x="1217" y="842" font-size="20" font-weight="400" fill="#131014" text-anchor="start">protocol. Extract usage.</text>
+<path d="M1499 770H1537V157H1156" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)"/>
+<text x="1346" y="146" font-size="19" font-weight="700" fill="#642D66" text-anchor="middle">Response or stream</text>
+<path d="M1347 669V574" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)" stroke-dasharray="7 6"/>
+<rect x="1274" y="609" width="146" height="26" rx="4" fill="#FFFCF8" stroke="none" stroke-width="0"/>
+<text x="1347" y="628" font-size="19" font-weight="700" fill="#642D66" text-anchor="middle">Final usage</text>
+<rect x="1195" y="405" width="304" height="167" rx="4" fill="#F1E6EF" stroke="#642D66" stroke-width="1.7"/>
+<text x="1215" y="440" font-size="17" font-weight="700" fill="#642D66" text-anchor="start" class="mono">wyrd-server-gateway</text>
+<text x="1215" y="481" font-size="24" font-weight="700" fill="#131014" text-anchor="start">Settle usage</text>
+<text x="1215" y="516" font-size="20" font-weight="400" fill="#131014" text-anchor="start">Release holds and apply</text>
+<text x="1215" y="544" font-size="20" font-weight="400" fill="#131014" text-anchor="start">verified charges once.</text>
+<path d="M1347 405V327" fill="none" stroke="#642D66" stroke-width="2.4" marker-end="url(#a1)" stroke-dasharray="7 6"/>
+<rect x="1258" y="352" width="178" height="26" rx="4" fill="#FFFCF8" stroke="none" stroke-width="0"/>
+<text x="1347" y="371" font-size="18" font-weight="700" fill="#642D66" text-anchor="middle">Scribe outbox</text>
+<path d="M1195 235V306C1195 331 1499 331 1499 306V235Z" fill="#fff" stroke="#131014" stroke-width="1.7"/><ellipse cx="1347" cy="235" rx="152" ry="18" fill="#FAF4EA" stroke="#131014" stroke-width="1.7"/>
+<text x="1347" y="283" font-size="24" font-weight="700" fill="#131014" text-anchor="middle">Bifrost</text>
+<text x="1347" y="309" font-size="19" font-weight="400" fill="#131014" text-anchor="middle">Attempt evidence</text>
+</svg>

@@ -9,8 +9,11 @@ authors = { workspace = true }
 publish = false
 description = "In-process governed inference component of wyrd-server: routing, fallback, credential resolution, pricing, and attempt execution."
 
+[features]
+# Scripted provider attempts for dependent test targets; never in the shipped server.
+test-support = []
+
 [dependencies]
-async-trait = { workspace = true }
 base64 = { workspace = true }
 bigdecimal = { workspace = true }
 bytes = { workspace = true }

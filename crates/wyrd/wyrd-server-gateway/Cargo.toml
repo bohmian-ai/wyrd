@@ -12,6 +12,7 @@ description = "Server-side governed model gateway: configuration, snapshots, inv
 [features]
 bench = ["wyrd-benchmark/bench", "wyrd-server-bifrost/bench"]
 test-support = [
+    "wyrd-gateway/test-support",
     "wyrd-server-outbox/test-support",
     "wyrd-server-bifrost/test-support",
     "wyrd-server-auth/test-support",
@@ -19,7 +20,6 @@ test-support = [
 
 [dependencies]
 arrow = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
 base64 = { workspace = true }
 bifrost-oracle = { workspace = true }
@@ -73,6 +73,7 @@ wiremock = { workspace = true }
 workspace-hack.workspace = true
 wyrd-client = { workspace = true, features = ["internal", "test-support"] }
 wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing", "kms"] }
+wyrd-gateway = { workspace = true, features = ["test-support"] }
 wyrd-server-auth = { workspace = true, features = ["test-support"] }
 wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
 wyrd-server-outbox = { workspace = true, features = ["test-support"] }

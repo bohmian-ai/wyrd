@@ -7,6 +7,8 @@ published ``bifrost.gateway.calls`` rows once.
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any, Literal
 
 from wyrd.bifrost import Bifrost
@@ -79,6 +81,12 @@ def access_token(server: WyrdTestServer, api_key: str) -> str:
     return client_of(server, api_key).access_token()
 
 
+def subject(token: str) -> str:
+    """The principal id a Wyrd access token identifies, from its unverified claims."""
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+
+
 def calls(server: WyrdTestServer, where: str, columns: str) -> list[dict[str, Any]]:
     """Publish the gateway's captured calls, then read the ``bifrost.gateway.calls`` rows matching ``where``."""
     server.flush_bifrost()
@@ -87,10 +95,11 @@ def calls(server: WyrdTestServer, where: str, columns: str) -> list[dict[str, An
 
 
 def assert_upstream_credentials(upstream: Receiver, header: str, value: str, token: str) -> None:
-    """Every upstream request carried ``header: value`` and never the caller token."""
+    """Every upstream request carried ``header: value`` as its only credential, never the caller token."""
     assert upstream.deliveries
     for delivery in upstream.deliveries:
         assert delivery.headers[header] == value
+        assert {"authorization", "x-api-key", "x-goog-api-key"} & set(delivery.headers) == {header}
         assert token not in delivery.path
         assert all(token not in value for value in delivery.headers.values())
         assert not any(name.startswith("x-wyrd") for name in delivery.headers)

@@ -39,7 +39,7 @@ pub use credential::{
 };
 pub use deployment::{
     DeploymentAccess, ProviderAdapter, ProviderAuth, ProviderAuthHeader, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply, VertexLocation,
+    ProviderDeploymentsApplied, ProviderDeploymentsApply, VerifiedCombination, VertexLocation,
 };
 pub use policy::{
     FALLBACK_HEADER, FallbackRule, FallbackScope, GatewayBudget, GatewayCaptureMode,

@@ -133,6 +133,73 @@ ADDRESS = re.compile(
 )
 """Port and address of an IP destination as strace prints it."""
 
+NAME = r"(NULL|\{sa_family=\w+[^{}]*\})"
+MESSAGE = re.compile(rf"msg_name={NAME}, msg_namelen=")
+DESTINATIONS = {
+    "connect": re.compile(rf"^connect\(\d+, {NAME}, "),
+    "sendto": re.compile(rf", \d+, [\w|]+, {NAME}, \d+(?:\) += .*)?$"),
+    "sendmsg": MESSAGE,
+    "sendmmsg": MESSAGE,
+}
+"""Where each traced call prints its destination, once per message."""
+
+BATCH = re.compile(r"^sendmmsg\(\d+, \[.*\], (\d+), [\w|]+\)")
+"""Length of the message array of a ``sendmmsg`` call."""
+
+
+def traced_calls(lines: list[str]) -> list[str]:
+    """The system calls of a trace, rejoining each one another thread's output split."""
+    calls: list[str] = []
+    open_calls: dict[str, str] = {}
+    for line in lines:
+        pid, _, event = line.strip().partition(" ")
+        event = event.strip()
+        if event.startswith(("+++", "---")):
+            continue
+        if resumed := re.match(r"<\.\.\. \w+ resumed>(.*)", event):
+            assert pid in open_calls, ("resumed call never started", line)
+            event = open_calls.pop(pid) + resumed[1]
+        if event.endswith("<unfinished ...>"):
+            open_calls[pid] = event.removesuffix(" <unfinished ...>")
+        else:
+            calls.append(event)
+    return calls + list(open_calls.values())
+
+
+def addressed(call: str) -> set[str]:
+    """Every ``host:port`` one traced ``call`` addresses.
+
+    A message without a destination travels a socket whose own ``connect`` was
+    traced, and a local or netlink socket leaves no host.
+
+    Raises:
+        AssertionError: when any destination is abbreviated, undecoded, of an
+            unexpected family, or missing.
+    """
+    # The trace redacts every payload to an empty string marked as shortened.
+    text = call.replace('""...', '""')
+    name = text.partition("(")[0]
+    assert name in DESTINATIONS, ("network use the trace cannot attribute", call)
+    assert "..." not in text, ("abbreviated trace", call)
+    batch = BATCH.match(text)
+    assert batch or name != "sendmmsg", ("unreadable batch", call)
+    found = DESTINATIONS[name].findall(text)
+    assert len(found) == (int(batch[1]) if batch else 1), ("unreadable destination", call)
+    hosts = set()
+    for destination in found:
+        if destination == "NULL":
+            assert name != "connect", ("unreadable destination", call)
+        elif destination.startswith("{sa_family=AF_INET"):
+            address = ADDRESS.search(destination)
+            assert address, ("unreadable destination", call)
+            hosts.add(f"{address[2]}:{address[1]}")
+        else:
+            # Only a connect may name no family: that dissolves an association.
+            local = ("AF_UNIX", "AF_NETLINK", *(["AF_UNSPEC"] if name == "connect" else []))
+            family = re.split(r"[=,}]", destination)[1]
+            assert family in local, ("unexpected address family", call)
+    return hosts
+
 
 @dataclass
 class Tracer:
@@ -159,7 +226,9 @@ class Tracer:
                 "test:gateway:coding-clients requires strace on PATH to observe every connection"
             )
         calls = "trace=connect,sendto,sendmsg,sendmmsg,io_uring_setup"
-        return [strace, "-D", "-f", "-s", "0", "-e", calls, "-o", str(self.pipe), *command]
+        # Print every array and structure in full, but no payload byte.
+        printed = ["-e", "abbrev=none", "-s", "0"]
+        return [strace, "-D", "-f", *printed, "-e", calls, "-o", str(self.pipe), *command]
 
     def destinations(self) -> set[str]:
         """Every ``host:port`` the tree addressed, once all of its processes have exited.
@@ -171,14 +240,7 @@ class Tracer:
         self.reader.join(30)
         assert not self.reader.is_alive(), "a process the client started is still running"
         assert self.lines and "+++" in self.lines[-1], ("incomplete trace", self.lines[-3:])
-        reached = set()
-        for line in self.lines:
-            assert "io_uring_setup(" not in line, ("io_uring hides connections", line)
-            if "sa_family=AF_INET" in line:
-                found = ADDRESS.findall(line)
-                assert found, ("unreadable destination", line)
-                reached |= {f"{host}:{port}" for port, host in found}
-        return reached
+        return {host for call in traced_calls(self.lines) for host in addressed(call)}
 
 
 @contextmanager
@@ -197,7 +259,7 @@ def reached_only(trace: Tracer, url: str) -> None:
     assert reached == {urlsplit(url).netloc}, f"client connected to {sorted(reached)}, not {url}"
 
 
-BYPASS = """
+TCP_BYPASS = """
 import socket, sys
 wyrd, other = map(int, sys.argv[1:])
 for port in (wyrd, other):
@@ -209,9 +271,45 @@ for family, host in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8:
 """
 """Connections that ignore the proxy settings; the remote hosts are reserved for documentation."""
 
+BATCH_BYPASS = """
+import ctypes, socket, struct, sys
+wyrd, other = map(int, sys.argv[1:])
+kept, headers = [], b""
+for host, port in (("127.0.0.1", wyrd), ("127.0.0.2", other)):
+    name = struct.pack("=HH4s8x", socket.AF_INET, socket.htons(port), socket.inet_aton(host))
+    name, data = ctypes.create_string_buffer(name, 16), ctypes.create_string_buffer(b"payload")
+    part = ctypes.create_string_buffer(struct.pack("PN", ctypes.addressof(data), 7))
+    kept += [name, data, part]
+    # One struct mmsghdr: name, its length, parts, their count, control, its length, flags, sent.
+    headers += struct.pack(
+        "PIPNPNi0PI0P", ctypes.addressof(name), 16, ctypes.addressof(part), 1, 0, 0, 0, 0
+    )
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+    if ctypes.CDLL(None).sendmmsg(sender.fileno(), headers, 2, 0) != 2:
+        sys.exit("sendmmsg failed")
+"""
+"""One ``sendmmsg`` call whose first datagram goes to Wyrd and whose second does not."""
+
+UNREADABLE = [
+    "7 sendmmsg(3, [...], 2, 0) = 2",
+    "7 sendmmsg(3, [{msg_hdr={msg_name=NULL, msg_namelen=0}, msg_len=1}], 2, 0) = 2",
+    "7 sendmmsg(3, <unfinished ...>",
+    "7 sendmsg(3, {msg_name=0x7ffc0, msg_namelen=16}, 0) = 1",
+    '7 sendto(3, ""..., 1, 0, {sa_family=AF_INET, sin_port=htons(9), ...}, 16) = 1',
+    '7 sendto(3, ""..., 1, 0, {sa_family=AF_UNSPEC, sa_data=""...}, 16) = 1',
+    "7 connect(3, 0x7ffc0, 16) = -1 EFAULT (Bad address)",
+    "7 io_uring_setup(8, {flags=0}) = 3",
+    "7 ????( <unfinished ...>",
+]
+"""Trace entries that hide a destination, each of which must fail qualification."""
+
 
 def bypass_is_caught() -> None:
-    """Prove a helper process that ignores the proxy settings fails ``reached_only``."""
+    """Prove a helper process that ignores the proxy settings fails ``reached_only``.
+
+    TCP connections and a batch of datagrams each fail on their own, as does
+    every trace entry whose destination cannot be read.
+    """
 
     class Silent(BaseHTTPRequestHandler):
         """A destination nothing needs to answer."""
@@ -220,26 +318,33 @@ def bypass_is_caught() -> None:
         tempfile.TemporaryDirectory() as home,
         serve(Silent) as wyrd,
         serve(Silent) as other,
-        tracer() as trace,
     ):
         ports = [str(urlsplit(url).port) for url in (wyrd, other)]
-        helper = ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-c", BYPASS, *ports]
-        subprocess.run(
-            trace.command(helper), env=isolated(Path(home), Observed(wyrd)), check=True, timeout=60
-        )
-        reached = trace.destinations()
-        assert reached == {
-            urlsplit(wyrd).netloc,
-            urlsplit(other).netloc,
-            "192.0.2.1:443",
-            "2001:db8::1:443",
-        }, reached
+        remote = {urlsplit(other).netloc, "192.0.2.1:443", "2001:db8::1:443"}
+        for label, script, escaped in (
+            ("TCP", TCP_BYPASS, remote),
+            ("sendmmsg", BATCH_BYPASS, {f"127.0.0.2:{ports[1]}"}),
+        ):
+            helper = ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-c", script, *ports]
+            env = isolated(Path(home), Observed(wyrd))
+            with tracer() as trace:
+                subprocess.run(trace.command(helper), env=env, check=True, timeout=60)
+                reached = trace.destinations()
+                assert reached == {urlsplit(wyrd).netloc} | escaped, (label, reached)
+                assert not any("payload" in line for line in trace.lines), "payload traced"
+                try:
+                    reached_only(trace, wyrd)
+                except AssertionError as caught:
+                    print(f"Out-of-proxy {label} is caught:", caught, flush=True)
+                else:
+                    raise AssertionError(f"{label} that bypasses the proxy was not caught")
+    for entry in UNREADABLE:
         try:
-            reached_only(trace, wyrd)
-        except AssertionError as caught:
-            print("Out-of-proxy connections are caught:", caught, flush=True)
-        else:
-            raise AssertionError("connections that bypass the proxy were not caught")
+            [call] = traced_calls([entry])
+            hidden = addressed(call)
+        except AssertionError:
+            continue
+        raise AssertionError(f"accepted an unreadable trace entry as {hidden}: {entry}")
 
 
 def binary(name: str, version: str) -> str:

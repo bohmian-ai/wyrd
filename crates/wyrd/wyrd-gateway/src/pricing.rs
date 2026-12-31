@@ -967,11 +967,9 @@ mod tests {
         );
     }
 
-    /// The catalog prices adapters' models by match clause and start date,
-    /// leaves unsupported conditions and price kinds unpriced, and loses to
-    /// tenant prices.
-    #[test]
-    fn catalog_prices_supported_entries_and_tenant_prices_win() {
+    /// Catalog of revision `abc` with supported, tiered, and unsupported
+    /// entries.
+    fn catalog() -> PriceCatalog {
         let document = json!([
             {"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
                 {"id": "gpt-4o", "match": {"or": [{"equals": "gpt-4o"}, {"starts_with": "gpt-4o-2024"}]},
@@ -994,8 +992,14 @@ mod tests {
         let fetched = "2026-11-01T00:00:00Z"
             .parse::<DateTime<Utc>>()
             .expect("time");
-        let catalog =
-            PriceCatalog::parse(document.to_string().as_bytes(), "abc", fetched).expect("catalog");
+        PriceCatalog::parse(document.to_string().as_bytes(), "abc", fetched).expect("catalog")
+    }
+
+    /// The catalog prices adapters' models by match clause and start date and
+    /// leaves unsupported conditions and price kinds unpriced.
+    #[test]
+    fn catalog_prices_supported_entries() {
+        let catalog = catalog();
         assert_eq!(catalog.revision(), "abc");
         let at = |value: &str| value.parse::<DateTime<Utc>>().expect("timestamp");
         let now = at("2026-11-25T00:00:00Z");
@@ -1064,7 +1068,16 @@ mod tests {
             catalog.price(&served(vertex), "gemini-2.5-pro", now),
             Some(gemini)
         );
+    }
 
+    /// A tenant price wins over the catalog, which prices the models the tenant
+    /// does not; a document without usable entries is no catalog.
+    #[test]
+    fn tenant_prices_win_over_the_catalog() {
+        let catalog = catalog();
+        let now = "2026-11-25T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("time");
         let deployments: Vec<PreparedDeployment> = serde_json::from_value(json!([
             {"name": "openai", "adapter": "openai", "auth": "none"}
         ]))
@@ -1096,11 +1109,11 @@ mod tests {
         );
 
         assert_eq!(
-            PriceCatalog::parse(b"{}", "abc", fetched),
+            PriceCatalog::parse(b"{}", "abc", now),
             Err(PriceCatalogError::Shape)
         );
         assert_eq!(
-            PriceCatalog::parse(br#"[{"id":"openai","models":[]}]"#, "abc", fetched),
+            PriceCatalog::parse(br#"[{"id":"openai","models":[]}]"#, "abc", now),
             Err(PriceCatalogError::Empty)
         );
     }

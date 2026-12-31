@@ -1,5 +1,7 @@
 //! Anthropic API-key authentication.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};

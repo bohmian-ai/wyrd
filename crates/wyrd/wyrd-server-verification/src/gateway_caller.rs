@@ -11,6 +11,8 @@
 //! one of that lane's model-call permits, so the lane's concurrency is bounded
 //! before the call reaches the gateway's own admission and accounting.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

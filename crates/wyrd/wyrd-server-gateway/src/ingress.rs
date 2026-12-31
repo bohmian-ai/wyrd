@@ -12,6 +12,8 @@
 //! governed [`GatewayInvocation`], which never forwards caller headers to a
 //! provider.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
@@ -541,11 +543,18 @@ pub(super) fn requested_context(
 /// protocol. A body that does not match [`GatewayAnthropicMessagesRequest`]
 /// is refused before dispatch; an accepted body, with every extension member,
 /// reaches the provider as sent apart from its model, with the approved betas
-/// of [`requested_betas`] in a header the gateway writes, and
+/// the caller enabled in a header the gateway writes, and
 /// the answer returns unchanged; `stream: true` relays Anthropic events and a
 /// stream that ends without `message_stop` ends with an `error` event or an
 /// aborted transport. Gateway-originated failures render as the Anthropic
 /// error envelope.
+///
+/// # Cancellation
+/// Dropping this future before it answers cancels the call: no further attempt
+/// starts, but a provider that already received one may complete and bill it,
+/// and the call still settles and records as cancelled. Once a streamed answer
+/// is returned, dropping its body closes the provider stream and settles the
+/// call as cancelled; events already relayed are not recalled.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,

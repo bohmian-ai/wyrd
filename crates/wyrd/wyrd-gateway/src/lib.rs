@@ -11,6 +11,8 @@
 //! The crate never queries Postgres, never authenticates, and exposes no
 //! listener: it is a Rust API consumed only inside `wyrd-server`.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod adapter;
 mod charges;
 mod credential;

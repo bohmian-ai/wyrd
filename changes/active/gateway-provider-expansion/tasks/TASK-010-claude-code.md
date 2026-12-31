@@ -1,7 +1,7 @@
 ---
 id: TASK-010
 kind: implementation
-status: review
+status: complete
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-005, REQ-008, REQ-009, REQ-010]
@@ -12,7 +12,7 @@ depends_on: []
 
 [Phase 7](../design/notes.md#delivery-plan) · [Spec](../spec.md) · [Shared delivery rules](TASK-001-streamed-tools.md#shared-delivery-rules)
 
-Start phase 7 after phase 6 rollout. Native Messages needs its own
+Native Messages needs its own
 proof independent of the translated Chat path. Extend ingress.rs,
 the Anthropic provider and Skald auth at their existing boundaries.
 Use [observed client settings](../design/experiments.md#claude-code-21354).

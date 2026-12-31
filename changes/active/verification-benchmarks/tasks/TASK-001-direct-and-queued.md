@@ -95,10 +95,11 @@ until [003](TASK-003-seven-case-sweep.md). Follow the [shared checks](README.md#
 
 ## Execution record
 
-**Outcome: `BLOCKED`.** Entries 1, 3 and 5 pass and the direct Agent part of
-entry 4 passes. No queued case has a VALID standard run on macOS. The
-cause is a memory leak in the pinned `arrow-rs` fork, outside this
-repository. Base `f0c068ed8`; code under test ends at `3a3e4497b`.
+**Outcome: `BLOCKED`.** Entries 1, 3 and 5 pass. Every measured path now
+reconciles completely, queued cases included. Both queued cases are still
+INVALID for one reason: the server cannot flush Scribe inside its 35 s
+shutdown budget and exits 70 after the evidence is captured. Base
+`f0c068ed8`; code under test ends at `032076dff`.
 
 ### Results on the current clock
 
@@ -115,6 +116,8 @@ against the 150 s allowance. Counts include warmup.
 | `queued-verify-assert-d64` | A | INVALID | 0 / 23,187 | 0 | not started | 157.1 s |
 | `queued-verify-d64` | A | INVALID | 0 / 18,846 | 1,189,851 | 142.1 s, incomplete | 157.1 s |
 | `queued-verify-assert-d64` | C, diagnostic | VALID (diagnostic) | 14,440 / 14,440 | 36,143,332 | 7.8 s | 23.9 s |
+| `queued-verify-assert-d64` | D | INVALID, stop only | 23,735 / 23,735 | 59,415,678 | 10.7 s | 25.1 s |
+| `queued-verify-d64` | D | INVALID, stop only | 18,331 / 18,331 | 93,547,340 | 18.5 s | 31.9 s |
 
 - **A**: `20261231t031506315z`, `b80fcc44b`, `dist`:
   `mise run benchmark:l1:verification -- --cases direct-verify-assert-r3000,direct-verify-c64,direct-verify-assert-python-r3000,direct-verify-assert-typescript-r3000,queued-verify-assert-d64,queued-verify-d64`
@@ -123,22 +126,28 @@ against the 150 s allowance. Counts include warmup.
 - **C**: `20261231t041336950z`, non-LTO `release`, dirty source, heap profiler
   attached: `--cases queued-verify-assert-d64 --profile heap --allow-dirty --release`.
   Diagnosis only; it is not acceptance evidence.
+- **D**: `20261231t204200878z`, `032076dff`, non-LTO `release`:
+  `mise run benchmark:l1:verification -- --cases queued-verify-assert-d64,queued-verify-d64 --release`
 
 The maintainer authorized non-LTO `bench:build:release` binaries for macOS runs
 in this task. `dist` stays the default, and `build.profile` in each record now
 names the build measured. Do not compare B's latency with A's: the builds differ.
-Commits after `b80fcc44b` change only the build option, that label and the
-Python driver, so A's Rust and TypeScript results stand.
+Commits after `b80fcc44b` change the build option, that label, the Python
+driver and the Arrow fork pin. The pin changes only how a buffer hands over
+its memory reservation, so A's and B's direct results were not rerun.
 
 ### By entry
 
 1. **Pass.** The settlement journey `a_benchmark_credits_each_committed_win_once`
-   passed on `199c64307` in `mise run test:bench:journeys`.
-2. **Blocked.** The early readback check passes for both direct cases in A.
-   Both queued cases fail as above. In A the server exited 70 at stop.
-   The Assert case had 3,413 commit credits for 3,477 completions in window 3.
-   Median outstanding depth was about 40 of the requested 64 for Assert and
-   45 for Agent, so the actual depth is below the target as well.
+   passes on `032076dff` in `mise run test:bench:journeys`.
+2. **Blocked at server stop.** The early readback check passes for both direct
+   cases in A. In D both queued cases reconciled every identity, verdict and
+   detail with nothing lost, and commit credits cover every completion.
+   Assert completed 150.1/s with a median window submission-to-commit p99 of
+   542 ms and queue wait p99 of 124 ms. Agent completed 119.7/s with 689 ms
+   and 103 ms. Median outstanding depth was about 40 of the requested 64 for
+   Assert and 45 for Agent, so actual depth is below the target. These
+   numbers come from INVALID records and are not results.
 3. **Pass.** No paced slot was missed. Goals per window:
 
    | SDK | Invocation to usable < 2 ms | Scheduled arrival to usable < 2 ms | Server HTTP < 500 µs |
@@ -149,15 +158,51 @@ Python driver, so A's Rust and TypeScript results stand.
 
    The Rust miss is a valid measurement. The Rust driver's own start
    lateness p99 is 1.844–2.050 ms, which uses most of that goal.
-4. **Partly blocked.** The direct canonical Agent case reconciled its full
-   fanout for all 33,926 executions. Agent overhead p99 was 308–340 ms, so
-   that goal is missed. Volume is 264.9/s. The queued Agent case is
-   selectable, but its full fanout is unproven because its readback never
-   completed.
+4. **Blocked at server stop.** The direct canonical Agent case reconciled its
+   full fanout for all 33,926 executions. Agent overhead p99 was
+   308–340 ms, so that goal is missed. Volume is 264.9/s. In D the queued
+   Agent case reconciled its full fanout for all 18,331 executions with no
+   unreconciled ledger entry. Its record is INVALID for the stop alone.
 5. **Pass.** `-r2000`, `-r3000` and `-r4000` per SDK are selection-tested
    through the schedule and saved record. Only 3,000/s was run.
 
-### Blocker: `arrow-buffer` leaks a mutex per buffer conversion on macOS
+### Blocker: Scribe does not flush within the shutdown budget
+
+From the queued Agent case's server log in D:
+
+| Time after `SIGTERM` | Event |
+|---:|---|
+| 0.0 s | Shutdown starts; 1.15 GB is in memtables, the outbox is empty |
+| 10.7 s | `gateway.calls` publishes |
+| 11.5 s | `traces.spans` publishes |
+| 22.2 s | `verification.execution_history` publishes |
+| 35.0 s | `Scribe shutdown did not flush every retained owner`; exit 70 |
+
+- The server's default `shutdown.drain_ms` is 35 s and the harness allows 45 s
+  for the exit. The Assert case exited 70 with 1.17 GB in memtables and near-equal
+  teardown time. The same cause is inferred: the next case overwrote its log.
+- Direct Assert cases hold about 1.08 GB and stop cleanly in 24–25 s of
+  teardown, so bytes alone do not explain it. Run C stopped cleanly with
+  0.73 GB, in 45.0 s of teardown.
+- Reconciliation had already read every execution. Rows still in memtables
+  stay in the WAL for recovery, so this is a stop failure and not proof of
+  lost evidence. The log also shows three usage records refused by the closed
+  outbox and deferred to durable pending custody.
+
+No fix was attempted. Options:
+
+1. **Recommended: publish Scribe before the stop.** `LocalServer::publish_scribe`
+   already exists. Calling it after reconciliation spends the 150 s capture
+   allowance, of which 118 s or more is unused, and changes no timed window,
+   load or deadline. It must be recorded in the capture time.
+2. **Speed up Scribe's shutdown flush.** `flush_all` flushes shards one after
+   another. This also helps production restarts, but it is a Bifrost
+   change outside this task.
+3. **Raise the benchmark server's drain budget.** The configuration allows 60 s,
+   but the harness's 45 s stop limit and the 60 s teardown allowance would
+   have to grow with it. This extends a deadline and is not recommended.
+
+### Resolved: `arrow-buffer` leaked a mutex per buffer conversion on macOS
 
 - In A the server held 1.3 GB on its ledger while the allocator had committed
   18.5 GB of the 19.3 GB process ceiling. The pressure ratio passed 0.95 and
@@ -176,34 +221,11 @@ Python driver, so A's Rust and TypeScript results stand.
   was reverted.
 - A throwaway crate with a counting allocator measured 10,000 leaked
   allocations per 10,000 `into_buffer` calls and 20,000 per 10,000
-  round trips. With the patch below both are 0, a claimed reservation still
-  follows its buffer, and the fork's 396 `arrow-buffer` library tests pass.
-
-```diff
--    pub(crate) fn from_bytes(bytes: Bytes) -> Result<Self, Bytes> {
-+    pub(crate) fn from_bytes(mut bytes: Bytes) -> Result<Self, Bytes> {
-...
--        let reservation = bytes.reservation.take();
-+        let reservation = mem::take(&mut bytes.reservation);
-...
--    pub(super) fn into_buffer(self) -> Buffer {
--        let bytes = unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
-+    pub(super) fn into_buffer(mut self) -> Buffer {
-+        let mut bytes = unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
-         #[cfg(feature = "pool")]
--        bytes.reservation.replace(self.reservation.take());
-+        {
-+            bytes.reservation = mem::take(&mut self.reservation);
-+        }
-```
-
-`TrackedReservation::replace` is then unused and should be deleted.
-
-**To unblock:** land the patch in the fork, move the revision in the root
-`Cargo.toml` and regenerate `workspace-hack`, then run both queued cases on the
-standard clock. That the patch alone clears the stall is inferred from the
-profile, not yet measured. The other 2.8 GB is per-batch memtable metadata that
-the ledger does not count.
+  round trips, and 0 with the reservation moved by `mem::take`.
+- The fork merged that fix as `36b5f638e`, and `032076dff` pins it. In D the
+  committed memory ended at 5.8 GB for Assert and 7.6 GB for Agent, with a
+  pressure ratio of 0.30 and 0.40 against the 0.95 pause threshold. It still
+  grows about 1 GB per window.
 
 ### Python pacing correction
 
@@ -226,5 +248,10 @@ with sleeps of two thirds of the remaining wait. Lateness p99 is now
 | Clippy on the server crates with `bench` | `59e5909ce` | clean |
 | `mise run test:benchmark:l1` | `b80fcc44b` | 5 of 5 passed |
 | `mise run test:postgres:contract` | `b80fcc44b` or earlier, scripts unchanged since | passed |
+| `mise run test:bench:journeys` | `032076dff` | settlement, Scribe, Gateway and control journeys passed |
+| `mise run lints:bifrost` | `032076dff` | clean |
+| `mise run check:workspace-hack` | `032076dff` | clean |
 
-No Rust source changed after `cc0311a7b`.
+No Rust source changed after `cc0311a7b`; `032076dff` changes the Arrow pin.
+The first journey attempt stopped before any test because an older
+Homebrew `pnpm` came first on `PATH`. The rerun put the pinned one first.

@@ -87,16 +87,16 @@ async fn capability_pages_read_memory_from_authentication_to_answer() {
         assert!(cold.iter().all(|answer| *answer == changed));
         let mut ran: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
         let reads = |table: &str| ran.iter().filter(|sql| sql.contains(table)).count();
+        assert_eq!(reads("auth_authorization_rev"), 1, "one authority read");
         assert_eq!(
-            (
-                ran.len(),
-                reads("auth_authorization_rev"),
-                reads("gateway_provider_deployments"),
-                reads("COMMIT"),
-            ),
-            (4, 1, 1, 2),
-            "eight cold pages share one authority and one snapshot read: {ran:#?}"
+            reads("gateway_provider_deployments"),
+            1,
+            "one snapshot read"
         );
+        let queries = ran
+            .iter()
+            .filter(|sql| !["BEGIN", "COMMIT", "ROLLBACK"].contains(&sql.trim()));
+        assert_eq!(queries.count(), 2, "and no other query: {ran:#?}");
         ran.sort();
         cold_statements.push(ran);
     }

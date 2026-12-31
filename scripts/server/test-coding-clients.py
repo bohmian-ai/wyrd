@@ -423,7 +423,8 @@ def binary(name: str, version: str) -> str:
     if path is None:
         sys.exit(f"test:gateway:coding-clients requires {name} {version} on PATH")
     found = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60)
-    if found.returncode != 0 or found.stdout.split()[:1] != [version]:
+    expected = version.split()
+    if found.returncode != 0 or found.stdout.split()[: len(expected)] != expected:
         sys.exit(
             f"test:gateway:coding-clients requires {name} {version}, "
             f"found {found.stdout.strip()!r} with exit code {found.returncode}"
@@ -547,6 +548,7 @@ class Client:
     """The CLI's command, and its key on this script's command line."""
     TITLE: ClassVar[str]
     VERSION: ClassVar[str]
+    """The start of what ``--version`` prints, up to the exact version."""
     PROVIDER: ClassVar[Literal["openai", "anthropic"]]
     MODEL: ClassVar[str]
     """The supplier's own model ID; the client selects ``PROVIDER/MODEL``."""
@@ -981,7 +983,7 @@ class Codex(Client):
 
     NAME = "codex"
     TITLE = "Codex CLI"
-    VERSION = "0.180.0"
+    VERSION = "codex-cli 0.180.0"
     PROVIDER = "openai"
     MODEL = "gpt-5.4"
     PATH = INGRESS_PATH = "/v1/responses"

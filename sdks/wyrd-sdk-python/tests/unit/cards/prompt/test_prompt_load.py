@@ -117,6 +117,10 @@ def test_responses_namespace_keeps_its_functions_and_call_identity(tmp_path: Pat
     with pytest.raises(WyrdError) as mismatch:
         namespace.as_function_name()
     assert mismatch.value.code == "WYRD_PROMPT_400_PROVIDER_MISMATCH"
+    chat = Prompt.openai_chat("gpt-4o", messages="hi").request
+    with pytest.raises(WyrdError) as other_format:
+        chat.openai_responses()
+    assert other_format.value.code == "WYRD_PROMPT_400_PROVIDER_MISMATCH"
 
 
 def test_missing_prompt_file_is_refused(tmp_path: Path) -> None:

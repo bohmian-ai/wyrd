@@ -37,6 +37,7 @@
     missing_docs,
     reason = "the Python-facing docs of these PyO3 wrappers live in the authored Python stubs"
 )]
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -46,7 +47,6 @@ pub mod google;
 pub mod openai_chat_messages;
 pub mod openai_chat_request;
 pub mod openai_chat_response;
-pub mod openai_responses;
 pub mod response;
 mod shared;
 
@@ -82,18 +82,14 @@ pub use openai_chat_response::{
     PyOpenAiChatChoice, PyOpenAiChatLogprobs, PyOpenAiChatResponse,
     PyOpenAiCompletionTokensDetails, PyOpenAiPromptTokensDetails, PyOpenAiUsage,
 };
-pub use openai_responses::{
-    PyOpenAiReasoning, PyOpenAiResponseContentPart, PyOpenAiResponseItem,
-    PyOpenAiResponsesAllowedToolsChoice, PyOpenAiResponsesApplyPatchToolChoice,
-    PyOpenAiResponsesCustomToolChoice, PyOpenAiResponsesFunctionToolChoice,
-    PyOpenAiResponsesGrammar, PyOpenAiResponsesHostedToolChoice,
-    PyOpenAiResponsesInputTokensDetails, PyOpenAiResponsesMcpToolChoice,
-    PyOpenAiResponsesOutputTokensDetails, PyOpenAiResponsesRequest, PyOpenAiResponsesResponse,
-    PyOpenAiResponsesSettings, PyOpenAiResponsesShellToolChoice, PyOpenAiResponsesText,
-    PyOpenAiResponsesTool, PyOpenAiResponsesToolChoice, PyOpenAiResponsesUsage,
-};
 pub use response::PyProviderResponse;
 
+/// Register every provider wrapper this crate owns on `module`. The Python SDK
+/// adds the `OpenAI` Responses views.
+///
+/// # Errors
+///
+/// Propagates the Python error from class registration.
 pub fn register_prompt_provider_classes(module: &Bound<'_, PyModule>) -> PyResult<()> {
     response::register(module)?;
     openai_chat_request::register(module)?;
@@ -101,6 +97,5 @@ pub fn register_prompt_provider_classes(module: &Bound<'_, PyModule>) -> PyResul
     openai_chat_response::register(module)?;
     anthropic::register(module)?;
     google::register(module)?;
-    openai_responses::register(module)?;
     Ok(())
 }

@@ -12,6 +12,7 @@
 
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -198,7 +199,7 @@ impl DevVault {
 /// provider upstream, and an admin caller.
 struct VaultJourney {
     /// Bound server under test, held so it stays up for the whole journey.
-    _server: WyrdTestServer,
+    server: WyrdTestServer,
     /// Mock OpenAI upstream the deployment dispatches to.
     upstream: wiremock::MockServer,
     /// Server base URL.
@@ -241,7 +242,7 @@ impl VaultJourney {
         let base = server.base_url().expect("bound url").to_owned();
         let admin = token(&server, "vault_admin", &["admin"]).await;
         Self {
-            _server: server,
+            server,
             upstream,
             base,
             admin,
@@ -350,13 +351,15 @@ impl VaultJourney {
 }
 
 /// Proves a real Vault KV v2 secret authenticates a provider call, that a
-/// rotation applies to the next call with no cache, and that a soft-deleted
-/// and then destroyed latest version fails the call closed.
+/// rotation applies to the next call with no cache and on the same prepared
+/// deployment, and that a soft-deleted and then destroyed latest version fails
+/// the call closed.
 ///
 /// Together these are the REQ-027B and REQ-027D outcomes that only a real
 /// server can show: the gateway reads the latest version through one
 /// read-secret-version request and re-reads it per resolution, so the
-/// credential in flight is always the one Vault holds now.
+/// credential in flight is always the one Vault holds now. The snapshot must
+/// survive the rotation, because rebuilding it would hide a cached secret.
 ///
 /// # Panics
 ///
@@ -373,12 +376,24 @@ async fn vault_credentials_rotate_and_fail_closed_when_the_latest_version_goes_a
     vault.write_secret(FIRST_KEY).await;
     let journey =
         VaultJourney::start(Some(&vault.address), TEST_GATEWAY_VAULT_TOKEN_VARIABLE).await;
+    let gateway = &journey.server.state().gateway;
+    let configured = gateway.snapshot_invalidations() + 2;
     journey
         .deploy_external_secret(
             TEST_GATEWAY_SECRET_BACKEND,
             &format!("{SECRET_PATH}#api_key"),
         )
         .await;
+    // Both administration writes' reloads finish first, so only a rotation
+    // could replace the snapshot below.
+    tokio::time::timeout(READY_BOUND, async {
+        while gateway.snapshot_invalidations() < configured || !gateway.snapshots_settled() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the administration writes reload");
+    let tenant = journey.server.data_tenant_id();
 
     let first = journey.call().await;
     assert_eq!(first.status().as_u16(), 200, "the first version resolves");
@@ -387,6 +402,7 @@ async fn vault_credentials_rotate_and_fail_closed_when_the_latest_version_goes_a
         vec![format!("Bearer {FIRST_KEY}")],
         "the provider receives the value Vault holds, never a caller token"
     );
+    let prepared = gateway.snapshots().cached(tenant).expect("a warm snapshot");
 
     vault.write_secret(ROTATED_KEY).await;
     let rotated = journey.call().await;
@@ -398,6 +414,11 @@ async fn vault_credentials_rotate_and_fail_closed_when_the_latest_version_goes_a
             format!("Bearer {ROTATED_KEY}"),
         ],
         "the next call reads Vault again and carries the rotated value"
+    );
+    let reused = gateway.snapshots().cached(tenant).expect("a warm snapshot");
+    assert!(
+        Arc::ptr_eq(&prepared, &reused),
+        "the rotated call reuses the same prepared deployment"
     );
 
     vault.soft_delete(2).await;

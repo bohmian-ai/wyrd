@@ -54,12 +54,15 @@ Reuse TASK-001 evidence for unchanged variants. Recheck affected paths.
      `gemini_and_vertex_share_one_conversion_with_their_own_routes` replaces the
      Vertex-only case. One Chat input yields the same body and answer through the
      only converter, `google.rs`. Each route takes its own credential header and
-     must not carry the other's.
+     must not carry the other's, and each attempt makes exactly one delivery.
    - A Vertex-only request difference would split the Google arm of `check` in
      `adapter/mod.rs`, where the adapter is known, into its own `Target` variant.
      `prepare` would then call a Vertex conversion around `google::request`. A
-     reply or stream difference would split `Wire::of`'s Google arm. Neither
-     edits `google.rs` or Gemini.
+     stream difference would split `Wire::of`'s Google arm. A buffered reply
+     difference needs that split too, and the `GeminiGenerateContent` arm of
+     `complete` must then match the distinguished wire: today it calls
+     `google::response` and reads usage as `Wire::Google` for both providers.
+     Gemini keeps `google::response`, and `google.rs` stays unedited.
    - `gemini_decisions_dispatch_natively_within_their_boundaries` now also gives
      the caller an authorized Vertex Chat deployment. Declaring Decisions on
      Vertex is a 400, invoking it is a 404, and the shared upstream still holds

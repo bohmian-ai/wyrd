@@ -20,7 +20,10 @@
 //! [`Wire::of`] picks the answer protocol from the adapter and operation. A
 //! rule only one provider needs belongs at those selections, where the adapter
 //! is still known, and calls a conversion of its own; the shared protocol
-//! module and its other providers stay unchanged.
+//! module and its other providers stay unchanged. A stream reads its protocol
+//! from [`Wire`] alone, but [`complete`] picks a typed buffered reply's
+//! conversion from the [`ProviderResponse`] variant, so providers sharing that
+//! variant differ there only once its arm also matches the distinguished wire.
 
 mod anthropic;
 mod batch;

@@ -944,7 +944,7 @@ mod tests {
                 json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.output_text.delta", "delta": "Hi"}),
             ),
             (
@@ -970,11 +970,11 @@ mod tests {
                 json!({"choices": [], "usage": {"prompt_tokens": 1}}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.created", "response": {}}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.output_text.delta", "delta": ""}),
             ),
             (

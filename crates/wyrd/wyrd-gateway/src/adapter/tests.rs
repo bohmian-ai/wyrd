@@ -2212,9 +2212,9 @@ async fn gemini_and_vertex_share_one_conversion_with_their_own_routes() {
     });
     let vertex = deployment("dep/gemini-2.5-pro", vertex, bearer());
     let gemini = deployment("dep/gemini-2.5-pro", json!("gemini"), api_key(KEY));
-    for (target, route, [name, value, absent]) in [
-        (&vertex, VERTEX, ["authorization", "Bearer key", KEY]),
-        (&gemini, GEMINI, [KEY, "key", "authorization"]),
+    for (count, target, route, [name, value, absent]) in [
+        (1, &vertex, VERTEX, ["authorization", "Bearer key", KEY]),
+        (2, &gemini, GEMINI, [KEY, "key", "authorization"]),
     ] {
         answer(&server, route, name, value, reply.clone()).await;
         let result = attempt(
@@ -2233,8 +2233,9 @@ async fn gemini_and_vertex_share_one_conversion_with_their_own_routes() {
             json!([{"index": 0, "finish_reason": "length", "logprobs": null, "message": {"role": "assistant", "content": "Sunny"}}])
         );
         assert_eq!(usage.normalized, Some(tokens(5, 3)));
-        let sent = server.received_requests().await.expect("recording").pop();
-        let sent = sent.expect("one delivery");
+        let deliveries = server.received_requests().await.expect("recording");
+        assert_eq!(deliveries.len(), count, "one delivery per attempt");
+        let sent = &deliveries[count - 1];
         assert!(!sent.headers.contains_key(absent), "{route}");
         assert_eq!(
             sent.body_json::<Value>().expect("json body"),

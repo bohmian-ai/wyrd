@@ -82,6 +82,18 @@ Round 1 repairs:
   must connect to the observer alone and the cancellation to Wyrd alone. A
   helper that ignores the proxy, over IPv4 and IPv6, is shown to fail first.
 
+Round 2 repair, in the coding-client script only:
+
+- `strace -s 0` alone printed a `sendmmsg` batch as `[...]`, which passed
+  unread. The trace now uses `-e abbrev=none -s 0`: every destination is
+  printed and no payload byte is.
+- Each traced call must show one readable destination per message.
+  Abbreviated, undecoded, cut-short and unknown entries fail, as does
+  io_uring. The self-check covers nine such entries, and proves a `sendmmsg`
+  batch that hides a second destination behind Wyrd's fails by itself.
+- `test:gateway:coding-clients claude` passes again with both client runs.
+  Rust, Postgres and ingress results above are unaffected and were not rerun.
+
 Limits: the supplier is controlled, never live Anthropic. Only headless
 `--bare --print` is proven. The lane needs Linux strace. Settings are in the
 existing gateway page.

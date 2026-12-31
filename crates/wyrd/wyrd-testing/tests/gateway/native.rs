@@ -317,18 +317,13 @@ async fn anthropic_beta_query_sends_only_approved_options() {
         "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
         "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": "hi"}]});
-    let headers = |version: &str, betas: &str| {
-        vec![
-            ("x-api-key", journey.caller.clone()),
-            ("anthropic-version", version.to_owned()),
-            ("anthropic-beta", betas.to_owned()),
-            ("x-app", "cli".to_owned()),
-        ]
-    };
-    let approved = headers("2023-06-01", betas);
 
     let answer = journey
-        .post("/v1/messages?beta=true", &approved, &body)
+        .post(
+            "/v1/messages?beta=true",
+            &beta_headers(&journey, "2023-06-01", betas),
+            &body,
+        )
         .await;
     assert_eq!(answer.status().as_u16(), 200);
     assert_eq!(
@@ -348,6 +343,31 @@ async fn anthropic_beta_query_sends_only_approved_options() {
     assert!(dispatched[0].url.query().is_none());
     assert_provider_credentials(&dispatched, "x-api-key", PROVIDER_KEY, &journey.caller);
 
+    refuse_unapproved_options(&journey, betas, &body).await;
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "no refusal reaches the provider"
+    );
+}
+
+/// Headers of an Anthropic client naming `version` and `betas`.
+fn beta_headers(journey: &Journey, version: &str, betas: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("x-api-key", journey.caller.clone()),
+        ("anthropic-version", version.to_owned()),
+        ("anthropic-beta", betas.to_owned()),
+        ("x-app", "cli".to_owned()),
+    ]
+}
+
+/// Asserts `body`, answered with the approved `betas`, is refused with any
+/// other query, version, or beta set, and that no other route takes the query.
+///
+/// # Panics
+/// Panics when a request is not refused with its code and envelope.
+async fn refuse_unapproved_options(journey: &Journey, betas: &str, body: &Value) {
+    let approved = beta_headers(journey, "2023-06-01", betas);
     for query in [
         "beta=true&beta=true".to_owned(),
         "beta=false".to_owned(),
@@ -358,7 +378,7 @@ async fn anthropic_beta_query_sends_only_approved_options() {
     ] {
         refusal(
             journey
-                .post(&format!("/v1/messages?{query}"), &approved, &body)
+                .post(&format!("/v1/messages?{query}"), &approved, body)
                 .await,
             400,
             "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
@@ -367,14 +387,16 @@ async fn anthropic_beta_query_sends_only_approved_options() {
         .await;
     }
     for options in [
-        headers("2024-01-01", betas),
-        headers("2023-06-01", "claude-code-20250219"),
-        headers("2023-06-01", &format!("{betas},files-api-2025-04-14")),
+        beta_headers(journey, "2024-01-01", betas),
+        beta_headers(journey, "2023-06-01", "claude-code-20250219"),
+        beta_headers(
+            journey,
+            "2023-06-01",
+            &format!("{betas},files-api-2025-04-14"),
+        ),
     ] {
         refusal(
-            journey
-                .post("/v1/messages?beta=true", &options, &body)
-                .await,
+            journey.post("/v1/messages?beta=true", &options, body).await,
             400,
             "WYRD_GATEWAY_400_INVALID_REQUEST",
             anthropic_code,
@@ -408,11 +430,6 @@ async fn anthropic_beta_query_sends_only_approved_options() {
         google_code,
     )
     .await;
-    assert_eq!(
-        journey.upstream_calls().await.len(),
-        1,
-        "no refusal reaches the provider"
-    );
 }
 
 /// Proves `POST /v1beta/models/{model}:generateContent` and

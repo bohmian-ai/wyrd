@@ -40,6 +40,7 @@ fn wrong_variant(expected: &str, actual: &str) -> PromptBuilderError {
 /// Read-only view of an `OpenAI` Responses request.
 #[pyclass(module = "wyrd.prompt", name = "OpenAiResponsesRequest")]
 pub(crate) struct PyOpenAiResponsesRequest {
+    /// The request this views.
     inner: Arc<ProviderRequest>,
 }
 
@@ -709,7 +710,8 @@ impl PyOpenAiResponseItem {
 
 #[pymethods]
 impl PyOpenAiResponseItem {
-    /// `"message"`, `"function_call"`, `"function_call_output"`, `"reasoning"`, `"input_file"`, or `"input_image"`.
+    /// `"message"`, `"function_call"`, `"function_call_output"`, `"reasoning"`,
+    /// `"input_file"`, `"input_image"`, or `"compaction"`.
     #[getter]
     fn kind(&self) -> &'static str {
         match self.i() {

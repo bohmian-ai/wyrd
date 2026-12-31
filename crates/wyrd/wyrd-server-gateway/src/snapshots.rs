@@ -24,9 +24,12 @@
 //! snapshot for that delivery and reload latency, as a call admitted just
 //! before the write would.
 //!
-//! A managed secret is opened after its load's transaction closes. A local
-//! facade opens it inside the miss load, waiting on no external service. A
-//! remote facade's miss load serves the snapshot at once and hands its
+//! Loading a snapshot opens no managed secret: each cached snapshot keeps its
+//! sealed envelopes, and the first call or reload to use it prepares them
+//! once. [`GatewaySnapshots::metadata`] serves the same snapshot to readers
+//! that only describe the configuration, and prepares nothing. A local
+//! facade opens the envelopes before that first call continues, waiting on no
+//! external service. With a remote facade the call continues at once and hands its
 //! pending secrets to background preparation; a call needing one of them
 //! waits for that one preparation within its deadline, and a call on any
 //! other credential does not wait. See [`SecretPreparation`].
@@ -36,17 +39,18 @@
 //! because every Wyrd-owned buffer is bounded. A tenant whose reload the full
 //! queue cannot hold stops serving until a later cache miss queues it.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lru::LruCache;
 use secrecy::SecretString;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OnceCell, watch};
 use uuid::Uuid;
 use wyrd_gateway::{
-    CredentialError, GatewayCredentialSource, GatewayTenantSnapshot, ManagedSecretBinding,
-    ManagedSecretPreparation,
+    CredentialError, GatewayTenantSnapshot, ManagedSecretBinding, ManagedSecretPreparation,
 };
 use wyrd_kms::{KmsError, WyrdKms};
 use wyrd_runtime::Flights;
@@ -179,8 +183,32 @@ fn bounded_put<K: Eq + std::hash::Hash, V>(slot: &mut LruCache<K, V>, key: K, va
     }
 }
 
+/// One tenant's loaded configuration: the snapshot and the managed secrets
+/// its first use prepares.
+struct LoadedSnapshot {
+    /// The configuration calls route on.
+    snapshot: Arc<GatewayTenantSnapshot>,
+    /// The snapshot's managed secrets, still sealed.
+    sealed: Vec<SecretPreparation>,
+    /// Set once `sealed` was opened or queued; see
+    /// [`GatewaySnapshots::prepared`].
+    prepared: OnceCell<()>,
+}
+
+impl LoadedSnapshot {
+    /// A loaded `snapshot` whose managed secrets are still `sealed`.
+    fn new(snapshot: GatewayTenantSnapshot, sealed: Vec<SecretPreparation>) -> Self {
+        Self {
+            snapshot: Arc::new(snapshot),
+            sealed,
+            prepared: OnceCell::new(),
+        }
+    }
+}
+
 /// One managed secret a loaded snapshot still has to open: the identity its
 /// envelope binds, the envelope, and the snapshot's preparation it completes.
+#[derive(Clone)]
 pub struct SecretPreparation {
     /// Tenant the envelope belongs to.
     pub(crate) tenant: DataTenantId,
@@ -198,7 +226,7 @@ pub struct SecretPreparation {
 /// by it.
 struct Entries {
     /// Cached snapshots by tenant, least recently used evicted first.
-    snapshots: LruCache<DataTenantId, Arc<GatewayTenantSnapshot>>,
+    snapshots: LruCache<DataTenantId, Arc<LoadedSnapshot>>,
     /// Bumped by every invalidation; a fill that began under an older value
     /// is not cached.
     generation: u64,
@@ -209,8 +237,8 @@ struct Entries {
     /// Whether the reload worker holds tenants it took from `reloads` and
     /// has not yet finished reloading.
     draining: bool,
-    /// Managed secrets remote miss loads handed to background preparation.
-    /// A miss load queues each snapshot's secrets once, and every one is
+    /// Managed secrets handed to background preparation with a remote facade.
+    /// A snapshot's first use queues its secrets once, and every one is
     /// completed, so the queue holds no more than the snapshots loaded.
     preparations: Vec<SecretPreparation>,
     /// Preparations the worker took and has not completed.
@@ -314,7 +342,7 @@ impl Entries {
 
 /// One tenant configuration load as its waiters share it: the snapshot and
 /// whether it was cached.
-type TenantFill = Result<(Arc<GatewayTenantSnapshot>, bool), WyrdError>;
+type TenantFill = Result<(Arc<LoadedSnapshot>, bool), WyrdError>;
 
 /// The metadata read in flight for each tenant, key and fence, shared with
 /// whether its answer is current: kept, or read while not listening.
@@ -396,8 +424,14 @@ impl GatewaySnapshots {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The snapshot cached for `tenant`, served only while listening.
+    /// The snapshot cached for `tenant`, served only while listening. It
+    /// prepares no managed secret, so callers read only its configuration.
     pub fn cached(&self, tenant: DataTenantId) -> Option<Arc<GatewayTenantSnapshot>> {
+        self.held(tenant).map(|loaded| Arc::clone(&loaded.snapshot))
+    }
+
+    /// The cache's entry for `tenant`, served only while listening.
+    fn held(&self, tenant: DataTenantId) -> Option<Arc<LoadedSnapshot>> {
         let mut entries = self.entries();
         if !entries.live {
             return None;
@@ -416,11 +450,12 @@ impl GatewaySnapshots {
     /// returned: its callers join the load of the current generation, which
     /// the caller's deadline bounds; see [`Self::share`].
     ///
-    /// The caller waits on this load, so it opens managed secrets itself
-    /// only with a local facade, which waits on no external service. With a
-    /// remote one the snapshot serves at once and its managed secrets are
-    /// queued for background preparation, which a call needing one of them
-    /// waits on; see [`Self::prepare_queued`].
+    /// The first call on a snapshot also prepares its managed secrets, whether
+    /// a call or [`Self::metadata`] loaded it. It opens them itself only with
+    /// a local facade, which waits on no external service. With a remote one
+    /// the snapshot serves at once and its managed secrets are queued for
+    /// background preparation, which a call needing one of them waits on; see
+    /// [`Self::prepare_queued`].
     ///
     /// # Errors
     /// Returns the load's error, such as `ServiceUnavailable` when storage
@@ -431,20 +466,54 @@ impl GatewaySnapshots {
         config: &GatewayConfig,
         tenant: DataTenantId,
     ) -> Result<Arc<GatewayTenantSnapshot>, WyrdError> {
-        if let Some(snapshot) = self.cached(tenant) {
-            return Ok(snapshot);
+        let loaded = self.loaded(postgres, config, tenant).await?;
+        self.prepared(&loaded).await;
+        Ok(Arc::clone(&loaded.snapshot))
+    }
+
+    /// The snapshot [`Self::load_through`] serves, from the same cache and
+    /// the same shared load, for a reader that describes the configuration
+    /// and calls no provider.
+    ///
+    /// It opens and queues no managed secret, whichever credentials the
+    /// tenant stores; the first call prepares them. Its managed credentials
+    /// may therefore stay pending without end, so nothing may resolve them.
+    ///
+    /// # Errors
+    /// Returns the load's error, such as `ServiceUnavailable` when storage
+    /// fails.
+    pub async fn metadata(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        config: &GatewayConfig,
+        tenant: DataTenantId,
+    ) -> Result<Arc<GatewayTenantSnapshot>, WyrdError> {
+        let loaded = self.loaded(postgres, config, tenant).await?;
+        Ok(Arc::clone(&loaded.snapshot))
+    }
+
+    /// The cache's entry for `tenant`, loaded and shared on a miss.
+    ///
+    /// # Errors
+    /// Returns the shared load's error.
+    async fn loaded(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        config: &GatewayConfig,
+        tenant: DataTenantId,
+    ) -> Result<Arc<LoadedSnapshot>, WyrdError> {
+        if let Some(loaded) = self.held(tenant) {
+            return Ok(loaded);
         }
         // Boxed: only a miss allocates, and the load is too large a future
         // to hold inline in every caller.
         Box::pin(self.share(tenant, false, move || self.load(postgres, config, tenant)))
             .await
-            .map(|(snapshot, _)| snapshot)
+            .map(|(loaded, _)| loaded)
     }
 
-    /// Loads `tenant`'s committed configuration from `postgres` with
-    /// `config`'s bindings and starts its managed secrets' preparation:
-    /// opened here with a local facade, queued for background preparation
-    /// with a remote one.
+    /// Reads `tenant`'s committed configuration from `postgres` with
+    /// `config`'s bindings, leaving its managed secrets sealed.
     ///
     /// # Errors
     /// Returns the load's error, such as `ServiceUnavailable` when storage
@@ -454,22 +523,41 @@ impl GatewaySnapshots {
         postgres: &wyrd_sql::WyrdPostgres,
         config: &GatewayConfig,
         tenant: DataTenantId,
-    ) -> Result<GatewayTenantSnapshot, WyrdError> {
-        let (snapshot, preparations) =
-            load_snapshot(postgres, config, tenant, &self.catalogs).await?;
-        if self
-            .kms
-            .as_deref()
-            .is_none_or(|kms| kms.backend().is_local())
-        {
-            for preparation in &preparations {
-                self.open(preparation).await;
-            }
-        } else if !preparations.is_empty() {
-            self.entries().preparations.extend(preparations);
-            self.prepare.notify_one();
-        }
-        Ok(snapshot)
+    ) -> Result<LoadedSnapshot, WyrdError> {
+        load_snapshot(postgres, config, tenant, &self.catalogs)
+            .await
+            .map(|(snapshot, sealed)| LoadedSnapshot::new(snapshot, sealed))
+    }
+
+    /// Starts `loaded`'s managed secrets' preparation unless an earlier use
+    /// did: opened here with a local facade, queued for background
+    /// preparation with a remote one.
+    ///
+    /// Concurrent first uses share one preparation. Cancelling the use that
+    /// runs it passes it to the next one, which opens only what is still
+    /// pending. Later uses return without waiting or allocating.
+    async fn prepared(&self, loaded: &LoadedSnapshot) {
+        loaded
+            .prepared
+            .get_or_init(|| async {
+                if self
+                    .kms
+                    .as_deref()
+                    .is_none_or(|kms| kms.backend().is_local())
+                {
+                    for preparation in &loaded.sealed {
+                        if preparation.secret.result().is_none() {
+                            self.open(preparation).await;
+                        }
+                    }
+                } else if !loaded.sealed.is_empty() {
+                    self.entries()
+                        .preparations
+                        .extend(loaded.sealed.iter().cloned());
+                    self.prepare.notify_one();
+                }
+            })
+            .await;
     }
 
     /// Runs `load` as `tenant`'s one load of the current generation unless
@@ -496,14 +584,14 @@ impl GatewaySnapshots {
     /// Returns the shared load's error.
     async fn share<F>(&self, tenant: DataTenantId, fresh: bool, load: impl Fn() -> F) -> TenantFill
     where
-        F: Future<Output = Result<GatewayTenantSnapshot, WyrdError>>,
+        F: Future<Output = Result<LoadedSnapshot, WyrdError>>,
     {
         loop {
             let generation = self.fill_generation();
             let (snapshot, cached) = self
                 .loads
                 .share((tenant, generation), async {
-                    if !fresh && let Some(snapshot) = self.cached(tenant) {
+                    if !fresh && let Some(snapshot) = self.held(tenant) {
                         return Ok((snapshot, true));
                     }
                     Ok(self.insert(tenant, generation, load().await?))
@@ -561,7 +649,7 @@ impl GatewaySnapshots {
         retry
     }
 
-    /// Waits until a remote miss load queues managed secrets, then opens
+    /// Waits until a snapshot's first use queues managed secrets, then opens
     /// every queued one at once and completes its snapshot's preparation.
     ///
     /// A key-service outage completes the preparation retryably and queues
@@ -642,6 +730,7 @@ impl GatewaySnapshots {
     /// # Errors
     /// Returns the load's error after logging it, or `ServiceUnavailable`
     /// when a managed secret failed to open retryably.
+    #[tracing::instrument(name = "gateway_snapshot_reload", level = "debug", skip_all, fields(tenant = %tenant.as_uuid()))]
     pub async fn reload(
         &self,
         postgres: &wyrd_sql::WyrdPostgres,
@@ -653,20 +742,14 @@ impl GatewaySnapshots {
         }
         let loaded =
             Box::pin(self.share(tenant, true, move || self.load(postgres, config, tenant))).await;
-        let installed = loaded
-            .as_ref()
-            .ok()
-            .map(|(snapshot, _)| Arc::clone(snapshot));
+        let installed = loaded.as_ref().ok().map(|(loaded, _)| Arc::clone(loaded));
         let cached = self.install(tenant, loaded.map(|(_, cached)| cached))?;
-        let waits = installed.iter().flat_map(|snapshot| {
-            snapshot
-                .credentials
-                .iter()
-                .filter_map(|credential| match &credential.source {
-                    GatewayCredentialSource::ManagedSecret { secret } => Some(secret.wait()),
-                    _ => None,
-                })
-        });
+        if let Some(loaded) = &installed {
+            self.prepared(loaded).await;
+        }
+        let waits = installed
+            .iter()
+            .flat_map(|loaded| loaded.sealed.iter().map(|sealed| sealed.secret.wait()));
         let prepared = futures_util::future::join_all(waits).await;
         if prepared
             .iter()
@@ -749,12 +832,12 @@ impl GatewaySnapshots {
     /// Caches `snapshot` for `tenant` when `generation` is still current while
     /// listening, and returns it with whether it was cached; a load that
     /// raced an invalidation is returned but not cached.
-    pub fn insert(
+    fn insert(
         &self,
         tenant: DataTenantId,
         generation: Option<u64>,
-        snapshot: GatewayTenantSnapshot,
-    ) -> (Arc<GatewayTenantSnapshot>, bool) {
+        snapshot: LoadedSnapshot,
+    ) -> (Arc<LoadedSnapshot>, bool) {
         let snapshot = Arc::new(snapshot);
         let mut entries = self.entries();
         let current = entries.live && generation == Some(entries.generation);
@@ -1086,13 +1169,13 @@ mod tests {
     use wyrd_spec::gateway::{GatewayCaptureMode, GatewayCapturePolicy};
     use wyrd_spec::ids::{ProviderCredentialName, ProviderId};
 
-    use super::{CACHE_TENANTS, GatewaySnapshots, SecretPreparation};
+    use super::{CACHE_TENANTS, GatewaySnapshots, LoadedSnapshot, SecretPreparation};
     use crate::GatewayPriceCatalogs;
     use crate::config::GatewayPriceCatalogConfig;
 
     /// An empty snapshot.
-    fn snapshot() -> GatewayTenantSnapshot {
-        GatewayTenantSnapshot {
+    fn snapshot() -> LoadedSnapshot {
+        let empty = GatewayTenantSnapshot {
             deployments: Vec::new(),
             credentials: Vec::new(),
             fallback: wyrd_spec::gateway::GatewayFallbackPolicy::default(),
@@ -1103,7 +1186,8 @@ mod tests {
                 version: NonZeroU64::MIN,
             },
             enforcement_prices: None,
-        }
+        };
+        LoadedSnapshot::new(empty, Vec::new())
     }
 
     /// Snapshots serve only while listening and only for their tenant; a
@@ -1157,7 +1241,7 @@ mod tests {
         cache: &GatewaySnapshots,
         tenant: DataTenantId,
         generation: u64,
-        loaded: Result<GatewayTenantSnapshot, WyrdError>,
+        loaded: Result<LoadedSnapshot, WyrdError>,
     ) -> Result<bool, WyrdError> {
         let cached = loaded.map(|snapshot| cache.insert(tenant, Some(generation), snapshot).1);
         cache.install(tenant, cached)
@@ -1309,7 +1393,7 @@ mod tests {
         assert!(
             cache
                 .cached(tenant)
-                .is_some_and(|hit| Arc::ptr_eq(&hit, &shared[0])),
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &shared[0].snapshot)),
             "it serves warm"
         );
     }
@@ -1337,7 +1421,10 @@ mod tests {
                 release.notified().await;
             }
             let mut loaded = snapshot();
-            loaded.capture.version = NonZeroU64::new(n as u64).expect("non-zero");
+            Arc::get_mut(&mut loaded.snapshot)
+                .expect("unshared")
+                .capture
+                .version = NonZeroU64::new(n as u64).expect("non-zero");
             Ok(loaded)
         };
         let change = async {
@@ -1348,7 +1435,7 @@ mod tests {
         let (filled, ()) = tokio::join!(cache.share(tenant, false, load), change);
         let (current, cached) = filled.expect("loads");
         assert_eq!(
-            current.capture.version.get(),
+            current.snapshot.capture.version.get(),
             2,
             "the successor, not the obsolete load"
         );
@@ -1356,7 +1443,7 @@ mod tests {
         assert!(
             cache
                 .cached(tenant)
-                .is_some_and(|hit| Arc::ptr_eq(&hit, &current))
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &current.snapshot))
         );
 
         let (late, _) = cache.share(tenant, false, load).await.expect("shares");

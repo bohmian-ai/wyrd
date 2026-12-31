@@ -9,7 +9,8 @@
 //! from the verified [`Caller`]; the gateway engine never sees a database
 //! handle.
 
-use std::collections::BTreeSet;
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -646,13 +647,7 @@ impl<'a> GatewayInvocation<'a> {
         cancel: &CancellationToken,
     ) -> Result<(AdmittedCall, CallPlan, Admission), CallFailure> {
         tracing::Span::current().record("call_id", tracing::field::display(call_id.as_uuid()));
-        if self.state.shutdown_token.is_cancelled() {
-            return Err(WyrdError::ServiceUnavailable {
-                message: "the server is draining and admits no new gateway call".to_owned(),
-                details: json!({}),
-            }
-            .into());
-        }
+        self.refuse_draining()?;
         if let Some(fallback) = &request.fallback {
             fallback
                 .validate_for(&request.model)
@@ -726,20 +721,7 @@ impl<'a> GatewayInvocation<'a> {
         .await
         .map_err(|_| expired(call_id))?;
         telemetry.wait(Wait::Pressure, started.elapsed());
-        let handed = self
-            .body
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        // ponytail: a body held only as a decoded tree, never kept as text,
-        // is uncharged; every nested caller serializes its body to text.
-        let mut body_custody = handed.unwrap_or_else(|| {
-            let kept = request.body.text().map_or(0, <[u8]>::len);
-            self.state
-                .resources
-                .memory()
-                .charge_infallible(u64::try_from(kept).unwrap_or(u64::MAX))
-        });
+        let mut body_custody = self.body_custody(&request.body);
         body_custody.attribute(&operation);
 
         let admitted_at = Utc::now();
@@ -769,6 +751,25 @@ impl<'a> GatewayInvocation<'a> {
         let admission = self.admit(&mut call, &mut plan).await?;
         telemetry.since(Phase::Admit, started);
         Ok((call, plan, admission))
+    }
+
+    /// The memory charge of the call's request `body`: the one its ingress
+    /// handed over, else a new charge for the text it keeps.
+    fn body_custody(&self, body: &RequestJson) -> ByteCharge {
+        let handed = self
+            .body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // ponytail: a body held only as a decoded tree, never kept as text,
+        // is uncharged; every nested caller serializes its body to text.
+        handed.unwrap_or_else(|| {
+            let kept = body.text().map_or(0, <[u8]>::len);
+            self.state
+                .resources
+                .memory()
+                .charge_infallible(u64::try_from(kept).unwrap_or(u64::MAX))
+        })
     }
 
     /// Admits a standalone call's new work against the tenant's resource
@@ -951,6 +952,20 @@ impl<'a> GatewayInvocation<'a> {
         }
     }
 
+    /// Refuses new gateway work once the server drains.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` after shutdown began.
+    pub(crate) fn refuse_draining(&self) -> Result<(), WyrdError> {
+        if self.state.shutdown_token.is_cancelled() {
+            return Err(WyrdError::ServiceUnavailable {
+                message: "the server is draining and admits no new gateway call".to_owned(),
+                details: json!({}),
+            });
+        }
+        Ok(())
+    }
+
     /// Lists the exact models configured for the caller's tenant that the
     /// caller may invoke, sorted by projection.
     ///
@@ -962,26 +977,12 @@ impl<'a> GatewayInvocation<'a> {
     /// Returns `ServiceUnavailable` while the server drains or when the tenant
     /// snapshot cannot be loaded.
     pub async fn models(&self, caller: &Caller) -> Result<Vec<ModelRef>, WyrdError> {
-        if self.state.shutdown_token.is_cancelled() {
-            return Err(WyrdError::ServiceUnavailable {
-                message: "the server is draining and admits no new gateway call".to_owned(),
-                details: json!({}),
-            });
-        }
+        self.refuse_draining()?;
         let snapshot = GatewayAdministration::new(self.state)
             .snapshot(caller.data_tenant_id)
             .await?;
-        let listed: BTreeSet<ModelRef> = snapshot
-            .deployments
-            .iter()
-            .flat_map(|deployment| {
-                deployment.models.iter().flatten().map(|model| ModelRef {
-                    deployment: deployment.name.clone(),
-                    model: model.clone(),
-                })
-            })
-            .collect();
-        Ok(listed
+        Ok(snapshot
+            .inventory()
             .into_iter()
             .filter(|model| {
                 self.decide(caller, "gateway.models.list", model, &snapshot)
@@ -1697,6 +1698,8 @@ impl CallTask {
             relay: Duration::ZERO,
         });
         self.telemetry.phase(Phase::Relay, end.relay);
+        let provider_wait = timing.until_last_byte(end.last_byte);
+        let call_timing = self.stream_timing(&end, provider_wait);
         if let Some(last) = attempts.last_mut() {
             last.outcome = end.outcome;
             last.failure =
@@ -1704,29 +1707,7 @@ impl CallTask {
             last.terminal_at = end.terminal_at;
             last.usage = end.usage;
         }
-        let since_receipt =
-            |at: std::time::Instant| millis(at.saturating_duration_since(self.received.into_std()));
-        let call_timing = GatewayCallTimingV1 {
-            admission_ms: Some(millis(self.spawned.duration_since(self.received))),
-            provider_wait_ms: Some(millis(timing.until_last_byte(end.last_byte))),
-            first_content_ms: end.first_content.map(since_receipt),
-            generation_ms: end
-                .first_content
-                .zip(end.last_byte)
-                .map(|(first, last)| millis(last.saturating_duration_since(first))),
-        };
-        attempt_span.record("outcome", outcome_name(end.outcome));
-        match end.outcome {
-            GatewayCallOutcome::Succeeded => {}
-            GatewayCallOutcome::Failed => {
-                attempt_span.record("failure_class", FailureClass::AfterOutput.label());
-            }
-            GatewayCallOutcome::TimedOut | GatewayCallOutcome::Cancelled => {
-                if let Some(code) = outcome_error_code(end.outcome) {
-                    attempt_span.record("error.code", code);
-                }
-            }
-        }
+        record_stream_attempt(&attempt_span, end.outcome);
         record_call(&self.call_span, end.outcome, true);
         let custody = end.custody;
         let mut accounted = CallExecution {
@@ -1777,8 +1758,40 @@ impl CallTask {
                 () = self.cancel.cancelled() => None,
             };
             if let Some(handed) = handed {
-                self.telemetry
-                    .ended(end.outcome, handed, timing.until_last_byte(end.last_byte));
+                self.telemetry.ended(end.outcome, handed, provider_wait);
+            }
+        }
+    }
+
+    /// Timing of a stream that reached `end` after waiting `provider_wait`
+    /// for its supplier.
+    fn stream_timing(&self, end: &StreamEnd, provider_wait: Duration) -> GatewayCallTimingV1 {
+        let since_receipt =
+            |at: std::time::Instant| millis(at.saturating_duration_since(self.received.into_std()));
+        GatewayCallTimingV1 {
+            admission_ms: Some(millis(self.spawned.duration_since(self.received))),
+            provider_wait_ms: Some(millis(provider_wait)),
+            first_content_ms: end.first_content.map(since_receipt),
+            generation_ms: end
+                .first_content
+                .zip(end.last_byte)
+                .map(|(first, last)| millis(last.saturating_duration_since(first))),
+        }
+    }
+}
+
+/// Records how an opened stream ended on its attempt's `span`: the outcome
+/// and, unless it succeeded, its failure class or stable error code.
+fn record_stream_attempt(span: &tracing::Span, outcome: GatewayCallOutcome) {
+    span.record("outcome", outcome_name(outcome));
+    match outcome {
+        GatewayCallOutcome::Succeeded => {}
+        GatewayCallOutcome::Failed => {
+            span.record("failure_class", FailureClass::AfterOutput.label());
+        }
+        GatewayCallOutcome::TimedOut | GatewayCallOutcome::Cancelled => {
+            if let Some(code) = outcome_error_code(outcome) {
+                span.record("error.code", code);
             }
         }
     }

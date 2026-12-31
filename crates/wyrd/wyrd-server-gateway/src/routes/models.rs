@@ -13,7 +13,6 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use serde_json::json;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wyrd_gateway::PriceBook;
@@ -29,7 +28,6 @@ use wyrd_spec::gateway::{
 use super::GatewayResult;
 use super::body::openai_error;
 use crate::invocation::{GatewayInvocation, invalid_request};
-use crate::service::GatewayAdministration;
 use crate::state::GatewayState;
 
 /// Audited operation name of every capability-discovery decision.
@@ -109,9 +107,20 @@ pub fn gateway_capabilities_router(state: GatewayState) -> OpenApiRouter<()> {
 /// with the request features each accepts. A `model` the caller may not invoke
 /// and one that is not configured both answer the same empty page.
 ///
+/// A warm tenant is answered from process memory. A cold one waits for the
+/// tenant snapshot, which concurrent requests load once between them. No
+/// request opens or queues a managed secret, probes a supplier or changes
+/// anything but the audit trail.
+///
+/// # Cancellation
+/// Only the snapshot load awaits, so a request dropped there leaves the load
+/// to the requests sharing it and has audited nothing. Nothing after it can
+/// be interrupted.
+///
 /// # Errors
 /// Returns `GatewayInvalidRequest` for a malformed query, and authentication
-/// or configuration-availability errors.
+/// or configuration-availability errors. Retrying is always safe: a repeated
+/// request reads again and audits its own decisions.
 #[tracing::instrument(skip_all, fields(operation = CAPABILITIES_OPERATION))]
 pub async fn gateway_capabilities(
     State(state): State<GatewayState>,
@@ -135,24 +144,39 @@ pub async fn gateway_capabilities(
 /// candidate is authorized and audited as [`GatewayInvocation::models`] does,
 /// until one model past the page is visible, so the cursor is always an
 /// address the caller already received. Everything is read from the tenant
-/// snapshot and the active price catalog in process memory.
+/// snapshot and the active price catalog in process memory; the snapshot is
+/// loaded as [`GatewaySnapshots::metadata`](crate::snapshots::GatewaySnapshots::metadata) does, so no managed secret is
+/// prepared for a model the caller may or may not reach.
+///
+/// Each page audits exactly the candidates it judged, not the whole
+/// inventory: those up to and including the first visible model past the
+/// page, which the next page judges and audits again. A client therefore owes
+/// one request per cursor to see every model, and a listing abandoned midway
+/// leaves the decisions of the pages it read.
+///
+/// # Cancellation
+/// The snapshot load is the only await and precedes every decision, so a
+/// dropped call has staged either no audit record or all of its page's.
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` while the server drains or when the tenant
-/// snapshot cannot be loaded.
+/// snapshot cannot be loaded, before any decision is audited. The caller may
+/// retry it unchanged.
 async fn capabilities_page(
     state: &GatewayState,
     caller: &Caller,
     selection: &GatewayCapabilitiesSelection,
 ) -> Result<GatewayCapabilitiesPage, WyrdError> {
-    if state.shutdown_token.is_cancelled() {
-        return Err(WyrdError::ServiceUnavailable {
-            message: "the server is draining and admits no new gateway call".to_owned(),
-            details: json!({}),
-        });
-    }
-    let snapshot = GatewayAdministration::new(state)
-        .snapshot(caller.data_tenant_id)
+    let gateway = GatewayInvocation::new(state);
+    gateway.refuse_draining()?;
+    let snapshot = state
+        .gateway
+        .snapshots()
+        .metadata(
+            state.postgres.wyrd(),
+            state.gateway.config(),
+            caller.data_tenant_id,
+        )
         .await?;
     let candidates: BTreeSet<ModelRef> = match &selection.model {
         Some(model) => snapshot
@@ -161,18 +185,8 @@ async fn capabilities_page(
             .map(|_| model.clone())
             .into_iter()
             .collect(),
-        None => snapshot
-            .deployments
-            .iter()
-            .flat_map(|deployment| {
-                deployment.models.iter().flatten().map(|model| ModelRef {
-                    deployment: deployment.name.clone(),
-                    model: model.clone(),
-                })
-            })
-            .collect(),
+        None => snapshot.inventory(),
     };
-    let gateway = GatewayInvocation::new(state);
     let mut visible = candidates
         .into_iter()
         .filter(|model| selection.after.as_ref().is_none_or(|after| model > after))
@@ -216,6 +230,7 @@ mod pg_tests {
     use wyrd_spec::gateway::GatewayRates;
 
     use super::*;
+    use crate::GatewayAdministration;
     use crate::pg_administration_tests::test_state;
     use crate::pg_gateway_support::{
         admin, audit_decisions, drain_gateway, invoker, model_access, open_access,

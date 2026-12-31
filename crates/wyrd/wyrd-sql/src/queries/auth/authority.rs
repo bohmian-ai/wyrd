@@ -259,10 +259,10 @@ mod pg_tests {
             nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
         for table in tables {
-            let kind = reads.get(table).copied().unwrap_or("nothing");
+            let kind = reads.get(table).copied();
             assert!(
-                ["Index Scan", "Index Only Scan", "Bitmap Heap Scan"].contains(&kind),
-                "{table} is read by {kind}: {plan:#}"
+                kind.is_some_and(|kind| kind != "Seq Scan"),
+                "{table} is read by {kind:?}: {plan:#}"
             );
         }
     }

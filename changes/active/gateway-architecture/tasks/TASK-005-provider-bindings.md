@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: in_progress
+status: review
 spec: SPEC-gateway-architecture
 spec_revision: 3
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-008]
@@ -81,3 +81,91 @@ inference. Library and release checks remain separate. No benchmarks.
    before merge. Preserve per-attempt screening and resolution, shared
    transport and secret-free prepared state. Compare [warm costs](../spec.md#req-006--cost-of-a-warm-call)
    against the pinned base including waits, serialization and delivery counts.
+
+## Evidence
+
+**Layout.** `providers/mod.rs` holds the closed `Provider` choice, `BuiltinEndpoints`
+and the exhaustive wiring. `openai.rs`, `anthropic.rs`, `gemini.rs`, `vertex.rs`,
+`jev.rs` and `compatible.rs` each hold one supplier's accepted authentication,
+catalog identity, protocol per operation, Prompt compatibility and Skald client.
+`PreparedDeployment` selects the binding once, when the tenant snapshot decodes.
+
+| Moved from | Now |
+|---|---|
+| Endpoint and authentication choice in `HttpProviderDispatch::client` | `Provider::destination` and each binding's `client`. Dispatch screens the endpoint and wires six typed arms |
+| `Wire::of` | `Provider::protocol` |
+| Supplier arms in `check` | Matches the bound protocol and ingress dialect. Gemini's refusal of a native Vertex body is `Gemini::refuses` |
+| Catalog provider in `PriceCatalog::price_for` | `Provider::catalog_id`. `price` and `price_for` take the prepared deployment; no crate outside `wyrd-gateway` calls them |
+| Prompt compatibility matrix in `routing.rs` | `Provider::answers_prompt` |
+| `adapter_name` and the engine's `provider_name`, which were duplicates | `PreparedDeployment::provider_name` |
+
+`ProviderAdapter::serves` stays the only capability contract. `check` consults it
+before asking a binding for a protocol. Converters stay in `adapter/`.
+
+| Provider | Supported trace | Refusal |
+|---|---|---|
+| OpenAI | Chat to `OpenAiClient`; Responses has its own wire | Decisions, by the capability contract |
+| Anthropic | Chat translates to Messages, `AnthropicClient` | bearer authentication sends nothing |
+| Gemini | Chat to `GenerateContent`, Decisions to its own wire, `GoogleClient` | native Vertex body |
+| Vertex | Chat to the same Google conversion, `VertexClient` with project and location | Decisions, zero sends |
+| Jev | `systemone` and typed Chat pass-through, `JevClient` | ordinary Chat |
+| Compatible | Chat to the OpenAI conversion at the configured URL | metadata address sends nothing |
+
+| Acceptance | Proof | Regression it catches |
+|---|---|---|
+| 1 | Source trace above. `providers_accept_only_their_own_authentication` covers every provider against four authentication styles. The normal dependency graph of `wyrd-server` enables no `wyrd-gateway` or `wyrd-server-gateway` feature, and gateway production source has no `dyn`, boxed future or `async_trait` | a binding that sends a credential in another supplier's style |
+| 2 | `preparation_matches_the_typed_capability_source`; `named_target_and_allowlist_resolution`; `gemini_and_vertex_share_one_conversion_with_their_own_routes`; the Decisions journey with one Gemini send and none for refused calls | capability drift, crossed Google routes or keys |
+| 2 | `gemini_alone_refuses_a_native_vertex_body` (new). `catalog_prices_supported_entries_and_tenant_prices_win` now also requires no OpenAI price for `gpt-4o` on a compatible deployment and the Google price on Vertex. `compatible_passthrough_rewrites_model_and_uses_provider_credential` | a restriction lost in shared Google handling, an inherited price |
+| 3 | `fallback_precedence_is_first_defined_without_merging`, `pin_keeps_only_the_requested_address_on_its_deployment`, `cooling_deployments_move_last_and_are_never_skipped`, `terminal_refusals_are_returned_to_the_caller`; `resilience` retryable refusal and cancellation journeys | changed target order, peers after a pin, replay |
+| 4 | Both `pg_invocation_tests::prepared` cases, the Vault lane, `gateway_budgets_charge_actual_attempts_by_target_and_action` | late route or price lookup, cached or foreign keys, foreground SQL |
+
+### Comparison with base
+
+By source trace against 2ece94341d plus the assertions above.
+
+| Cost per call | Base | Now |
+|---|---|---|
+| Provider HTTP requests | 1 per attempt | same |
+| Credential resolutions and endpoint screenings | 1 each per attempt | same |
+| Foreground SQL, warm | 0 | 0 |
+| Foreground Bifrost waits | 0; records staged | same |
+| Sequential waves per attempt | resolve, then send | same |
+| Network clients built per attempt | 0; pooled transport handle cloned | same |
+| Payload serializations per attempt | 1 | same |
+| Protocol selection allocations per stream frame | 0 | 0 |
+| URL and key header name parses per attempt | 0 | 0 |
+
+No wait, lock or blocking call was added. A Vertex binding copies its project and
+location once per snapshot. Bindings hold no secret. `stream.rs` is unchanged.
+
+## Execution record
+
+Every check ran at 28a51339608a4ec6cb78ac7044b1a51950e187f5 on Linux x86_64. The commit
+holding this record changes only this file. `PG "<cmd>"` means
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
+
+| Id | Command | Result |
+|---|---|---|
+| P1 | `PG "cargo nextest run --locked -p wyrd-gateway -p wyrd-server-gateway --lib --no-tests=fail --no-fail-fast"` | 203 passed, 0 skipped |
+| P2 | `PG "mise run test:gateway:vault:inner"` | 2 passed |
+| P3 | `PG "mise run test:gateway:native:inner"` | 26 passed: compatible 5, native 4, operations 4, resilience 9, usage 3, peer 1. The 2 deselected are P2's Vault cases |
+| P4 | `mise exec -- cargo clippy --locked -p wyrd-gateway -p wyrd-server-gateway --lib --tests -- -D warnings` | pass |
+| P5 | `mise exec -- cargo clippy --locked -p wyrd-testing --test gateway -- -D warnings` | pass |
+| P6 | `mise exec -- cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings` | pass |
+| P7 | `mise run fmt:check`; `mise run lint:workspace:governance`; `mise run check:deps` | pass; OK (manifests=74, changed_rs=16, ceiling=2500); pass |
+| P8 | `RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" mise exec -- cargo doc --locked -p wyrd-gateway --no-deps --document-private-items` | pass; one private-link warning in unchanged `request.rs` |
+| P9 | `mise exec -- git diff --check 2ece94341d HEAD` | clean |
+| P10 | `mise exec -- cargo tree --locked -p wyrd-server -e no-dev -f '{p} [{f}]'` | no feature enabled on either gateway crate |
+
+**Baseline.** No check failed, so no base run was needed.
+
+**Limits.** Dispatch shape was inspected in source and in the feature graph. No
+optimized binary was built or disassembled.
+
+**File limits.** `adapter/tests.rs` 4,963 (base 4,966), `pg_invocation_tests.rs` 7,584
+(7,584), `routes.rs` 3,763 (3,763), `pg_administration_tests.rs` 2,583 (2,583).
+The largest new file is `providers/mod.rs` at 314.
+
+**Reuse.** The Python client evidence of TASK-002 stands: no wire conversion, route
+or Python file changed. CLI, MCP and SDK administration journeys were not run; their
+contracts and handlers are unchanged. No manifest or generated contract changed.

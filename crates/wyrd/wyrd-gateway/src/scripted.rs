@@ -90,6 +90,9 @@ impl Scripted {
     }
 
     /// Waits for the next attempt to enter dispatch, once per attempt.
+    ///
+    /// # Panics
+    /// Panics when the entry semaphore is closed, which a script never does.
     pub async fn entered(&self) {
         self.entered.acquire().await.expect("entries open").forget();
     }

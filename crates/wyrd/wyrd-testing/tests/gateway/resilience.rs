@@ -59,7 +59,7 @@ const CALL_PHASES: [&str; 10] = [
 /// public server.
 ///
 /// The requested deployment falls back to a sibling; the first provider exchange of the
-/// call refuses with a retryable `503`, so the call completes on the sibling
+/// call is throttled with a retryable `429`, so the call completes on the sibling
 /// deployment and the caller never sees the refusal. Both attempts are
 /// captured on the call row, and because the refused attempt reached its
 /// provider with no reported usage the call total stays unknown rather than
@@ -80,9 +80,8 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
     Mock::given(method("POST"))
         .and(path("/first/v1/chat/completions"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_json(
-                json!({"error": {"message": "upstream busy", "type": "server_error"}}),
-            ),
+            ResponseTemplate::new(429)
+                .set_body_json(json!({"error": {"message": "slow down", "type": "rate_limit"}})),
         )
         .up_to_n_times(1)
         .with_priority(1)
@@ -137,10 +136,21 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
         GatewayCapture::completion(),
         "the sibling deployment's answer is the caller's"
     );
+    let attempts = journey.upstream_calls().await;
     assert_eq!(
-        journey.upstream_calls().await.len(),
-        2,
-        "the refused attempt and the completing one both dispatched"
+        attempts
+            .iter()
+            .map(|attempt| attempt.url.path())
+            .collect::<Vec<_>>(),
+        ["/first/v1/chat/completions", "/second/v1/chat/completions"],
+        "the throttled attempt, then its fallback, each once"
+    );
+    assert!(
+        attempts.iter().all(|attempt| attempt
+            .headers
+            .values()
+            .all(|value| !value.to_str().is_ok_and(|v| v.contains(&journey.caller)))),
+        "no target receives the caller's Wyrd token"
     );
     assert_eq!(
         journey.settled_calls(1).await,

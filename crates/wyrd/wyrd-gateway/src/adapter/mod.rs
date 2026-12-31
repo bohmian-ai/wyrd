@@ -36,7 +36,7 @@ use skald_spec::wire::anthropic_messages::AnthropicMessagesRequest;
 use skald_spec::wire::google_generate::GoogleGenerateContentRequest;
 use skald_spec::wire::jev::JevRequest;
 use skald_spec::wire::openai_chat::OpenAiChatResponse;
-use wyrd_spec::gateway::GatewayOperation;
+use wyrd_spec::gateway::{GatewayOperation, VerifiedCombination};
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
@@ -142,13 +142,43 @@ pub(crate) enum Target<'a> {
     Google,
 }
 
-/// Checks that `deployment` can represent `body` for `model` and selects its
-/// upstream form without building it.
+/// Checks that `body` is valid and that `deployment` can represent it for
+/// `model`, and selects its upstream form without building it.
 ///
-/// Planning runs it for every candidate before admission, and [`prepare`]
-/// runs it again for the dispatched attempt, so both apply one set of rules.
+/// Planning runs it for each candidate before admission, unless it already
+/// judged the history for the whole plan and needs only [`represent`], and
+/// [`prepare`] runs it again for the dispatched attempt, so both apply one set
+/// of rules. [`chat::history`] judges a Chat history before Anthropic translates
+/// it; a native provider judges its own.
+///
+/// # Errors
+///
+/// Returns what [`chat::history`] and [`represent`] return.
+pub(crate) fn check<'a>(
+    ingress: IngressDialect,
+    operation: GatewayOperation,
+    stream: bool,
+    body: &'a RequestJson,
+    deployment: &PreparedDeployment,
+    model: &'a ModelId,
+    media: Option<&MediaRequest>,
+) -> Result<Target<'a>, UnsupportedRequest> {
+    if ingress == IngressDialect::OpenAi
+        && deployment.adapter.serves(operation)
+        && deployment.provider().protocol(operation) == Wire::Anthropic
+    {
+        chat::history(body)?;
+    }
+    represent(ingress, operation, stream, body, deployment, model, media)
+}
+
+/// Checks that `deployment` can represent `body`, whose Chat history is valid,
+/// for `model` and selects its upstream form without building it.
+///
 /// Native bodies are borrowed and translated bodies are checked through their
-/// borrowed projections, without building a target payload. The exception is a
+/// borrowed projections, without building a target payload. Tools stream
+/// through a translation only for a model the deployment has
+/// [verified](wyrd_spec::gateway::ProviderDeployment::verified) them on. The exception is a
 /// Chat Completions body for Jev: its last user message's text, joined first
 /// when split across parts, is decoded into owned [`jev::ChatQuestions`].
 ///
@@ -162,7 +192,7 @@ pub(crate) enum Target<'a> {
 /// only to `OpenAI`-protocol adapters, as do Batches lifecycle bodies. Jev
 /// `systemone` bodies reach only Jev deployments; a Chat Completions body
 /// reaches Jev only as the typed Jev request in its last user message.
-pub(crate) fn check<'a>(
+pub(crate) fn represent<'a>(
     ingress: IngressDialect,
     operation: GatewayOperation,
     stream: bool,
@@ -171,6 +201,7 @@ pub(crate) fn check<'a>(
     model: &'a ModelId,
     media: Option<&MediaRequest>,
 ) -> Result<Target<'a>, UnsupportedRequest> {
+    let tool_stream = deployment.verified(model, VerifiedCombination::StreamedChatTools);
     let model = model.as_str();
     media::validate(operation, media, body)?;
     if stream && !operation.streams() {
@@ -216,7 +247,7 @@ pub(crate) fn check<'a>(
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Anthropic), IngressDialect::OpenAi) => {
-            anthropic::check(&chat::view(body)?)?;
+            anthropic::check(&chat::view(body)?, tool_stream)?;
             Ok(Target::Anthropic)
         }
         (Some(Wire::Anthropic), IngressDialect::AnthropicMessages(_)) => {
@@ -273,8 +304,8 @@ pub(crate) fn prepare<'a>(
             Target::Anthropic => Prepared::Anthropic(Box::new(anthropic::request(
                 chat::request(body)?,
                 model.as_str(),
-            ))),
-            Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?))),
+            )?)),
+            Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?)?)),
         },
     )
 }

@@ -35,15 +35,14 @@ to be built. Implementation baselines, candidate reviews, CI, integrated
 journeys and live qualification remain open. No delivery or activation
 is authorized by this verdict.
 
-## TASK-001 · 2026-12-31 (Round 3)
+## TASK-001 · 2026-12-31 (Final PASS)
 
-**FIX_REQUIRED** at candidate `f550bab03467f8f33f424bedc22b9f18cc2a8a07` (tested code `85517c4a06e61a93076edb4894b378c3e08cbfd9`, base `ac4bfb164cc16717075818b78dcfbfdf299948ec`).
-Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review`.
+**PASS** at candidate `462a3a52b9249da49705cfac7a3c023055c1c7d5` (tested code `620fad39a0f07d09c80b5d5c67618ec66ed1b73d`) and merge-integration commit `cb5b17fffb10ad994dd665fc7e7e6cc7c6e96be9` (with `origin/main` `09caa89e43` / PR #364 TASK-010).
+Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review` (with Astra 6.3 `high` `$5why` root-cause audit closing F1 into a single canonical borrowed validator in `protocols/openai/chat.rs`).
 
-Closed: **F2, F3, F4, F5, F6, F7, F8, Rustdoc, and PR #363 Governance** (all 21 files opted in, 0 `#[allow]`, max 2,014 lines).
-
-Single remaining finding returned to the `TASK-001` worker (Remediation Round 3):
-- **F1 (Open · High · Acceptance 2 · REQ-001/009):** `ToolMessage::check` (`protocols/openai/chat.rs:364`) accepts `tool_call_id` on non-`tool` roles (e.g. `{"role":"user","content":"continue","tool_call_id":"stray"}`), which Anthropic rejects at line 180 and allows fallback to native OpenAI. Audit EVERY tool-history invariant in `protocols/anthropic/mod.rs` against `protocols/openai/chat.rs` so all role/field/structure/argument/pairing violations (`tool_call_id` on non-`tool`, `tool_calls` on non-`assistant`, etc.) are refused at the single shared planning boundary before candidate filtering, with zero-delivery fallback regression tests.
+- **All findings closed:** F1 (single canonical borrowed `chat::history` validator, zero malformed-history escape to native fallback, strict object/role/content/refusal/argument/pairing checks), F2 (Anthropic stream block lifecycle in `protocols/anthropic/stream.rs`), F3 (canonical replayable argument validation, no `{}` substitution), F4 (terminal usage from `message_start`/`message_delta` only, consistent overflow/unknown usage), F5 (pre-allocated memory bound + incremental terminal frame emission), F6 (HTTP dispatch forced choice & unsupported checks), F7 (direct quota deltas, fail-closed unknown consumption, distinct fallback credentials/payer, interrupted fragment & elapsed deadline checks, fallback Bifrost usage), F8 (`claude-sonnet-4-6` exact fixture, error delivery, replay roles/leading text), Rustdoc, and PR #363 Governance.
+- **Verified evidence on merged commit `cb5b17fffb`:** `dev:test -- wyrd-gateway 'all()'` (118/118), `dev:test -- wyrd-spec` (24/24), `dev:test -- wyrd-skald-spec` (11/11), combined Python OpenAI + native client journeys under Postgres (29/29), `test:ingress:journey` (reused from unchanged relay code `bf6e29f3d8`), Clippy `-D warnings`, `lint:workspace:governance` (base `09caa89e43bc`, 18 changed Rust files), `fmt:check`, `check:deps`, `codegen:check`, `py:lints`, `py:typecheck`, `git diff --check`.
+- No open findings. Ready for PR and immediate merge.
 
 ## TASK-010 · 2026-12-31 (Round 4)
 

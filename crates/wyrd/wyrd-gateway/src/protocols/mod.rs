@@ -22,7 +22,9 @@ use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::GatewayCallOutcome;
 
-use anthropic::AnthropicBetas;
+use wyrd_runtime::resources::ByteCharge;
+
+use anthropic::{AnthropicBetas, AnthropicStream};
 use openai::ChatChunks;
 use usage::{TokenCounts, UsageSubsets};
 
@@ -154,19 +156,10 @@ impl Wire {
         }
     }
 
-    /// Chat completion chunks of one stream `event`, built on `chat`, or
-    /// `None` when it has no chat representation or the protocol has no
-    /// translated stream.
-    pub(crate) fn chat_chunks(
-        self,
-        chat: &mut ChatChunks,
-        event: Value,
-    ) -> Option<Vec<OpenAiChatStreamChunk>> {
-        match self {
-            Self::Anthropic => anthropic::chunks(chat, event),
-            Self::Google => google::chunks(chat, event),
-            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
-        }
+    /// Whether the usage `member` one stream `event` carries is a running count
+    /// that is not usage until a later event replaces it.
+    pub(crate) fn provisional_usage(self, event: &Value, member: &str) -> bool {
+        self == Self::Anthropic && anthropic::provisional_usage(event, member)
     }
 
     /// Chat completion usage of a translated stream's merged usage `object`,
@@ -240,6 +233,124 @@ impl Wire {
     }
 }
 
+/// Why an upstream event ends a translated stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Untranslated {
+    /// The event has no Chat Completions form, breaks its protocol's order, or
+    /// needs more state than one stream may keep.
+    Event,
+    /// Process memory cannot hold the state the event adds.
+    Memory,
+}
+
+/// Memory one translated stream keeps between events.
+///
+/// Its charge is exactly what the stream's buffers were allowed to allocate,
+/// never more than `limit`, and is taken before a buffer grows.
+pub(crate) struct Retained {
+    /// Process memory charged for the kept buffers.
+    charge: ByteCharge,
+    /// Most bytes one stream may keep.
+    limit: usize,
+}
+
+impl Retained {
+    /// Keeps nothing yet, charging what it will keep to the empty `charge`.
+    pub(crate) const fn new(charge: ByteCharge, limit: usize) -> Self {
+        Self { charge, limit }
+    }
+
+    /// Charges what a buffer of `capacity` items of `size` bytes, `size` above
+    /// zero, needs to hold `needed` items, and returns the capacity it may
+    /// allocate: at least `needed`, and exactly `capacity` when they fit.
+    ///
+    /// The buffer doubles while that takes at most half of the room left, so
+    /// appends stay amortized yet spare capacity alone never uses up the bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Untranslated::Event`] when `needed` items exceed the bound and
+    /// [`Untranslated::Memory`] when process memory cannot hold the growth,
+    /// charging nothing.
+    fn grow(&mut self, capacity: usize, needed: usize, size: usize) -> Result<usize, Untranslated> {
+        if needed <= capacity {
+            return Ok(capacity);
+        }
+        let held = usize::try_from(self.charge.bytes()).unwrap_or(usize::MAX);
+        let room = self.limit.saturating_sub(held) / size.max(1);
+        if needed - capacity > room {
+            return Err(Untranslated::Event);
+        }
+        let target = needed.max(capacity.saturating_add(capacity.min(room / 2)));
+        let bytes = (target - capacity).saturating_mul(size);
+        self.charge
+            .try_grow(u64::try_from(bytes).unwrap_or(u64::MAX))
+            .map_err(|_| Untranslated::Memory)?;
+        Ok(target)
+    }
+
+    /// Returns `bytes` a buffer gave back.
+    fn release(&mut self, bytes: usize) {
+        self.charge.shrink(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+}
+
+/// Translation of one upstream stream into Chat Completions chunks, by the
+/// protocol that translates.
+pub(crate) enum ChatStream {
+    /// Anthropic Messages, whose events form an ordered lifecycle.
+    Anthropic(AnthropicStream),
+    /// Google `GenerateContent`, whose events each stand alone.
+    Google(ChatChunks),
+}
+
+impl ChatStream {
+    /// Translates a `wire` stream onto `chat`, or `None` when the protocol has
+    /// no translated stream.
+    pub(crate) fn new(wire: Wire, chat: ChatChunks) -> Option<Self> {
+        match wire {
+            Wire::Anthropic => Some(Self::Anthropic(AnthropicStream::new(chat))),
+            Wire::Google => Some(Self::Google(chat)),
+            Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions => None,
+        }
+    }
+
+    /// Chunks of one stream `event`, whose lasting state is charged to `kept`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Untranslated`] when the event has no chat representation or
+    /// its state cannot be kept.
+    pub(crate) fn event(
+        &mut self,
+        event: Value,
+        kept: &mut Retained,
+    ) -> Result<Vec<OpenAiChatStreamChunk>, Untranslated> {
+        match self {
+            Self::Anthropic(stream) => Ok(stream.event(event, kept)?.into_iter().collect()),
+            Self::Google(chat) => google::chunks(chat, event).ok_or(Untranslated::Event),
+        }
+    }
+
+    /// The next chunk owed after the upstream terminator, one at a time, or
+    /// `None` when none is left.
+    pub(crate) fn tail(&mut self) -> Option<OpenAiChatStreamChunk> {
+        match self {
+            Self::Anthropic(stream) => stream.tail(),
+            Self::Google(_) => None,
+        }
+    }
+
+    /// Final usage chunk from the stream's `merged` usage, when the caller
+    /// asked for one and the usage decodes.
+    pub(crate) fn usage(&self, merged: &Value) -> Option<OpenAiChatStreamChunk> {
+        match self {
+            Self::Anthropic(stream) => stream.chat().usage(Wire::Anthropic, merged),
+            Self::Google(chat) => chat.usage(Wire::Google, merged),
+        }
+    }
+}
+
 /// Items of a JSON array member, or none for any other value.
 fn items(value: Option<&Value>) -> &[Value] {
     value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
@@ -261,6 +372,8 @@ mod tests {
     use serde_json::json;
 
     use super::Wire;
+    use super::usage::counted;
+    use crate::engine::AttemptUsage;
 
     /// Answer deltas, tool calls, and Google parts count as first content;
     /// role-only, usage-only, empty, and lifecycle events do not.
@@ -331,10 +444,10 @@ mod tests {
         }
     }
 
-    /// Provider token counts whose total overflows leave a translated stream
-    /// without a usage chunk instead of reporting a wrapped total.
+    /// Provider token counts whose total overflows are unknown to the caller and
+    /// to accounting alike, instead of a wrapped total or a one-sided count.
     #[test]
-    fn overflowing_provider_counts_have_no_chat_usage() {
+    fn overflowing_provider_counts_are_unknown_everywhere() {
         for (wire, usage) in [
             (
                 Wire::Anthropic,
@@ -346,6 +459,7 @@ mod tests {
             ),
         ] {
             assert!(wire.chat_usage(&usage).is_none(), "{usage}");
+            assert_eq!(counted(wire, &usage), AttemptUsage::default(), "{usage}");
         }
     }
 }

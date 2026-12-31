@@ -23,7 +23,7 @@ use crate::engine::{
 use crate::protocols::openai::batch::BatchAction;
 use crate::protocols::openai::media::MediaRequest;
 use crate::protocols::openai::{ChatChunks, embeddings, route};
-use crate::protocols::{IngressDialect, Wire};
+use crate::protocols::{ChatStream, IngressDialect, Wire};
 use crate::providers::{BuiltinEndpoints, Connection, Destination, Provider};
 use skald_providers::EndpointPolicy;
 
@@ -766,12 +766,12 @@ impl HttpProviderDispatch {
         let limit = self.transport.config().max_response_bytes;
         if attempt.stream {
             let frames = if translated {
-                let model = attempt.model.as_str();
-                Frames::Chat(ChatChunks::for_body(
-                    attempt.body,
-                    completion_id(&attempt),
-                    model,
-                ))
+                let id = completion_id(&attempt);
+                let chat = ChatChunks::for_body(attempt.body, id, attempt.model.as_str());
+                let Some(chat) = ChatStream::new(wire, chat) else {
+                    return failed(FailureClass::Rejected);
+                };
+                Frames::Chat(chat)
             } else {
                 Frames::Native
             };

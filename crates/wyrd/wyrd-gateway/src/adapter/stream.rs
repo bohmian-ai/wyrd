@@ -40,9 +40,9 @@ use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptUsage, EventStream, Frame, ProviderAttempt, ResponseCapture, StreamEnd,
 };
-use crate::protocols::Wire;
-use crate::protocols::openai::{ChatChunks, DONE_FRAME};
+use crate::protocols::openai::DONE_FRAME;
 use crate::protocols::usage::counted;
+use crate::protocols::{ChatStream, Retained, Untranslated, Wire};
 use wyrd_runtime::resources::{ByteCharge, Inherited};
 
 /// Frames buffered between the upstream reader and the caller; once full,
@@ -68,7 +68,7 @@ pub(crate) enum Frames {
     /// Native passthrough: upstream bytes relay unchanged.
     Native,
     /// Chat completion chunks translated from another protocol's events.
-    Chat(ChatChunks),
+    Chat(ChatStream),
 }
 
 /// Why a stream stopped before its protocol's success terminator.
@@ -83,6 +83,17 @@ enum Stop {
     Cancelled,
     /// Process memory could not hold the next frame.
     Memory,
+}
+
+impl From<Untranslated> for Stop {
+    /// An event that cannot be translated is an upstream failure; one whose
+    /// state memory cannot hold is a capacity failure.
+    fn from(error: Untranslated) -> Self {
+        match error {
+            Untranslated::Event => Self::Upstream,
+            Untranslated::Memory => Self::Memory,
+        }
+    }
 }
 
 impl Stop {
@@ -444,6 +455,11 @@ impl MediaRelay {
 /// carrying the relayed content when `attempt` selected response capture.
 /// Deadline, cancellation, credential, and the memory charged for retained
 /// frames and capture all come from `attempt`.
+///
+/// # Panics
+///
+/// Panics when called outside a Tokio runtime. The spawned relay itself
+/// panics on a runtime without time enabled.
 pub(crate) fn relay(
     upstream: ProviderByteStream,
     wire: Wire,
@@ -467,6 +483,7 @@ pub(crate) fn relay(
         deadline,
         cancel,
         sender,
+        kept: Retained::new(memory.sibling(), limit),
         memory,
         capture,
         last_byte: None,
@@ -480,9 +497,11 @@ pub(crate) fn relay(
 /// One stream relay: the caller's frame channel plus the bounds and stop
 /// signals every delivery honours.
 ///
-/// It owns the invariants shared by every step of a relay: each buffered event
-/// stays within `limit`, and every wait ends at `deadline`, on `cancel`, or when
-/// the caller drops `sender`.
+/// It owns the invariants shared by every step of a relay: each buffered event,
+/// and separately everything a translation keeps between events, stays within
+/// `limit`; a translated chunk is delivered before the next event is read, and
+/// a closing one before the next is built; and every wait ends at `deadline`,
+/// on `cancel`, or when the caller drops `sender`.
 struct Relay {
     /// Upstream wire protocol, which selects usage parsing and terminators.
     wire: Wire,
@@ -498,6 +517,9 @@ struct Relay {
     sender: mpsc::Sender<Frame>,
     /// The call's empty memory charge; each frame is charged as a sibling.
     memory: ByteCharge,
+    /// Bound and process memory charge of what `frames` keeps until the stream
+    /// ends.
+    kept: Retained,
     /// Selected response content kept for capture; `None` keeps nothing.
     capture: Option<StreamCapture>,
     /// When the last upstream body chunk arrived.
@@ -607,8 +629,9 @@ impl Relay {
     /// Each chunk is decoded one line at a time, so the relay knows exactly
     /// which byte completes the terminator. Native chunks forward unchanged
     /// through that byte after their events are read for usage and the
-    /// terminator; translated chunks are sent as `data:` frames, followed at
-    /// the end by the optional usage chunk and `[DONE]`. Once the terminator
+    /// terminator; each translated event's chunks are sent as `data:` frames
+    /// before the next event is read, followed at the end by what
+    /// [`Self::settle`] sends. Once the terminator
     /// is delivered the stream settles immediately: the unread upstream body,
     /// including any later bytes, is dropped rather than awaited. When capture
     /// is selected, each native JSON event or translated chunk is kept as it
@@ -647,8 +670,8 @@ impl Relay {
                 Err(_) => return failed(Stop::Upstream, &decoder, &self.frames),
             };
             let received = std::time::Instant::now();
+            let mut working = received;
             self.last_byte = Some(received);
-            let mut out = Vec::new();
             let mut read = 0;
             while read < bytes.len() && finished.is_none() {
                 let line = bytes[read..]
@@ -669,21 +692,23 @@ impl Relay {
                     if finished.is_none() {
                         finished = wire.terminal(&data, event.as_ref());
                     }
-                    if self
-                        .relay_event(&data, event, &mut merged, &mut out)
-                        .is_none()
-                    {
-                        return failed(Stop::Upstream, &decoder, &self.frames);
+                    let frames = match self.relay_event(&data, event, &mut merged) {
+                        Ok(frames) => frames,
+                        Err(stop) => return failed(stop, &decoder, &self.frames),
+                    };
+                    for frame in frames {
+                        self.busy += working.elapsed();
+                        if let Err(ended) = self.deliver(frame).await {
+                            return ended;
+                        }
+                        working = std::time::Instant::now();
                     }
                 }
             }
+            self.busy += working.elapsed();
             if matches!(self.frames, Frames::Native) {
                 bytes.truncate(read);
-                out.push(bytes);
-            }
-            self.busy += received.elapsed();
-            for frame in out {
-                if let Err(ended) = self.deliver(frame).await {
+                if let Err(ended) = self.deliver(bytes).await {
                     return match ended {
                         Ended::Failed {
                             stop,
@@ -707,58 +732,86 @@ impl Relay {
         self.settle(merged, outcome).await
     }
 
-    /// Relays one decoded event `data`, with its JSON `event` when it parsed.
+    /// Reads one decoded event `data`, with its JSON `event` when it parsed,
+    /// and returns the frames to deliver for it.
     ///
-    /// Native events add their usage to `merged` and are kept for a selected
-    /// capture (a native non-JSON event other than a terminator drops it);
-    /// their bytes are forwarded by the caller. Translated events add their
-    /// usage and push each resulting Chat chunk frame onto `out`, keeping each
-    /// chunk for a selected capture.
+    /// Native events add their usage to `merged`, are kept for a selected
+    /// capture (a native non-JSON event other than a terminator drops it), and
+    /// return no frame: the caller forwards their bytes. Translated events add
+    /// their usage and return one frame per Chat chunk. What their translation
+    /// keeps is charged to `kept` before it is allocated.
     ///
-    /// Returns `None` when a translated event is not JSON, does not translate,
-    /// or yields a chunk that cannot be framed; the stream then fails upstream.
+    /// # Errors
+    ///
+    /// Returns [`Stop::Upstream`] when a translated event is not JSON, does not
+    /// translate, yields a chunk that cannot be framed, or would make the
+    /// translation keep more than its bound, and [`Stop::Memory`] when process
+    /// memory cannot hold what it keeps.
     fn relay_event(
         &mut self,
         data: &str,
         event: Option<Value>,
         merged: &mut Map<String, Value>,
-        out: &mut Vec<Vec<u8>>,
-    ) -> Option<()> {
+    ) -> Result<Vec<Vec<u8>>, Stop> {
         let wire = self.wire;
-        match (&mut self.frames, event) {
-            (Frames::Native, Some(event)) => {
-                merge_usage(wire, &event, merged);
-                if let Some(capture) = &mut self.capture {
-                    capture.push(Some(event), data.len());
+        let chunks = match (&mut self.frames, event) {
+            (Frames::Native, event) => {
+                if let Some(event) = &event {
+                    merge_usage(wire, event, merged);
                 }
-            }
-            (Frames::Native, None) => {
                 if let Some(capture) = &mut self.capture
-                    && wire.terminal(data, None).is_none()
+                    && (event.is_some() || wire.terminal(data, None).is_none())
                 {
-                    capture.push(None, data.len());
+                    capture.push(event, data.len());
                 }
+                return Ok(Vec::new());
             }
             (Frames::Chat(chat), Some(event)) => {
                 merge_usage(wire, &event, merged);
-                for chunk in wire.chat_chunks(chat, event)? {
-                    let frame = frame(&chunk)?;
-                    if let Some(capture) = &mut self.capture {
-                        capture.push(serde_json::to_value(&chunk).ok(), frame.len());
-                    }
-                    out.push(frame);
-                }
+                chat.event(event, &mut self.kept)?
             }
-            (Frames::Chat(_), None) => return None,
-        }
-        Some(())
+            (Frames::Chat(_), None) => return Err(Stop::Upstream),
+        };
+        chunks.iter().map(|chunk| self.chat_frame(chunk)).collect()
     }
 
-    /// Ends a stream whose terminator was delivered.
+    /// Frames one translated `chunk`, keeping it for a selected capture.
     ///
-    /// A translated stream first delivers its optional usage chunk and
-    /// `[DONE]`; the stream's usage is then parsed from `merged`, the usage
-    /// objects its events carried.
+    /// # Errors
+    ///
+    /// Returns [`Stop::Upstream`] when the chunk cannot be encoded.
+    fn chat_frame(&mut self, chunk: &OpenAiChatStreamChunk) -> Result<Vec<u8>, Stop> {
+        let frame = frame(chunk).ok_or(Stop::Upstream)?;
+        if let Some(capture) = &mut self.capture {
+            capture.push(serde_json::to_value(chunk).ok(), frame.len());
+        }
+        Ok(frame)
+    }
+
+    /// Frames and delivers one closing `chunk` of a translated stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Ended`] state of a chunk that could not be encoded or
+    /// delivered.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with time enabled.
+    async fn deliver_chunk(&mut self, chunk: &OpenAiChatStreamChunk) -> Result<(), Ended> {
+        let frame = self.chat_frame(chunk).map_err(|stop| Ended::Failed {
+            stop,
+            boundary: true,
+        })?;
+        self.deliver(frame).await
+    }
+
+    /// Ends a stream whose terminator arrived.
+    ///
+    /// A translated stream first delivers the chunks its translation still
+    /// owes, each built only once the one before it was accepted, then its
+    /// optional usage chunk and `[DONE]`. The stream's usage is parsed from
+    /// `merged`, the usage objects its events carried.
     ///
     /// Returns [`Ended::Terminated`] with the terminator's `outcome` and that
     /// usage, or the [`Ended`] state of a tail frame that could not be encoded
@@ -768,34 +821,29 @@ impl Relay {
     ///
     /// Panics when polled outside a Tokio runtime with time enabled.
     async fn settle(&mut self, merged: Map<String, Value>, outcome: GatewayCallOutcome) -> Ended {
-        let wire = self.wire;
         let reported = !merged.is_empty();
         let merged = Value::Object(merged);
-        if let Frames::Chat(chat) = &self.frames {
-            let mut tail = Vec::new();
-            if let Some(chunk) = chat.usage(wire, &merged) {
-                let Some(frame) = frame(&chunk) else {
-                    return Ended::Failed {
-                        stop: Stop::Upstream,
-                        boundary: true,
-                    };
-                };
-                if let Some(capture) = &mut self.capture {
-                    capture.push(serde_json::to_value(&chunk).ok(), frame.len());
-                }
-                tail.push(frame);
+        while let Frames::Chat(chat) = &mut self.frames
+            && let Some(chunk) = chat.tail()
+        {
+            if let Err(ended) = self.deliver_chunk(&chunk).await {
+                return ended;
             }
-            tail.push(DONE_FRAME.to_vec());
-            for frame in tail {
-                if let Err(ended) = self.deliver(frame).await {
-                    return ended;
-                }
+        }
+        if let Frames::Chat(chat) = &self.frames {
+            if let Some(chunk) = chat.usage(&merged)
+                && let Err(ended) = self.deliver_chunk(&chunk).await
+            {
+                return ended;
+            }
+            if let Err(ended) = self.deliver(DONE_FRAME.to_vec()).await {
+                return ended;
             }
         }
         Ended::Terminated {
             outcome,
             usage: if reported {
-                counted(wire, &merged)
+                counted(self.wire, &merged)
             } else {
                 AttemptUsage::default()
             },
@@ -803,12 +851,15 @@ impl Relay {
     }
 }
 
-/// Overlays the usage object a `wire` `event` carries, if any, onto `merged`.
+/// Overlays the usage object a `wire` `event` carries, if any, onto `merged`,
+/// leaving out counts the protocol calls provisional.
 /// At most [`USAGE_MEMBERS`] members are remembered.
 fn merge_usage(wire: Wire, event: &Value, merged: &mut Map<String, Value>) {
     if let Some(Value::Object(object)) = wire.event_usage(event) {
         for (member, value) in object {
-            if merged.len() < USAGE_MEMBERS || merged.contains_key(member) {
+            if (merged.len() < USAGE_MEMBERS || merged.contains_key(member))
+                && !wire.provisional_usage(event, member)
+            {
                 merged.insert(member.clone(), value.clone());
             }
         }

@@ -12,6 +12,8 @@
 //! inherent `validate` methods so every surface rejects the same shapes;
 //! persistence, authorization, and lifecycle stay in `wyrd-server`.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod admin_view;
 mod credential;
 mod deployment;
@@ -39,7 +41,7 @@ pub use credential::{
 };
 pub use deployment::{
     DeploymentAccess, ProviderAdapter, ProviderAuth, ProviderAuthHeader, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply, VertexLocation,
+    ProviderDeploymentsApplied, ProviderDeploymentsApply, VerifiedCombination, VertexLocation,
 };
 pub use policy::{
     FALLBACK_HEADER, FallbackRule, FallbackScope, GatewayBudget, GatewayCaptureMode,

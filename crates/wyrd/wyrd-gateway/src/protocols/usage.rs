@@ -156,6 +156,10 @@ struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// Reads token usage of `wire` from its usage `object`: input and output
 /// totals plus each nonzero subset of [`Wire::usage_subsets`].
+///
+/// Usage is unknown when the object does not decode or when its input and
+/// output together overflow, which a chat completion's total cannot report
+/// either, so a caller and accounting always agree on whether usage is known.
 pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let Some(TokenCounts {
         input,
@@ -165,6 +169,9 @@ pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     else {
         return AttemptUsage::default();
     };
+    if input.checked_add(output.unwrap_or(0)).is_none() {
+        return AttemptUsage::default();
+    }
     let subsets = wire.usage_subsets().iter().map(|(dimension, pointers)| {
         let quantity = pointers
             .iter()

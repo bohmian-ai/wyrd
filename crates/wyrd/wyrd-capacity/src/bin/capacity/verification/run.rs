@@ -40,7 +40,9 @@ use wyrd_capacity::experiment::{
 };
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing, Reply};
 use wyrd_capacity::profile::{ProfileMode, ProfileNote};
-use wyrd_capacity::release_server::{LocalServer, Metrics, PeakSampler, SERVER_URL};
+use wyrd_capacity::release_server::{
+    LocalServer, Metrics, PeakSampler, ReleaseServerError, SERVER_URL,
+};
 use wyrd_client::Bifrost;
 use wyrd_client::state::WyrdState;
 use wyrd_client::transport::trace::with_benchmark_labels;
@@ -1594,13 +1596,17 @@ impl Workload for Bench {
     /// acknowledged for ([`reconcile`]) within `left`, and adds what it
     /// found as `reconciliation` to the server's outstanding publication and
     /// maintenance work ([`LocalServer::outstanding`]); none before the
-    /// server started.
+    /// server started. Once the readback holds, it publishes the memtables
+    /// that work names, still within `left`, so the stop that follows does
+    /// not depend on flushing a whole case inside the server's shutdown
+    /// budget.
     ///
     /// # Errors
     ///
     /// Returns a workload error naming the counts when any execution was
     /// not retained exactly once and right, one nobody was acknowledged for
-    /// was, or time ran out first; and a failed drain or metrics read.
+    /// was, or time ran out first; and a failed drain, metrics read or
+    /// publication.
     async fn outstanding(
         &mut self,
         left: Duration,
@@ -1631,6 +1637,11 @@ impl Workload for Bench {
                     "the readback does not hold: {outstanding}"
                 )));
             }
+            let publishing = Instant::now();
+            published(|| server.publish_scribe(), deadline)
+                .await
+                .map_err(ExperimentError::workload)?;
+            outstanding["publication_seconds"] = json!(publishing.elapsed().as_secs_f64());
         }
         Ok(Some(outstanding))
     }
@@ -1992,6 +2003,33 @@ fn admission(recovery: Duration, length: Duration, index: usize, offset: Duratio
     } else {
         index
     }
+}
+
+/// Asks `publish` until the server holds no unpublished Scribe row, or
+/// `deadline` passes. A large publication outlasts the server's request
+/// timeout but keeps running there, and each retry waits for it, so only that
+/// answer is asked again.
+///
+/// # Errors
+///
+/// Returns any other failure at once, and names `deadline` once it passes.
+async fn published<F>(mut publish: impl FnMut() -> F, deadline: Instant) -> Result<(), String>
+where
+    F: Future<Output = Result<u64, ReleaseServerError>>,
+{
+    let settled = async {
+        loop {
+            match publish().await {
+                Err(ReleaseServerError::TimedOut(_)) => {}
+                answer => return answer.map(|_| ()).map_err(|error| error.to_string()),
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, settled)
+        .await
+        .unwrap_or_else(|_| {
+            Err("Scribe did not publish within the drain and capture allowance".to_owned())
+        })
 }
 
 /// Waits from `stopped`, when load stopped, until no queued execution is
@@ -3027,6 +3065,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use wyrd_capacity::release_server::ReleaseServerError;
     use wyrd_spec::error::WyrdError;
 
     use super::{ADMISSION_REFUSAL, Measured, Op, Pace, Repetition, Sample, admission, arrivals};
@@ -3207,6 +3246,47 @@ mod tests {
                 .unwrap_or_else(|| panic!("{reason} passes"));
             assert!(found.contains(reason), "{reason}: {found}");
         }
+    }
+
+    /// A publication that outlasts the server's request timeout is asked
+    /// again until it settles, any other refusal fails at once, and one that
+    /// never settles fails at the deadline rather than passing as published.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an answer is retried, returned, or timed out wrongly.
+    #[tokio::test(start_paused = true)]
+    async fn publication_retries_only_the_request_timeout_until_the_deadline() {
+        let run = async |answers: &[Option<bool>]| {
+            let mut asked = 0;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(100);
+            let settled = super::published(
+                || {
+                    let answer = answers.get(asked).copied().flatten();
+                    asked += 1;
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        match answer {
+                            Some(true) => Ok(1),
+                            Some(false) => Err(ReleaseServerError::Server("refused".to_owned())),
+                            None => Err(ReleaseServerError::TimedOut("504".to_owned())),
+                        }
+                    }
+                },
+                deadline,
+            )
+            .await;
+            (settled, asked)
+        };
+
+        assert_eq!(run(&[None, None, Some(true)]).await, (Ok(()), 3));
+        assert_eq!(
+            run(&[None, Some(false), Some(true)]).await,
+            (Err("refused".to_owned()), 2)
+        );
+        let (settled, asked) = run(&[]).await;
+        assert!(settled.is_err_and(|error| error.contains("allowance")));
+        assert_eq!(asked, 4);
     }
 
     /// A profiled run's language drivers are its client roles, and each

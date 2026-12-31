@@ -433,6 +433,8 @@ What each engine covers:
     keeps the expected and matched counts, bytes and seconds. One execution
     missing, duplicated or wrong, or a readback that does not fit the
     150 s drain and capture allowance, makes the case INVALID.
+    The case then publishes what Scribe still holds, inside the same
+    allowance, and keeps the time as `publication_seconds`.
   - **How to read a row.** Overhead varies with the load the server
     carries, and a closed loop fixes only the client count. Each step
     records `server_concurrency`, the average number of executions in

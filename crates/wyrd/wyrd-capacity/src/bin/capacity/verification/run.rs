@@ -1598,9 +1598,14 @@ impl Workload for Bench {
     ///
     /// Returns a workload error for a start or provisioning failure. A
     /// started server is kept even when provisioning fails, so
-    /// [`Workload::finish`] stops it; nothing is retried.
+    /// [`Workload::finish`] stops it; nothing is retried. Setup's own records
+    /// drain before an L1 warmup opens, so its window starts empty; what
+    /// outlasts [`DRAIN_WAIT`] still makes that window invalid.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         self.start().await?;
+        if self.level == Level::One {
+            drain(self.server()?, Instant::now()).await?;
+        }
         if self.level == Level::One && self.profile.is_some() {
             for language in [Language::Python, Language::TypeScript] {
                 self.foreign(language, self.driven).await?;

@@ -48,6 +48,9 @@ const VISIBLE_WAIT: Duration = Duration::from_secs(10);
 /// Pause between two reads of one slice.
 const VISIBLE_POLL: Duration = Duration::from_millis(250);
 
+/// The statuses of a published version that a later one replaces.
+const UNFINISHED: [&str; 3] = ["pending", "running", "retrying"];
+
 /// Problems a readback names before it only counts.
 const NAMED_PROBLEMS: usize = 8;
 
@@ -144,7 +147,7 @@ struct Output {
 /// What one read of a slice found for one owed execution.
 #[derive(Debug, Clone, Default)]
 struct Found {
-    /// Its completed summaries.
+    /// Its published summaries.
     summaries: u32,
     /// Its published verdict.
     verdict: Option<VerificationVerdict>,
@@ -198,7 +201,8 @@ impl<'a> Slice<'a> {
     }
 
     /// Judges one published summary: its execution, status, verdict,
-    /// Verifier UID, and subject UID.
+    /// Verifier UID, and subject UID. A version published before it
+    /// completed trails like a missing row; it never counts as retained.
     fn summary(&mut self, [execution, status, verdict, verifier, subject]: [&str; 5]) {
         let Some(at) = self.position(execution) else {
             self.unexpected += 1;
@@ -206,10 +210,14 @@ impl<'a> Slice<'a> {
             return;
         };
         self.found[at].summaries += 1;
-        let verdict = serde_json::from_value(Value::from(verdict)).ok();
-        if status != "completed" || verdict.is_none() {
-            self.found[at].wrong = true;
-            self.name(|| format!("execution {execution} is `{status}` without a verdict"));
+        let verdict = (status == "completed")
+            .then(|| serde_json::from_value(Value::from(verdict)).ok())
+            .flatten();
+        if verdict.is_none() {
+            self.found[at].wrong |= !UNFINISHED.contains(&status);
+            self.name(|| {
+                format!("execution {execution} is `{status}`, not completed with a verdict")
+            });
         }
         self.found[at].verdict = verdict;
         if !self.cards.own(self.owed[at].op, verifier, subject) {
@@ -262,15 +270,14 @@ impl<'a> Slice<'a> {
         }
     }
 
-    /// Whether some owed execution still lacks a row and nothing else is
-    /// wrong, so another read may complete it.
+    /// Whether some owed execution still lacks a row or its completion and
+    /// nothing else is wrong, so another read may complete it.
     fn trails(&self) -> bool {
         self.unexpected == 0
             && self.found.iter().all(|found| !found.wrong)
-            && self
-                .found
-                .iter()
-                .any(|found| found.summaries.min(found.inputs).min(found.outputs) == 0)
+            && self.found.iter().any(|found| {
+                found.verdict.is_none() || found.summaries.min(found.inputs).min(found.outputs) == 0
+            })
     }
 
     /// Counts the owed executions found exactly once and right, and names
@@ -279,7 +286,7 @@ impl<'a> Slice<'a> {
         let mut reconciled = 0;
         for (owed, found) in self.owed.iter().zip(std::mem::take(&mut self.found)) {
             let counts = [found.summaries, found.inputs, found.outputs];
-            if counts == [1, 1, 1] && !found.wrong {
+            if counts == [1, 1, 1] && found.verdict.is_some() && !found.wrong {
                 reconciled += 1;
             } else if counts != [1, 1, 1] {
                 self.name(|| {
@@ -645,6 +652,39 @@ mod tests {
             let (reconciled, _, problems) = lost.close();
             assert_eq!(reconciled, 39);
             assert!(problems[0].contains("0 summaries"), "{problems:?}");
+        }
+    }
+
+    /// An execution whose published version is not yet its completion is
+    /// read again and never counts as retained, while one that ended without
+    /// completing is wrong at once.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either reconciles or is waited for wrongly.
+    #[test]
+    fn an_unfinished_version_is_read_again() {
+        let (cards, owed) = (cards(), owed(Op::Assert, 2));
+        let id = owed[0].execution.to_string();
+        let [verifier, subject] = named(&cards, Op::Assert);
+        let judged = summary(&owed[0], &id, [&verifier, &subject])[2];
+        for (status, verdict, trails) in [
+            ("pending", "", true),
+            ("running", "", true),
+            ("running", judged, true),
+            ("retrying", "", true),
+            ("cancelled", "", false),
+            ("completed", "", false),
+        ] {
+            let mut slice = read(&cards, &owed, |other| other.execution == owed[0].execution);
+            slice.summary([&id, status, verdict, &verifier, &subject]);
+            slice.history(&id, "input", &input(owed[0].sequence));
+            slice.history(
+                &id,
+                "output",
+                &output(Op::Assert, owed[0].sequence, 0).to_string(),
+            );
+            assert_eq!((slice.trails(), slice.close().0), (trails, 1), "{status}");
         }
     }
 

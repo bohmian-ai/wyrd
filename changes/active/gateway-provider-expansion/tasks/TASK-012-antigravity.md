@@ -44,8 +44,8 @@ gateway machinery solely for a passing route. No Gemini CLI substitute.
    continuation and successful file edit. A summary retry without the
    expected tool result cannot pass. Verify cancellation directly.
    *Evidence:* 980,000 reported prompt tokens trigger the summary request. It
-   must carry the signed read and its result. The supplier takes the value from
-   that result into the summary, and from the carried summary into the write.
+   must carry the signed read and a result holding exactly the seeded value.
+   The write needs the whole summary, value included, back in one part.
    Exactly four calls settle, with exact usage, cost and one staged record
    each. The interrupted client exits 1; the lane observes upstream EOF, one
    request, one `cancelled` row and released concurrency.
@@ -100,3 +100,19 @@ Limits:
 - The supplier is controlled, never live Gemini. Only headless `--print` with
   `--no-server` is proven. The lane needs Linux strace.
 - Integrated acceptance still needs all three clients on the merged harness.
+
+Round 1 repairs, in the coding-client script only, on the branch with
+87de7954b3 merged:
+
+- The supplier checks the read result for the exact seeded value, as a whole
+  line, before it summarizes. The resumed turns must carry the exact summary
+  text in one part. Another well-formed value in the result is refused, and
+  so is a summary with a changed value even when the seeded value appears in
+  another part.
+- A CLI must exit 0 from `--version` and report the pinned version first. The
+  lane opens with a self-check that runs stub CLIs: `agy 1.6.8 previous 1.6.7`
+  with exit 0 or 1, the right version with exit 1, and empty output all fail.
+- `test:gateway:coding-clients antigravity` and `claude` exit 0 again, as do
+  `ruff check`, `ruff format --check` at 100 columns, `py:lints`,
+  `lint:workspace:governance` and `git diff --check`. Docs are unchanged, so
+  `docs:check` was not rerun.

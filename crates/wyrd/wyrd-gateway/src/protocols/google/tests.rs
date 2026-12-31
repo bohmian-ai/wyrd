@@ -850,23 +850,39 @@ async fn broken_call_streams_never_finish() {
     }
 }
 
-/// A native stream whose last event names no finish reason in text is cut short
-/// and aborted, not finished.
+/// A native stream fails at the first finish reason that is not text: it is
+/// aborted before anything after that event is relayed, even a proper stop.
 ///
 /// # Panics
 ///
-/// Panics when such a stream settles as a success.
+/// Panics when such a stream settles as a success or relays what follows.
 #[tokio::test]
-async fn a_native_stream_ends_only_with_a_textual_finish_reason() {
-    for (reason, outcome) in [
-        (json!("STOP"), GatewayCallOutcome::Succeeded),
-        (Value::Null, GatewayCallOutcome::Failed),
-        (json!(1), GatewayCallOutcome::Failed),
+async fn a_native_stream_fails_at_a_finish_reason_that_is_not_text() {
+    let ended = |text: &str, reason: Value| {
+        let mut event = event(&json!([{"text": text}]), Some("STOP"));
+        event["candidates"][0]["finishReason"] = reason;
+        event
+    };
+    let stop = || ended("late", json!("STOP"));
+    for (sent, outcome) in [
+        (vec![stop()], GatewayCallOutcome::Succeeded),
+        (vec![ended("hi", Value::Null)], GatewayCallOutcome::Failed),
+        (vec![ended("hi", json!(123))], GatewayCallOutcome::Failed),
+        (
+            vec![ended("hi", Value::Null), stop()],
+            GatewayCallOutcome::Failed,
+        ),
+        (
+            vec![ended("hi", json!(123)), stop()],
+            GatewayCallOutcome::Failed,
+        ),
     ] {
-        let mut last = event(&json!([{"text": "hi"}]), Some("STOP"));
-        last["candidates"][0]["finishReason"] = reason;
+        let mut body = String::new();
+        for event in &sent {
+            write!(body, "data: {event}\r\n\r\n").expect("a string accepts every write");
+        }
         let server = MockServer::start().await;
-        events(&server, STREAM, &format!("data: {last}\r\n\r\n")).await;
+        events(&server, STREAM, &body).await;
         let result = attempt_mode(
             &dispatch(&server),
             IngressDialect::GeminiGenerateContent,
@@ -876,9 +892,14 @@ async fn a_native_stream_ends_only_with_a_textual_finish_reason() {
             true,
         )
         .await;
-        let (_, aborted, end) = collect(result).await;
+        let (bytes, aborted, end) = collect(result).await;
         let failed = outcome == GatewayCallOutcome::Failed;
-        assert_eq!((end.outcome, aborted), (outcome, failed), "{last}");
+        assert_eq!((end.outcome, aborted), (outcome, failed), "{body}");
+        let relayed = String::from_utf8(bytes).expect("text");
+        assert_eq!(relayed.contains("late"), !failed, "{body}");
+        if failed {
+            assert_eq!(end.usage, AttemptUsage::default(), "{body}");
+        }
     }
 }
 

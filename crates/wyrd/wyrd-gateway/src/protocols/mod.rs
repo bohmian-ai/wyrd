@@ -178,6 +178,14 @@ impl Wire {
         }
     }
 
+    /// Whether stream `event` breaks its protocol so that no later event can
+    /// complete the answer. Native and translated streams both fail on it.
+    /// Only Google's finish reasons need this: a native `OpenAI` or Anthropic
+    /// stream ends on an explicit terminator of its own.
+    pub(crate) fn malformed(self, event: &Value) -> bool {
+        matches!(self, Self::Google) && google::garbled_finish(event)
+    }
+
     /// Whether one stream `event` carries answer content; role-only,
     /// usage-only, and lifecycle events carry none.
     pub(crate) fn has_content(self, event: &Value) -> bool {

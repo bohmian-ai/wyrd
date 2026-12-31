@@ -675,7 +675,7 @@ fn finish_reason(candidate: &Value) -> Option<&Value> {
 /// Whether a candidate of stream `event` carries a finish reason that is not
 /// text. `null` is one: it names no reason, so it neither ends an answer nor
 /// belongs in an event that continues one.
-fn garbled_finish(event: &Value) -> bool {
+pub(crate) fn garbled_finish(event: &Value) -> bool {
     items(event.get("candidates"))
         .iter()
         .filter_map(finish_reason)

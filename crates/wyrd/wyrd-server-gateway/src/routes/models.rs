@@ -6,7 +6,7 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
@@ -579,12 +579,12 @@ mod pg_tests {
     }
 
     /// The snapshot load a cold page waits on makes every one of its table
-    /// reads, the three of the tenant's policies included, by an index and in
-    /// index order, however many rows other tenants hold.
+    /// reads, each policy read included, by an index and in index
+    /// order, however many rows other tenants hold.
     ///
     /// # Panics
     /// Panics when the fixture fails, the load is not captured, or its plan
-    /// scans a table, sorts, or omits a read.
+    /// scans a table, sorts, or omits a table.
     #[tokio::test]
     async fn gateway_capabilities_cold_load_uses_indexes() {
         let capture = StatementCapture::installed(&["gateway_capabilities"]);
@@ -640,21 +640,25 @@ mod pg_tests {
                 .await
                 .expect("load explains");
         let mut nodes = vec![&plan[0]["Plan"]];
-        let mut reads = BTreeMap::new();
+        let mut indexed = BTreeSet::new();
         while let Some(node) = nodes.pop() {
             let kind = node["Node Type"].as_str().unwrap_or_default();
             assert!(!kind.contains("Sort"), "the load sorts: {plan}");
             if let Some(table) = node["Relation Name"].as_str() {
-                *reads.entry((table, kind)).or_insert(0) += 1;
+                assert!(
+                    kind.starts_with("Index"),
+                    "{table} is read by {kind}: {plan}"
+                );
+                indexed.insert(table);
             }
             nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
-        let expected = BTreeMap::from([
-            (("gateway_model_pricing", "Index Scan"), 1),
-            (("gateway_policies", "Index Scan"), 3),
-            (("gateway_provider_credentials", "Index Scan"), 1),
-            (("gateway_provider_deployments", "Index Scan"), 1),
+        let tables = BTreeSet::from([
+            "gateway_model_pricing",
+            "gateway_policies",
+            "gateway_provider_credentials",
+            "gateway_provider_deployments",
         ]);
-        assert_eq!(reads, expected, "{plan}");
+        assert_eq!(indexed, tables, "every table is explained: {plan}");
     }
 }

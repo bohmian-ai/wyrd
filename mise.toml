@@ -350,11 +350,11 @@ run = "uv run python -m pytest -q -m integration tests/integration/gateway/test_
 
 [tasks."test:gateway:coding-clients"]
 description = """Complete a stock coding CLI's session through the gateway (`mise run test:gateway:coding-clients claude`,
-or `antigravity`).
+`codex` or `antigravity`).
 Requires Linux strace and the exact CLI version the journey names on PATH and fails naming whichever is missing,
 so no other lane runs it.
 Credential-free: every supplier is a controlled local receiver."""
-usage = 'arg "<client>" help="CLI to qualify" { choices "claude" "antigravity" }'
+usage = 'arg "<client>" help="CLI to qualify" { choices "claude" "codex" "antigravity" }'
 depends = ["py:setup"]
 env = { PYTHONPATH = "sdks/wyrd-sdk-python" }
 run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner \

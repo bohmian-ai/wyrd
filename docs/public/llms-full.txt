@@ -5841,6 +5841,46 @@ These settings are tested with Claude Code 2.1.354 against a local stand-in for 
 - Wyrd does not serve Anthropic's token-counting endpoint.
 - Don't rely on the exit status. Read `is_error` in the last `stream-json` line, and check `outcome` in `bifrost.gateway.calls` to see whether a call was cancelled.
 
+## Use Codex CLI
+
+Add an `openai` deployment from the table above, then add Wyrd as a provider in `~/.codex/config.toml`. Codex never holds the OpenAI key:
+
+```toml
+model = "openai/gpt-5.4"
+model_provider = "wyrd"
+model_auto_compact_token_limit = 32000
+web_search = "disabled"
+
+[model_providers.wyrd]
+name = "Wyrd"
+base_url = "https://wyrd.example.com/v1"  # your server, with /v1
+env_key = "WYRD_API_KEY"
+wire_api = "responses"
+
+[analytics]
+enabled = false
+
+[features]
+plugins = false
+```
+
+Keep `web_search` above the first table. Then run Codex in a Git repository, with your Wyrd API key in `WYRD_API_KEY`:
+
+```bash
+codex exec --json --ephemeral --sandbox workspace-write \
+  "Copy input.txt to output.txt"
+```
+
+Without the last two tables, Codex also connects to `github.com` and `chatgpt.com` directly for traffic that is not model calls.
+
+These settings are tested with Codex CLI 0.180.0 against a local stand-in for OpenAI, not the live service. The test covers local commands, the automatic context summary, and interruption. Limits:
+
+- Other Codex versions, and interactive use without `codex exec`, are untested.
+- Wyrd refuses Codex's web search tool with `WYRD_GATEWAY_400_INVALID_REQUEST`, so keep it disabled.
+- Codex's grouped tools, such as `multi_agent_v1` and `goals`, reach the model unchanged. The test never has Codex run one, so treat subagents and goals as untested.
+- Codex warns that it has no metadata for `openai/gpt-5.4` and uses fallback values. Set `model_auto_compact_token_limit` for your model; the test uses `32000`.
+- Each context summary is a separate billed call, with its own row in `bifrost.gateway.calls`.
+
 ## Use Antigravity CLI
 
 Add a `gemini` deployment from the table above, then add your Wyrd model to `~/.gemini/antigravity-cli/settings.json`:

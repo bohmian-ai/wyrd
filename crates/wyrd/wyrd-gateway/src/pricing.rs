@@ -320,18 +320,23 @@ impl PricingContext {
     /// Extracts pricing eligibility facts from `is_batch` and `body`.
     ///
     /// Inspects only the `tools` and `service_tier` members of `body` so
-    /// canonical bodies stay undecoded when neither is present. Any
-    /// non-function tool (or malformed `tools` value) conservatively sets
-    /// `hosted_search_tools`; any batch call or explicit `service_tier`
-    /// other than `"default"` conservatively sets `non_default_variant`.
+    /// canonical bodies stay undecoded when neither is present. Any tool that
+    /// is neither a function nor a namespace of functions (or a malformed
+    /// `tools` value) conservatively sets `hosted_search_tools`; any batch
+    /// call or explicit `service_tier` other than `"default"` conservatively
+    /// sets `non_default_variant`.
     #[must_use]
     pub fn from_request(is_batch: bool, body: &RequestJson) -> Self {
         let hosted_search_tools = match body.member("tools") {
             None => false,
             Some(value) if value.is_null() => false,
-            Some(value) => value.as_array().is_none_or(|tools| {
-                tools.iter().any(|tool| {
-                    tool.get("type").and_then(serde_json::Value::as_str) != Some("function")
+            Some(tools) => !tools.as_array().is_some_and(|tools| {
+                tools.iter().all(|tool| {
+                    is_function(tool)
+                        || (tool["type"] == "namespace"
+                            && tool["tools"]
+                                .as_array()
+                                .is_some_and(|members| members.iter().all(is_function)))
                 })
             }),
         };
@@ -346,6 +351,11 @@ impl PricingContext {
             non_default_variant,
         }
     }
+}
+
+/// Whether `tool` declares a function the caller runs, which costs only tokens.
+fn is_function(tool: &serde_json::Value) -> bool {
+    tool["type"] == "function"
 }
 
 /// The prices one valuation consults: the tenant's own versions first, then
@@ -1116,6 +1126,29 @@ mod tests {
             PriceCatalog::parse(br#"[{"id":"openai","models":[]}]"#, "abc", now),
             Err(PriceCatalogError::Empty)
         );
+    }
+
+    /// A namespace of functions costs only tokens, so it is priced like the
+    /// functions themselves; one that holds anything else, or lists nothing
+    /// readable, may carry a surcharge.
+    #[test]
+    fn only_namespaces_of_functions_are_free_of_hosted_surcharges() {
+        let hosted = |member: serde_json::Value| {
+            let body = RequestJson::from(json!({
+                "tools": [
+                    {"type": "function", "name": "exec_command"},
+                    {"type": "namespace", "name": "crm", "description": "d", "tools": member}
+                ]
+            }));
+            PricingContext::from_request(false, &body).hosted_search_tools
+        };
+
+        assert!(!hosted(json!([{"type": "function", "name": "lookup"}])));
+        assert!(hosted(json!([
+            {"type": "function", "name": "lookup"},
+            {"type": "web_search"}
+        ])));
+        assert!(hosted(json!(null)));
     }
 
     /// Representative genai-prices v2 entries with optional search surcharges

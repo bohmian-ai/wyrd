@@ -871,6 +871,10 @@ class OpenAiResponseItem:
     def as_function_call_name(self) -> str:
         """Return the function ``name`` of a ``"function_call"`` item."""
         ...
+    def as_function_call_namespace(self) -> str | None:
+        """Return the ``namespace`` of a ``"function_call"`` item, or ``None`` for
+        an ordinary function."""
+        ...
     def as_function_call_arguments(self) -> str:
         """Return the JSON ``arguments`` string of a ``"function_call"`` item."""
         ...
@@ -944,11 +948,19 @@ class OpenAiResponsesTool:
 
     @property
     def kind(self) -> str:
-        """``"function"``, ``"web_search_preview"``, ``"file_search"``,
-        ``"code_interpreter"``, ``"image_generation"``, ``"mcp"``, or ``"custom"``."""
+        """``"function"``, ``"namespace"``, ``"web_search_preview"``,
+        ``"file_search"``, ``"code_interpreter"``, ``"image_generation"``, ``"mcp"``,
+        or ``"custom"``."""
         ...
     def as_function_name(self) -> str:
         """Return the ``name`` of a ``"function"`` tool."""
+        ...
+    def as_namespace_name(self) -> str:
+        """Return the ``name`` of a ``"namespace"`` tool."""
+        ...
+    def as_namespace_function_names(self) -> list[str]:
+        """Return the names of a ``"namespace"`` tool's functions, in declared
+        order and without the namespace."""
         ...
     def as_mcp_server_label(self) -> str:
         """Return the ``server_label`` of an ``"mcp"`` tool."""

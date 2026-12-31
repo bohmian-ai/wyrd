@@ -1,9 +1,13 @@
 //! Bounded tool loop for `skald-agent`.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
+mod tool_dispatch;
+
+use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream;
 use skald_prompt::Prompt;
 use skald_providers::ProviderError;
 use skald_runtime::{
@@ -12,16 +16,14 @@ use skald_runtime::{
 };
 use skald_spec::{
     ContextUsage, MessageNum, ProviderName, ProviderRequest, ProviderResponse, ResponseType,
-    TokenUsage, ToolDescriptor,
+    TokenUsage,
 };
-use skald_tool::AgentTool;
 use tracing::{Instrument, Span, field, info_span};
 
 use crate::agent::Agent;
 use crate::callbacks::{
     AgentContext, ChainResult, apply_before_agent_chain_with_panic_catch,
-    apply_chain_with_panic_catch, apply_chain_with_panic_catch_tool,
-    apply_chain_with_panic_catch_tool_result,
+    apply_chain_with_panic_catch,
 };
 use crate::compaction::{
     apply_summary_candidate, build_native_candidate, build_summary_conversation, split_for_summary,
@@ -41,6 +43,7 @@ use crate::session::{
     session_turn_to_conversation_turn,
 };
 use crate::structured::{StructuredOutput, bounded_correction};
+use tool_dispatch::{ToolCall, tool_descriptors};
 
 /// Maximum transient retries for a single compaction provider call (native or
 /// summary). At most one successful compaction is allowed per pending normal
@@ -54,15 +57,6 @@ type Answer = (
     ProviderResponse,
     Option<serde_json::Map<String, serde_json::Value>>,
 );
-
-#[derive(Debug, Clone)]
-struct ToolCall {
-    id: String,
-    name: String,
-    /// Parsed JSON arguments, or the `serde_json` parse error when the model
-    /// emitted malformed JSON for this call.
-    args: Result<serde_json::Value, String>,
-}
 
 impl Agent {
     /// Run the bounded tool loop for `input` against a live provider
@@ -196,22 +190,39 @@ impl Agent {
                 .await
             };
 
-            let result = match self.run_config.timeout {
-                Some(duration) => match tokio::time::timeout(duration, body).await {
-                    Ok(result) => result,
-                    Err(_elapsed) => Err(AgentError::Timeout { duration }),
-                },
-                None => body.await,
-            };
-
-            if let Err(e) = self.append_terminal_journal_event(&result).await {
-                tracing::warn!("failed to append terminal journal event: {e}");
-            }
-            record_agent_outcome(&result);
-            result
+            self.settle(body).await
         }
         .instrument(span)
         .await
+    }
+
+    /// Bound the run `body` by the configured timeout, then journal and record
+    /// its result, whichever way it ended.
+    ///
+    /// The terminal journal append is best effort: its failure is logged and
+    /// never changes the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of `body`, or [`AgentError::Timeout`] when the
+    /// timeout drops it.
+    async fn settle(
+        &self,
+        body: impl Future<Output = AgentResult<AgentRun>>,
+    ) -> AgentResult<AgentRun> {
+        let result = match self.run_config.timeout {
+            Some(duration) => match tokio::time::timeout(duration, body).await {
+                Ok(result) => result,
+                Err(_elapsed) => Err(AgentError::Timeout { duration }),
+            },
+            None => body.await,
+        };
+
+        if let Err(e) = self.append_terminal_journal_event(&result).await {
+            tracing::warn!("failed to append terminal journal event: {e}");
+        }
+        record_agent_outcome(&result);
+        result
     }
 
     /// Run the bounded tool loop driven by explicit `prompt` rendered with
@@ -279,7 +290,7 @@ impl Agent {
             .unwrap_or_else(|| self.effective_providers(providers));
         let span = self.invoke_agent_span(prompt);
         async move {
-            let result = async {
+            let body = async {
                 self.journal
                     .append(JournalEvent::AgentStart {
                         agent_id: self.id.clone(),
@@ -328,19 +339,7 @@ impl Agent {
                 .await
             };
 
-            let result = match self.run_config.timeout {
-                Some(duration) => match tokio::time::timeout(duration, result).await {
-                    Ok(result) => result,
-                    Err(_elapsed) => Err(AgentError::Timeout { duration }),
-                },
-                None => result.await,
-            };
-
-            if let Err(e) = self.append_terminal_journal_event(&result).await {
-                tracing::warn!("failed to append terminal journal event: {e}");
-            }
-            record_agent_outcome(&result);
-            result
+            self.settle(body).await
         }
         .instrument(span)
         .await
@@ -466,570 +465,435 @@ impl Agent {
         let RunLoopInputs {
             mut template,
             seed_messages,
-            mut conversation,
+            conversation,
             session_id,
             model,
         } = inputs;
-        if self.run_config.max_iterations == 0 {
-            return Err(AgentError::max_iterations(
-                &self.id,
-                self.run_config.max_iterations,
-            ));
-        }
-        let mut accounting = ContextAccounting::new(&self.run_config)?;
-
-        let concurrency_cap = self.run_config.tool_concurrency_cap.unwrap_or(8).max(1);
         let max_iterations = self.run_config.max_iterations;
-        // The run owns one request: each iteration replaces only its
-        // messages, so tools and the response schema are never copied.
+        if max_iterations == 0 {
+            return Err(AgentError::max_iterations(&self.id, max_iterations));
+        }
+        let accounting = ContextAccounting::new(&self.run_config)?;
         if !self.tools.is_empty() {
             template = template.with_tools(tool_descriptors(&self.tools));
         }
         let hooked = !self.callbacks.before_model.is_empty();
-        // Without `before_model` hooks every request sends the template's
-        // schema, so its validator is looked up once per run.
-        let mut structured = if hooked {
+        let structured = if hooked {
             None
         } else {
             self.structured_output(&template, None)?
         };
-        let provider = self.prompt.native().provider();
+        let mut state = LoopState {
+            providers,
+            provider: self.prompt.native().provider(),
+            session_id,
+            model,
+            seed_messages,
+            template,
+            conversation,
+            hooked,
+            structured,
+            accounting,
+            held: None,
+        };
 
-        // The latest schema-valid answer its reviewer sent back, returned if
-        // the budget ends before a later answer replaces it.
-        let mut held: Option<Answer> = None;
         for iteration in 0..max_iterations {
-            self.journal
-                .append(JournalEvent::Iteration { index: iteration })
-                .await
-                .map_err(|source| AgentError::JournalAppendFailed { source })?;
-
-            let ctx = self.agent_context_with_session(
-                session_id,
-                iteration,
-                &conversation,
-                accounting.current_usage(),
-            );
-            request_from_conversation(&self.id, &mut template, &seed_messages, &conversation)?;
-
-            // A hook may replace the request, so only a hooked run copies it.
-            let mut replaced: Option<ProviderRequest> = None;
-            if hooked {
-                match apply_chain_with_panic_catch(
-                    &self.callbacks.before_model,
-                    &ctx,
-                    template.clone(),
-                    "before_model",
-                )? {
-                    ChainResult::Abort(error, _) => {
-                        self.append_model_journal_call_result(ModelJournalCallRecord {
-                            iteration,
-                            request: &template,
-                            finish_reason: "callback_aborted".to_owned(),
-                            synthetic: true,
-                        })
-                        .await?;
-                        return Ok(AgentRun {
-                            output: String::new(),
-                            final_response: None,
-                            iterations: iteration + 1,
-                            finish_reason: FinishReason::CallbackAborted,
-                            conversation,
-                            error: Some(error),
-                            errors: Vec::new(),
-                            structured_output: None,
-                            context_usage: accounting.current_usage(),
-                            compaction_usage: accounting.compaction_usage(),
-                        });
-                    }
-                    ChainResult::Replaced(replacement) => {
-                        // The outgoing request, after hooks, owns the schema its
-                        // answer must satisfy.
-                        structured = self.structured_output(&replacement, structured.take())?;
-                        replaced = Some(replacement);
-                    }
-                }
+            // Boxed, so callers hold a small future: one allocation per model call.
+            if let Some(run) = Box::pin(self.iterate(&mut state, iteration)).await? {
+                return Ok(run);
             }
-
-            let prepared = replaced.as_ref().unwrap_or(&template);
-            let preflight_usage = self.account_request(providers, &provider, prepared).await?;
-            let decision = accounting.evaluate_preflight(&self.id, preflight_usage)?;
-            let max_context_tokens = accounting.policy().max_context_tokens();
-            let effective_trigger_tokens = accounting.policy().effective_trigger_tokens();
-            tracing::debug!(
-                agent_id = %self.id,
-                iteration,
-                input_tokens = preflight_usage.input_tokens,
-                reserved_output_tokens = preflight_usage.reserved_output_tokens,
-                total_tokens = preflight_usage.total_tokens(),
-                max_context_tokens,
-                effective_trigger_tokens,
-                accounting_method = ?preflight_usage.accounting_method,
-                "preflight context accounted"
-            );
-            self.journal
-                .append(JournalEvent::ContextAccounted {
-                    iteration,
-                    usage: preflight_usage,
-                    max_context_tokens,
-                    effective_trigger_tokens,
-                })
-                .await
-                .map_err(|source| AgentError::JournalAppendFailed { source })?;
-
-            match decision {
-                ContextDecision::Admit { .. } => {}
-                ContextDecision::Stop {
-                    usage,
-                    max_context_tokens,
-                } => {
-                    return Err(AgentError::ContextOverflow {
-                        agent: self.id.clone(),
-                        input_tokens: usage.input_tokens,
-                        reserved_output_tokens: usage.reserved_output_tokens,
-                        total_tokens: usage.total_tokens(),
-                        max_context_tokens,
-                    });
-                }
-                ContextDecision::Compact {
-                    usage: before_usage,
-                    ..
-                } => {
-                    let compacted = self
-                        .compact_for_pending_call(CompactionInputs {
-                            providers,
-                            provider: &provider,
-                            model,
-                            iteration,
-                            before_usage,
-                            prepared_request: prepared,
-                            template: &template,
-                            seed_messages: &seed_messages,
-                            conversation: &conversation,
-                            session_id,
-                            hooked,
-                            accounting: &mut accounting,
-                        })
-                        .await?;
-                    match compacted {
-                        CompactionOutcome::Aborted(error) => {
-                            self.append_model_journal_call_result(ModelJournalCallRecord {
-                                iteration,
-                                request: &template,
-                                finish_reason: "callback_aborted".to_owned(),
-                                synthetic: true,
-                            })
-                            .await?;
-                            return Ok(AgentRun {
-                                output: String::new(),
-                                final_response: None,
-                                iterations: iteration + 1,
-                                finish_reason: FinishReason::CallbackAborted,
-                                conversation,
-                                error: Some(error),
-                                errors: Vec::new(),
-                                structured_output: None,
-                                context_usage: accounting.current_usage(),
-                                compaction_usage: accounting.compaction_usage(),
-                            });
-                        }
-                        CompactionOutcome::Committed(committed) => {
-                            let CommittedCompaction {
-                                conversation: next_conversation,
-                                template: next_template,
-                                replaced: next_replaced,
-                            } = *committed;
-                            conversation = next_conversation;
-                            template = next_template;
-                            if let Some(replacement) = next_replaced {
-                                structured =
-                                    self.structured_output(&replacement, structured.take())?;
-                                replaced = Some(replacement);
-                            } else {
-                                replaced = None;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let ctx = self.agent_context_with_session(
-                session_id,
-                iteration,
-                &conversation,
-                accounting.current_usage(),
-            );
-            let request = replaced.as_ref().unwrap_or(&template);
-            self.append_model_journal_call(iteration, request).await?;
-            let response = dispatch(providers, provider.clone(), request, Some(model)).await;
-            match &response {
-                Ok(response) => {
-                    let finish_reason = response_finish_reason(response);
-                    self.append_model_journal_result(iteration, finish_reason, false)
-                        .await?;
-                }
-                Err(error) => {
-                    self.append_model_journal_result(
-                        iteration,
-                        format!("provider_error:{error}"),
-                        true,
-                    )
-                    .await?;
-                }
-            }
-            let response = response.map_err(AgentError::Provider)?;
-            let response = match apply_chain_with_panic_catch(
-                &self.callbacks.after_model,
-                &ctx,
-                response,
-                "after_model",
-            )? {
-                ChainResult::Abort(error, _) => {
-                    return Ok(AgentRun {
-                        output: String::new(),
-                        final_response: None,
-                        iterations: iteration + 1,
-                        finish_reason: FinishReason::CallbackAborted,
-                        conversation,
-                        error: Some(error),
-                        errors: Vec::new(),
-                        structured_output: None,
-                        context_usage: accounting.current_usage(),
-                        compaction_usage: accounting.compaction_usage(),
-                    });
-                }
-                ChainResult::Replaced(replacement) => replacement,
-            };
-            let assistant = assistant_message(&self.id, &response)?;
-            let tool_calls = tool_calls_from_response(&response);
-            let mut assistant_turn = SessionTurn {
-                role: Role::Assistant,
-                content: response
-                    .adapter()
-                    .text()
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default(),
-                call_id: None,
-                media: Vec::new(),
-                failed: false,
-                exchange: None,
-                compaction: None,
-            };
-            if tool_calls.is_empty() {
-                conversation.append_assistant(assistant);
-                self.append_session_turn(session_id, assistant_turn).await?;
-                let output = response
-                    .adapter()
-                    .text()
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
-                if structured.is_some() && output.trim().is_empty() && response.adapter().refused()
-                {
-                    return Err(AgentError::StructuredOutputInvalid {
-                        agent: self.id.clone(),
-                        violations: vec!["provider refused without an answer".to_owned()],
-                    });
-                }
-                let last = iteration + 1 == max_iterations;
-                // The answer that ends the run, or the correction to send.
-                let step = match structured.as_ref().map(|s| s.check(&output)) {
-                    None => Ok((output, response, None)),
-                    Some(Ok(map)) => {
-                        let correction = match &self.callbacks.review_output {
-                            Some(review) if !last => review(&ctx, &map).await,
-                            _ => None,
-                        };
-                        let answer = (output, response, Some(map));
-                        match correction {
-                            None => Ok(answer),
-                            Some(correction) => {
-                                held = Some(answer);
-                                Err(bounded_correction(correction))
-                            }
-                        }
-                    }
-                    Some(Err(rejection)) if last => match held.take() {
-                        Some(answer) => Ok(answer),
-                        None => {
-                            return Err(AgentError::StructuredOutputInvalid {
-                                agent: self.id.clone(),
-                                violations: rejection.violations,
-                            });
-                        }
-                    },
-                    Some(Err(rejection)) => Err(rejection.correction),
-                };
-                return match step {
-                    Ok(answer) => self.finish(
-                        &ctx,
-                        answer,
-                        iteration + 1,
-                        conversation,
-                        accounting.compaction_usage(),
-                    ),
-                    Err(correction) => {
-                        conversation.append_user(correction.as_str());
-                        self.append_session_turn(
-                            session_id,
-                            SessionTurn {
-                                role: Role::User,
-                                content: correction,
-                                call_id: None,
-                                media: Vec::new(),
-                                failed: false,
-                                exchange: None,
-                                compaction: None,
-                            },
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-            }
-
-            let is_gemini = matches!(response, ProviderResponse::GeminiGenerateContent(_));
-            conversation.append_assistant(assistant.clone());
-            self.validate_tools_attached(&tool_calls)?;
-            let tools_snapshot = self.tools.clone();
-            let before_tool = self.callbacks.before_tool.clone();
-            let after_tool = self.callbacks.after_tool.clone();
-            let journal = Arc::clone(&self.journal);
-            let indexed_calls = tool_calls.into_iter().enumerate();
-            let mut results: Vec<(usize, ConversationTurn)> = stream::iter(indexed_calls)
-                .map(|(idx, call)| {
-                    let tools_snapshot = tools_snapshot.clone();
-                    let before_tool = before_tool.clone();
-                    let after_tool = after_tool.clone();
-                    let ctx = ctx.clone();
-                    let journal = Arc::clone(&journal);
-                    let span = info_span!(
-                        "execute_tool",
-                        gen_ai.operation.name = "execute_tool",
-                        gen_ai.tool.name = %call.name,
-                        gen_ai.tool.call.id = %call.id,
-                        error.r#type = field::Empty,
-                        otel.status_code = field::Empty,
-                    );
-                    let tool_span = span.clone();
-                    async move {
-                        let tool = tools_snapshot
-                            .iter()
-                            .find(|tool| tool.name() == call.name)
-                            .cloned()
-                            .ok_or_else(|| AgentError::ToolNotInAgent {
-                                name: call.name.clone(),
-                            })?;
-                        let decoded_args = call.args.and_then(|args| {
-                            if is_gemini {
-                                decode_gemini_projected_open_objects(&tool.input_schema(), args)
-                            } else {
-                                Ok(args)
-                            }
-                        });
-                        let raw_args = match decoded_args {
-                            Ok(args) => args,
-                            Err(detail) => {
-                                let invalid_error = AgentError::InvalidToolArgs {
-                                    tool: call.name.clone(),
-                                    detail,
-                                };
-                                let code = invalid_error.code();
-                                record_error(&tool_span, code);
-                                let content = serde_json::json!({
-                                    "code": code,
-                                    "error": format!(
-                                        "{invalid_error}. Emit valid compact JSON arguments matching the tool schema."
-                                    ),
-                                });
-                                journal
-                                    .append(JournalEvent::ToolCall {
-                                        iteration,
-                                        call_id: call.id.clone(),
-                                        tool_name: call.name.clone(),
-                                        args: serde_json::json!({ "_invalid_json": true }),
-                                    })
-                                    .await
-                                    .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                                journal
-                                    .append(JournalEvent::ToolResult {
-                                        iteration,
-                                        call_id: call.id.clone(),
-                                        ok: false,
-                                        output: content.clone(),
-                                        media: Vec::new(),
-                                    })
-                                    .await
-                                    .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                                return Ok((
-                                    idx,
-                                    ConversationTurn::ToolResult {
-                                        call_id: call.id,
-                                        ok: false,
-                                        content,
-                                        media: Vec::new(),
-                                    },
-                                ));
-                            }
-                        };
-                        journal
-                            .append(JournalEvent::ToolCall {
-                                iteration,
-                                call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                args: redact_tool_args(raw_args.clone()),
-                            })
-                            .await
-                            .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                        let args = match apply_chain_with_panic_catch_tool(
-                            &before_tool,
-                            &ctx,
-                            tool.as_ref(),
-                            raw_args,
-                            "before_tool",
-                        )? {
-                            ChainResult::Abort(error, _) => {
-                                let content = serde_json::json!({ "skipped": true });
-                                journal
-                                    .append(JournalEvent::ToolResult {
-                                        iteration,
-                                        call_id: call.id.clone(),
-                                        ok: true,
-                                        output: content.clone(),
-                                        media: Vec::new(),
-                                    })
-                                    .await
-                                    .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                                return Ok((
-                                    idx,
-                                    ConversationTurn::ToolResult {
-                                        call_id: call.id,
-                                        ok: false,
-                                        content: serde_json::json!({
-                                            "code": error.code(),
-                                            "error": error.to_string(),
-                                        }),
-                                        media: Vec::new(),
-                                    },
-                                ));
-                            }
-                            ChainResult::Replaced(replacement) => replacement,
-                        };
-                        let (result, media) = match tool.invoke_content(&call.id, args).await {
-                            Ok(output) => (Ok(output.value), output.media),
-                            Err(error) => (Err(error), Vec::new()),
-                        };
-                        let (ok, content) = match apply_chain_with_panic_catch_tool_result(
-                            &after_tool,
-                            &ctx,
-                            tool.as_ref(),
-                            result,
-                            "after_tool",
-                        )? {
-                            ChainResult::Replaced(Ok(value)) => (true, value),
-                            ChainResult::Replaced(Err(error)) => {
-                                record_error(&tool_span, &error.code());
-                                let mut content = serde_json::json!({
-                                    "code": error.code(),
-                                    "error": error.to_string(),
-                                });
-                                if let Some(details) = error.safe_details() {
-                                    content["details"] = details.clone();
-                                }
-                                (false, content)
-                            }
-                            ChainResult::Abort(error, _) => {
-                                record_error(&tool_span, error.code());
-                                (
-                                    false,
-                                    serde_json::json!({
-                                        "code": error.code(),
-                                        "error": error.to_string(),
-                                    }),
-                                )
-                            }
-                        };
-                        // A failed or replaced-by-error result returns no media.
-                        let media = if ok { media } else { Vec::new() };
-                        journal
-                            .append(JournalEvent::ToolResult {
-                                iteration,
-                                call_id: call.id.clone(),
-                                ok,
-                                output: content.clone(),
-                                media: media.clone(),
-                            })
-                            .await
-                            .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                        Ok((
-                            idx,
-                            ConversationTurn::ToolResult {
-                                call_id: call.id,
-                                ok,
-                                content,
-                                media,
-                            },
-                        ))
-                    }
-                    .instrument(span)
-                })
-                .buffer_unordered(concurrency_cap)
-                .collect::<Vec<AgentResult<(usize, ConversationTurn)>>>()
-                .await
-                .into_iter()
-                .collect::<AgentResult<Vec<_>>>()?;
-
-            results.sort_by_key(|(idx, _)| *idx);
-            // The calls join the session in one turn with every result, so
-            // a continued session never holds a call without its result or
-            // a result without its call, whichever append fails.
-            let mut exchange = SessionExchange {
-                message: assistant,
-                results: Vec::with_capacity(results.len()),
-            };
-            for (_, turn) in results {
-                if let ConversationTurn::ToolResult {
-                    call_id,
-                    ok,
-                    content,
-                    media,
-                } = &turn
-                {
-                    exchange.results.push(SessionTurn {
-                        role: Role::Tool,
-                        content: content.to_string(),
-                        call_id: Some(call_id.clone()),
-                        media: media.clone(),
-                        failed: !ok,
-                        exchange: None,
-                        compaction: None,
-                    });
-                }
-                conversation.push(turn);
-            }
-            assistant_turn.exchange = Some(exchange);
-            self.append_session_turn(session_id, assistant_turn).await?;
         }
 
         // A reviewed answer whose correction spent the rest of the budget on
         // tool calls is still the run's answer.
-        match held {
+        match state.held.take() {
             Some(answer) => {
-                let ctx = self.agent_context_with_session(
-                    session_id,
-                    max_iterations - 1,
-                    &conversation,
-                    accounting.current_usage(),
-                );
+                let ctx = self.loop_context(&state, max_iterations - 1);
                 self.finish(
                     &ctx,
                     answer,
                     max_iterations,
-                    conversation,
-                    accounting.compaction_usage(),
+                    state.conversation,
+                    state.accounting.compaction_usage(),
                 )
             }
             None => Err(AgentError::max_iterations(&self.id, max_iterations)),
         }
+    }
+
+    /// Run one loop iteration: prepare and dispatch the model call, then either
+    /// answer or run the tools it called. Returns the finished run, or `None`
+    /// when the loop continues.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first request, context-budget, provider, callback, tool,
+    /// journal, or session failure, and
+    /// [`AgentError::StructuredOutputInvalid`] as [`Self::conclude`] does.
+    async fn iterate(
+        &self,
+        state: &mut LoopState<'_>,
+        iteration: u32,
+    ) -> AgentResult<Option<AgentRun>> {
+        self.journal
+            .append(JournalEvent::Iteration { index: iteration })
+            .await
+            .map_err(|source| AgentError::JournalAppendFailed { source })?;
+
+        let prepared = match self.hook_request(state, iteration)? {
+            ControlFlow::Continue(replaced) => self.fit_context(state, iteration, replaced).await?,
+            ControlFlow::Break(error) => ControlFlow::Break(error),
+        };
+        let replaced = match prepared {
+            ControlFlow::Continue(replaced) => replaced,
+            ControlFlow::Break(error) => {
+                self.append_model_journal_call_result(ModelJournalCallRecord {
+                    iteration,
+                    request: &state.template,
+                    finish_reason: "callback_aborted".to_owned(),
+                    synthetic: true,
+                })
+                .await?;
+                return Ok(Some(state.aborted(iteration, error)));
+            }
+        };
+
+        let ctx = self.loop_context(state, iteration);
+        let request = replaced.as_ref().unwrap_or(&state.template);
+        let response = self.call_model(state, iteration, request).await?;
+        let response = match apply_chain_with_panic_catch(
+            &self.callbacks.after_model,
+            &ctx,
+            response,
+            "after_model",
+        )? {
+            ChainResult::Abort(error, _) => return Ok(Some(state.aborted(iteration, error))),
+            ChainResult::Replaced(replacement) => replacement,
+        };
+
+        let message = assistant_message(&self.id, &response)?;
+        let calls = ToolCall::from_response(&response);
+        if calls.is_empty() {
+            return self
+                .conclude(state, iteration, &ctx, message, response)
+                .await;
+        }
+        self.run_tools(state, &ctx, message, &response, calls)
+            .await?;
+        Ok(None)
+    }
+
+    /// Build the callback context for `iteration` of the run in `state`.
+    fn loop_context(&self, state: &LoopState<'_>, iteration: u32) -> AgentContext {
+        self.agent_context_with_session(
+            state.session_id,
+            iteration,
+            &state.conversation,
+            state.accounting.current_usage(),
+        )
+    }
+
+    /// Rebuild the template's messages from the conversation and pass it through
+    /// the `before_model` hooks. Continues with the request a hook sends in
+    /// place of the template, whose schema then checks the answer, or breaks
+    /// with the error a hook aborted with.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request rebuild failure, a hook panic, or the
+    /// [`StructuredOutput::new`] failure for a schema that does not compile.
+    fn hook_request(
+        &self,
+        state: &mut LoopState<'_>,
+        iteration: u32,
+    ) -> AgentResult<ControlFlow<wyrd_spec::error::WyrdError, Option<ProviderRequest>>> {
+        request_from_conversation(
+            &self.id,
+            &mut state.template,
+            &state.seed_messages,
+            &state.conversation,
+        )?;
+        // A hook may replace the request, so only a hooked run copies it.
+        if !state.hooked {
+            return Ok(ControlFlow::Continue(None));
+        }
+        let ctx = self.loop_context(state, iteration);
+        let sent = self.apply_before_model(&ctx, &state.template)?;
+        if let ControlFlow::Continue(replacement) = &sent {
+            // The outgoing request, after hooks, owns the schema its answer
+            // must satisfy.
+            state.structured = self.structured_output(replacement, state.structured.take())?;
+        }
+        Ok(sent.map_continue(Some))
+    }
+
+    /// Pass a copy of `request` through the `before_model` hooks. Continues with
+    /// the request to send, or breaks with the error a hook aborted with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::CallbackPanic`] when a hook panics.
+    fn apply_before_model(
+        &self,
+        ctx: &AgentContext,
+        request: &ProviderRequest,
+    ) -> AgentResult<ControlFlow<wyrd_spec::error::WyrdError, ProviderRequest>> {
+        let chain = apply_chain_with_panic_catch(
+            &self.callbacks.before_model,
+            ctx,
+            request.clone(),
+            "before_model",
+        )?;
+        Ok(match chain {
+            ChainResult::Abort(error, _) => ControlFlow::Break(error),
+            ChainResult::Replaced(replacement) => ControlFlow::Continue(replacement),
+        })
+    }
+
+    /// Account the pending request, `replaced` or the template, against the
+    /// context budget, compacting the conversation when the policy asks for it.
+    /// Continues with the replacement to dispatch, if any, or breaks with the
+    /// error a `before_model` hook aborted the compacted request with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ContextOverflow`] when the request exceeds the
+    /// budget and may not be compacted, and accounting, compaction, and journal
+    /// failures.
+    async fn fit_context(
+        &self,
+        state: &mut LoopState<'_>,
+        iteration: u32,
+        replaced: Option<ProviderRequest>,
+    ) -> AgentResult<ControlFlow<wyrd_spec::error::WyrdError, Option<ProviderRequest>>> {
+        let prepared = replaced.as_ref().unwrap_or(&state.template);
+        let usage = self
+            .account_request(state.providers, &state.provider, prepared)
+            .await?;
+        let decision = state.accounting.evaluate_preflight(&self.id, usage)?;
+        let max_context_tokens = state.accounting.policy().max_context_tokens();
+        let effective_trigger_tokens = state.accounting.policy().effective_trigger_tokens();
+        tracing::debug!(
+            agent_id = %self.id,
+            iteration,
+            input_tokens = usage.input_tokens,
+            reserved_output_tokens = usage.reserved_output_tokens,
+            total_tokens = usage.total_tokens(),
+            max_context_tokens,
+            effective_trigger_tokens,
+            accounting_method = ?usage.accounting_method,
+            "preflight context accounted"
+        );
+        self.journal
+            .append(JournalEvent::ContextAccounted {
+                iteration,
+                usage,
+                max_context_tokens,
+                effective_trigger_tokens,
+            })
+            .await
+            .map_err(|source| AgentError::JournalAppendFailed { source })?;
+
+        let before_usage = match decision {
+            ContextDecision::Admit { .. } => return Ok(ControlFlow::Continue(replaced)),
+            ContextDecision::Stop {
+                usage,
+                max_context_tokens,
+            } => {
+                return Err(AgentError::ContextOverflow {
+                    agent: self.id.clone(),
+                    input_tokens: usage.input_tokens,
+                    reserved_output_tokens: usage.reserved_output_tokens,
+                    total_tokens: usage.total_tokens(),
+                    max_context_tokens,
+                });
+            }
+            ContextDecision::Compact { usage, .. } => usage,
+        };
+        let compacted = self
+            .compact_for_pending_call(CompactionInputs {
+                providers: state.providers,
+                provider: &state.provider,
+                model: state.model,
+                iteration,
+                before_usage,
+                prepared_request: prepared,
+                template: &state.template,
+                seed_messages: &state.seed_messages,
+                conversation: &state.conversation,
+                session_id: state.session_id,
+                hooked: state.hooked,
+                accounting: &mut state.accounting,
+            })
+            .await?;
+        let committed = match compacted {
+            CompactionOutcome::Aborted(error) => return Ok(ControlFlow::Break(error)),
+            CompactionOutcome::Committed(committed) => *committed,
+        };
+        state.conversation = committed.conversation;
+        state.template = committed.template;
+        if let Some(replacement) = &committed.replaced {
+            state.structured = self.structured_output(replacement, state.structured.take())?;
+        }
+        Ok(ControlFlow::Continue(committed.replaced))
+    }
+
+    /// Dispatch `request` to the run's provider, journaling the call and its
+    /// result, failed or not, as `iteration`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::JournalAppendFailed`] when a journal append fails,
+    /// and [`AgentError::Provider`] when dispatch fails.
+    async fn call_model(
+        &self,
+        state: &LoopState<'_>,
+        iteration: u32,
+        request: &ProviderRequest,
+    ) -> AgentResult<ProviderResponse> {
+        self.append_model_journal_call(iteration, request).await?;
+        let provider = state.provider.clone();
+        let response = dispatch(state.providers, provider, request, Some(state.model)).await;
+        let finish_reason = match &response {
+            Ok(response) => response_finish_reason(response),
+            Err(error) => format!("provider_error:{error}"),
+        };
+        self.append_model_journal_result(iteration, finish_reason, response.is_err())
+            .await?;
+        response.map_err(AgentError::Provider)
+    }
+
+    /// Take `response`, which called no tools, as the run's answer. Returns the
+    /// finished run, or `None` after sending back a correction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::StructuredOutputInvalid`] when the provider refused
+    /// without an answer, or the last iteration's answer violates the schema and
+    /// no reviewed answer is held, and session or callback failures.
+    async fn conclude(
+        &self,
+        state: &mut LoopState<'_>,
+        iteration: u32,
+        ctx: &AgentContext,
+        message: MessageNum,
+        response: ProviderResponse,
+    ) -> AgentResult<Option<AgentRun>> {
+        let invalid = |violations| AgentError::StructuredOutputInvalid {
+            agent: self.id.clone(),
+            violations,
+        };
+        state.conversation.append_assistant(message);
+        self.append_session_turn(state.session_id, assistant_turn(&response))
+            .await?;
+        let output = response_text(&response);
+        if state.structured.is_some() && output.trim().is_empty() && response.adapter().refused() {
+            return Err(invalid(vec![
+                "provider refused without an answer".to_owned(),
+            ]));
+        }
+        let last = iteration + 1 == self.run_config.max_iterations;
+        // The answer that ends the run, or the correction to send.
+        let step = match state.structured.as_ref().map(|s| s.check(&output)) {
+            None => Ok((output, response, None)),
+            Some(Ok(map)) => {
+                let correction = match &self.callbacks.review_output {
+                    Some(review) if !last => review(ctx, &map).await,
+                    _ => None,
+                };
+                let answer = (output, response, Some(map));
+                match correction {
+                    None => Ok(answer),
+                    Some(correction) => {
+                        state.held = Some(answer);
+                        Err(bounded_correction(correction))
+                    }
+                }
+            }
+            Some(Err(rejection)) if last => match state.held.take() {
+                Some(answer) => Ok(answer),
+                None => return Err(invalid(rejection.violations)),
+            },
+            Some(Err(rejection)) => Err(rejection.correction),
+        };
+        match step {
+            Ok(answer) => self
+                .finish(
+                    ctx,
+                    answer,
+                    iteration + 1,
+                    std::mem::take(&mut state.conversation),
+                    state.accounting.compaction_usage(),
+                )
+                .map(Some),
+            Err(correction) => {
+                state.conversation.append_user(correction.as_str());
+                self.append_session_turn(
+                    state.session_id,
+                    SessionTurn {
+                        role: Role::User,
+                        content: correction,
+                        call_id: None,
+                        media: Vec::new(),
+                        failed: false,
+                        exchange: None,
+                        compaction: None,
+                    },
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Run the tool `calls` of `response` and append them with every result to
+    /// the conversation and the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ToolNotInAgent`], before any tool runs, for the
+    /// first call that names no attached tool, and callback panics and journal
+    /// or session failures.
+    async fn run_tools(
+        &self,
+        state: &mut LoopState<'_>,
+        ctx: &AgentContext,
+        message: MessageNum,
+        response: &ProviderResponse,
+        calls: Vec<ToolCall>,
+    ) -> AgentResult<()> {
+        state.conversation.append_assistant(message.clone());
+        let results = self.execute_tools(ctx, response, calls).await?;
+        // The calls join the session in one turn with every result, so
+        // a continued session never holds a call without its result or
+        // a result without its call, whichever append fails.
+        let mut exchange = SessionExchange {
+            message,
+            results: Vec::with_capacity(results.len()),
+        };
+        for turn in results {
+            if let ConversationTurn::ToolResult {
+                call_id,
+                ok,
+                content,
+                media,
+            } = &turn
+            {
+                exchange.results.push(SessionTurn {
+                    role: Role::Tool,
+                    content: content.to_string(),
+                    call_id: Some(call_id.clone()),
+                    media: media.clone(),
+                    failed: !ok,
+                    exchange: None,
+                    compaction: None,
+                });
+            }
+            state.conversation.push(turn);
+        }
+        let mut turn = assistant_turn(response);
+        turn.exchange = Some(exchange);
+        self.append_session_turn(state.session_id, turn).await
     }
 
     /// Account for the prepared outgoing `request` using the provider adapter's
@@ -1098,79 +962,31 @@ impl Agent {
             accounting,
         } = inputs;
 
-        let native_result = self
-            .retry_compaction_call("native", || {
-                dispatch_compact(providers, provider.clone(), prepared_request, Some(model))
-            })
+        let native = self
+            .native_candidate(
+                providers,
+                provider,
+                model,
+                prepared_request,
+                conversation,
+                accounting,
+            )
             .await?;
-
-        let (method, candidate_conversation, call_usage) =
-            if let Some(native) = native_result {
-                if let Some(usage) = &native.usage {
-                    accounting.record_compaction_usage(usage);
-                }
-                let candidate = build_native_candidate(conversation, native.continuation).map_err(
-                    |detail| AgentError::ContextCompactionFailed {
-                        agent: self.id.clone(),
-                        detail,
-                    },
-                )?;
-                (CompactionMethod::Native, candidate, native.usage)
-            } else {
-                let split = split_for_summary(conversation).ok_or_else(|| {
-                    AgentError::ContextCompactionFailed {
-                    agent: self.id.clone(),
-                    detail:
-                        "no complete exchanges available to compact; input exceeds context budget"
-                            .to_owned(),
-                }
-                })?;
-                let summary_conv =
-                    build_summary_conversation(&split.older_turns, split.initial_task.as_ref());
-                let mut summary_request = template.clone();
-                let summary_max_out =
-                    u32::try_from((accounting.policy().max_context_tokens() / 4).clamp(128, 2048))
-                        .unwrap_or(2048);
-                prepare_summary_request(&mut summary_request, summary_max_out);
-                request_from_conversation(&self.id, &mut summary_request, &[], &summary_conv)
-                    .map_err(|err| AgentError::ContextCompactionFailed {
-                        agent: self.id.clone(),
-                        detail: format!("failed to build summary request: {err}"),
-                    })?;
-
-                let summary_preflight = self
-                    .account_request(providers, provider, &summary_request)
-                    .await
-                    .map_err(|err| AgentError::ContextCompactionFailed {
-                        agent: self.id.clone(),
-                        detail: format!("summary compaction request accounting failed: {err}"),
-                    })?;
-                accounting.admit_summary_request(&self.id, summary_preflight)?;
-
-                let summary_response = self
-                    .retry_compaction_call("summary", || {
-                        dispatch(providers, provider.clone(), &summary_request, Some(model))
-                    })
-                    .await?;
-                let summary_usage = summary_response.adapter().usage().map(|view| view.usage);
-                if let Some(usage) = &summary_usage {
-                    accounting.record_compaction_usage(usage);
-                }
-                let summary_text = summary_response
-                    .adapter()
-                    .text()
-                    .map(|text| text.trim().to_owned())
-                    .unwrap_or_default();
-                if summary_text.is_empty() {
-                    return Err(AgentError::ContextCompactionFailed {
-                        agent: self.id.clone(),
-                        detail: "summary compaction returned empty summary text".to_owned(),
-                    });
-                }
-                let candidate = apply_summary_candidate(split, summary_text);
-                (CompactionMethod::Summary, candidate, summary_usage)
-            };
-
+        let (method, (candidate_conversation, call_usage)) = match native {
+            Some(candidate) => (CompactionMethod::Native, candidate),
+            None => (
+                CompactionMethod::Summary,
+                self.summary_candidate(
+                    providers,
+                    provider,
+                    model,
+                    template,
+                    conversation,
+                    accounting,
+                )
+                .await?,
+            ),
+        };
         let mut candidate_template = template.clone();
         request_from_conversation(
             &self.id,
@@ -1191,14 +1007,9 @@ impl Agent {
                 &candidate_conversation,
                 accounting.current_usage(),
             );
-            match apply_chain_with_panic_catch(
-                &self.callbacks.before_model,
-                &ctx,
-                candidate_template.clone(),
-                "before_model",
-            )? {
-                ChainResult::Abort(error, _) => return Ok(CompactionOutcome::Aborted(error)),
-                ChainResult::Replaced(replacement) => candidate_replaced = Some(replacement),
+            match self.apply_before_model(&ctx, &candidate_template)? {
+                ControlFlow::Break(error) => return Ok(CompactionOutcome::Aborted(error)),
+                ControlFlow::Continue(replacement) => candidate_replaced = Some(replacement),
             }
         }
 
@@ -1208,22 +1019,8 @@ impl Agent {
             .await?;
         accounting.validate_compacted(&self.id, after_usage)?;
 
-        self.append_session_turn(
-            session_id,
-            SessionTurn {
-                role: Role::System,
-                content: String::new(),
-                call_id: None,
-                media: Vec::new(),
-                failed: false,
-                exchange: None,
-                compaction: Some(SessionCompaction {
-                    method,
-                    turns: candidate_conversation.turns().to_vec(),
-                }),
-            },
-        )
-        .await?;
+        self.append_session_turn(session_id, checkpoint_turn(method, &candidate_conversation))
+            .await?;
 
         tracing::info!(
             agent_id = %self.id,
@@ -1253,6 +1050,117 @@ impl Agent {
                 replaced: candidate_replaced,
             },
         )))
+    }
+
+    /// Compact `conversation` through the provider's own compaction of
+    /// `prepared`, returning it with the call's reported usage, which
+    /// `accounting` also records, or `None` when the route has no native
+    /// compaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ContextCompactionFailed`] when the call fails or
+    /// its continuation is invalid.
+    async fn native_candidate(
+        &self,
+        providers: &ProviderRegistry,
+        provider: &ProviderName,
+        model: &str,
+        prepared: &ProviderRequest,
+        conversation: &Conversation,
+        accounting: &mut ContextAccounting,
+    ) -> AgentResult<Option<(Conversation, Option<TokenUsage>)>> {
+        let native = self
+            .retry_compaction_call("native", || {
+                dispatch_compact(providers, provider.clone(), prepared, Some(model))
+            })
+            .await?;
+        let Some(native) = native else {
+            return Ok(None);
+        };
+        if let Some(usage) = &native.usage {
+            accounting.record_compaction_usage(usage);
+        }
+        let candidate =
+            build_native_candidate(conversation, native.continuation).map_err(|detail| {
+                AgentError::ContextCompactionFailed {
+                    agent: self.id.clone(),
+                    detail,
+                }
+            })?;
+        Ok(Some((candidate, native.usage)))
+    }
+
+    /// Summarize the older turns of `conversation` with one bounded call to the
+    /// same `model`, tools disabled, and return the compacted conversation with
+    /// the call's reported usage, which `accounting` also records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ContextCompactionFailed`] when no complete exchange
+    /// can be compacted, the summary request cannot be built or accounted, the
+    /// call fails, or its summary is empty, and the
+    /// [`ContextAccounting::admit_summary_request`] refusal when the request
+    /// itself does not fit.
+    async fn summary_candidate(
+        &self,
+        providers: &ProviderRegistry,
+        provider: &ProviderName,
+        model: &str,
+        template: &ProviderRequest,
+        conversation: &Conversation,
+        accounting: &mut ContextAccounting,
+    ) -> AgentResult<(Conversation, Option<TokenUsage>)> {
+        let failed = |detail: String| AgentError::ContextCompactionFailed {
+            agent: self.id.clone(),
+            detail,
+        };
+        let split = split_for_summary(conversation).ok_or_else(|| {
+            failed(
+                "no complete exchanges available to compact; input exceeds context budget"
+                    .to_owned(),
+            )
+        })?;
+        let summary_conv =
+            build_summary_conversation(&split.older_turns, split.initial_task.as_ref());
+        let mut summary_request = template.clone();
+        let summary_max_out =
+            u32::try_from((accounting.policy().max_context_tokens() / 4).clamp(128, 2048))
+                .unwrap_or(2048);
+        prepare_summary_request(&mut summary_request, summary_max_out);
+        request_from_conversation(&self.id, &mut summary_request, &[], &summary_conv)
+            .map_err(|err| failed(format!("failed to build summary request: {err}")))?;
+
+        let summary_preflight = self
+            .account_request(providers, provider, &summary_request)
+            .await
+            .map_err(|err| {
+                failed(format!(
+                    "summary compaction request accounting failed: {err}"
+                ))
+            })?;
+        accounting.admit_summary_request(&self.id, summary_preflight)?;
+
+        let summary_response = self
+            .retry_compaction_call("summary", || {
+                dispatch(providers, provider.clone(), &summary_request, Some(model))
+            })
+            .await?;
+        let summary_usage = summary_response.adapter().usage().map(|view| view.usage);
+        if let Some(usage) = &summary_usage {
+            accounting.record_compaction_usage(usage);
+        }
+        let summary_text = summary_response
+            .adapter()
+            .text()
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        if summary_text.is_empty() {
+            return Err(failed(
+                "summary compaction returned empty summary text".to_owned(),
+            ));
+        }
+        Ok((apply_summary_candidate(split, summary_text), summary_usage))
     }
 
     /// Execute one compaction provider call (`native` or `summary`) with
@@ -1524,22 +1432,6 @@ impl Agent {
             .map_err(|source| AgentError::JournalAppendFailed { source })
     }
 
-    /// Check that every tool the model called is attached to this Agent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgentError::ToolNotInAgent`] for the first unattached tool.
-    fn validate_tools_attached(&self, calls: &[ToolCall]) -> AgentResult<()> {
-        for call in calls {
-            if !self.tools.iter().any(|tool| tool.name() == call.name) {
-                return Err(AgentError::ToolNotInAgent {
-                    name: call.name.clone(),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Build the callback context for `iteration`, carrying the Agent ID,
     /// optional session ID, a snapshot of `conversation`, and current preflight
     /// context usage.
@@ -1576,6 +1468,55 @@ struct RunLoopInputs<'a> {
     /// Resolved model of the Prompt driving the run; the inference span fallback
     /// for request wire shapes that carry no model.
     model: &'a str,
+}
+
+/// Everything one run carries from iteration to iteration.
+struct LoopState<'a> {
+    /// Provider registry every model call of the run uses.
+    providers: &'a ProviderRegistry,
+    /// Provider of the Agent's Prompt.
+    provider: ProviderName,
+    /// Session the run's turns are appended to, when it is session-bound.
+    session_id: Option<&'a SessionId>,
+    /// Resolved model of the Prompt driving the run.
+    model: &'a str,
+    /// Native seed messages prepended to every dispatched conversation.
+    seed_messages: Vec<MessageNum>,
+    /// The run's one request: each iteration replaces only its messages, so
+    /// tools and the response schema are never copied.
+    template: ProviderRequest,
+    /// Conversation accumulated across model and tool turns.
+    conversation: Conversation,
+    /// Whether `before_model` hooks may replace each request.
+    hooked: bool,
+    /// Check for the schema the outgoing request sends. Without `before_model`
+    /// hooks every request sends the template's schema, so its validator is
+    /// looked up once per run.
+    structured: Option<StructuredOutput>,
+    /// Context and compaction usage of this run.
+    accounting: ContextAccounting,
+    /// The latest schema-valid answer its reviewer sent back, returned if the
+    /// budget ends before a later answer replaces it.
+    held: Option<Answer>,
+}
+
+impl LoopState<'_> {
+    /// End the run at `iteration` because a callback aborted it with `error`,
+    /// taking the conversation so far.
+    fn aborted(&mut self, iteration: u32, error: wyrd_spec::error::WyrdError) -> AgentRun {
+        AgentRun {
+            output: String::new(),
+            final_response: None,
+            iterations: iteration + 1,
+            finish_reason: FinishReason::CallbackAborted,
+            conversation: std::mem::take(&mut self.conversation),
+            error: Some(error),
+            errors: Vec::new(),
+            structured_output: None,
+            context_usage: self.accounting.current_usage(),
+            compaction_usage: self.accounting.compaction_usage(),
+        }
+    }
 }
 
 /// Inputs bundled for one pending normal call's compaction attempt.
@@ -1653,63 +1594,6 @@ struct ModelJournalCallRecord<'a> {
     synthetic: bool,
 }
 
-fn tool_descriptors(tools: &[Arc<dyn AgentTool>]) -> Vec<ToolDescriptor> {
-    tools
-        .iter()
-        .map(|tool| ToolDescriptor {
-            name: tool.name().to_owned(),
-            description: tool.description().to_owned(),
-            parameters: tool.input_schema(),
-        })
-        .collect()
-}
-
-/// Decodes top-level fields of `args` that Gemini projected from an open
-/// untyped object into a JSON-encoded object string (via
-/// `skald_spec::request::gemini_projected_open_object_fields`).
-///
-/// Leaves all other fields untouched and returns a parse error when a
-/// projected string does not decode to a JSON object.
-fn decode_gemini_projected_open_objects(
-    schema: &serde_json::Value,
-    mut args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let fields = skald_spec::request::gemini_projected_open_object_fields(schema);
-    if fields.is_empty() {
-        return Ok(args);
-    }
-    let Some(obj) = args.as_object_mut() else {
-        return Ok(args);
-    };
-    for field in fields {
-        if let Some(serde_json::Value::String(raw_json)) = obj.get(&field) {
-            let parsed: serde_json::Value = serde_json::from_str(raw_json).map_err(|error| {
-                format!("field `{field}` must be a valid JSON object string: {error}")
-            })?;
-            if !parsed.is_object() {
-                return Err(format!(
-                    "field `{field}` JSON string must decode to a JSON object"
-                ));
-            }
-            obj.insert(field, parsed);
-        }
-    }
-    Ok(args)
-}
-
-fn tool_calls_from_response(response: &skald_spec::ProviderResponse) -> Vec<ToolCall> {
-    response
-        .adapter()
-        .tool_calls()
-        .into_iter()
-        .map(|call| ToolCall {
-            id: call.id.into_owned(),
-            name: call.name.into_owned(),
-            args: serde_json::from_str(&call.arguments).map_err(|error| error.to_string()),
-        })
-        .collect()
-}
-
 fn replace_seed_user_turn(conversation: &mut Conversation, input: String) {
     if let Some(ConversationTurn::User { content }) = conversation
         .turns
@@ -1754,30 +1638,41 @@ fn response_finish_reason(response: &ProviderResponse) -> String {
     }
 }
 
-const REDACTED: &str = "<REDACTED>";
-const SENSITIVE_FIELDS: &[&str] = &["password", "api_key", "secret", "token", "authorization"];
-
-fn redact_tool_args(mut value: serde_json::Value) -> serde_json::Value {
-    redact_in_place(&mut value);
-    value
+/// The assistant text of `response`, empty when it has none.
+fn response_text(response: &ProviderResponse) -> String {
+    response
+        .adapter()
+        .text()
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
 }
 
-fn redact_in_place(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if SENSITIVE_FIELDS.contains(&key.to_lowercase().as_str()) {
-                    *val = serde_json::Value::String(REDACTED.to_owned());
-                } else {
-                    redact_in_place(val);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_in_place(item);
-            }
-        }
-        _ => {}
+/// The session turn recording the text of `response`, without any exchange.
+fn assistant_turn(response: &ProviderResponse) -> SessionTurn {
+    SessionTurn {
+        role: Role::Assistant,
+        content: response_text(response),
+        call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
+    }
+}
+
+/// The session turn that lets a later run continue from the compacted
+/// `conversation`.
+fn checkpoint_turn(method: CompactionMethod, conversation: &Conversation) -> SessionTurn {
+    SessionTurn {
+        role: Role::System,
+        content: String::new(),
+        call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: Some(SessionCompaction {
+            method,
+            turns: conversation.turns().to_vec(),
+        }),
     }
 }

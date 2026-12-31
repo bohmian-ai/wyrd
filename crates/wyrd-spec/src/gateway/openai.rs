@@ -13,6 +13,8 @@
 //! [`utoipa::ToSchema`] by converting its generated JSON Schema, so the
 //! published OpenAPI document shows the same concrete fields as the schema.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -610,8 +612,20 @@ pub(crate) mod openapi {
     /// Converts a schema object: a reference, a composite joined with its own
     /// constraints, or a plain schema.
     fn object(schema: &Map<String, Value>) -> RefOr<Schema> {
+        let constrained = ["type", "properties", "items", "enum", "const"]
+            .iter()
+            .any(|keyword| schema.contains_key(*keyword));
         if let Some(Value::String(reference)) = schema.get("$ref") {
-            return Ref::new(reference.clone()).into();
+            let reference = Ref::new(reference.clone());
+            // A tagged newtype variant declares its discriminator beside the reference.
+            return if constrained {
+                AllOfBuilder::new()
+                    .item(plain(schema, None))
+                    .item(reference)
+                    .into()
+            } else {
+                reference.into()
+            };
         }
         let description = schema
             .get("description")
@@ -645,9 +659,6 @@ pub(crate) mod openapi {
                     .into()
             })
         };
-        let constrained = ["type", "properties", "items", "enum", "const"]
-            .iter()
-            .any(|keyword| schema.contains_key(*keyword));
         match composite {
             Some(composite) if constrained => AllOfBuilder::new()
                 .item(plain(schema, None))
@@ -768,6 +779,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The published Responses tools keep each variant's `type`, including those
+    /// whose members come from a shared definition, so a reader can tell a
+    /// function from a namespace.
+    #[cfg(feature = "server")]
+    #[test]
+    fn openapi_keeps_the_discriminator_of_shared_tool_definitions() {
+        let (_, components) = openapi::component::<GatewayResponsesRequest>();
+        let published = |name: &str| {
+            let (_, schema) = components
+                .iter()
+                .find(|(component, _)| component == name)
+                .expect("published component");
+            serde_json::to_value(schema).expect("schema encodes")
+        };
+        let function = json!({
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {"type": {"type": "string", "enum": ["function"]}},
+                    "required": ["type"]
+                },
+                {"$ref": "#/components/schemas/OpenAiResponsesFunctionTool"}
+            ]
+        });
+
+        assert_eq!(
+            published("OpenAiResponsesNamespaceTool")["oneOf"][0]["allOf"],
+            function["allOf"]
+        );
+        assert_eq!(
+            published("OpenAiResponsesTool")["oneOf"][0]["allOf"],
+            function["allOf"]
+        );
+    }
 
     /// Every extensible envelope decodes and re-encodes a body with supported
     /// extension fields unchanged.

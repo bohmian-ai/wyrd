@@ -61,3 +61,12 @@ Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review`.
 - **All findings closed:** F1 (exact seeded value whole-line read check + complete carried summary in a single part), F2 (`binary()` requires exit 0 and exact first version token with 7-case self-check), trace-reader netlink/port-0/multi-URL updates (22 refusal fixtures), denied-only `play.googleapis.com` telemetry check, signed replay, cancellation EOF, and published Antigravity CLI 1.6.7 docs.
 - **Verified evidence:** `mise run test:gateway:coding-clients antigravity` and `claude` (both exit 0), `docs:check`, `py:lints`, `ruff check`, `ruff format --check --config line-length=100`, `lint:workspace:governance` (0 changed Rust files), `git diff --check`.
 - No open findings. Ready for PR and immediate merge.
+
+## TASK-011 · 2026-12-31 (Round 3 PASS)
+
+**PASS** at candidate `6a3dacfdd9a534f3546ccf87f9eab28ee4aece9d` (behavioral code `0b3819d24d`, doc fix `26f46697e0`, merged with `origin/main` `f737621c43` at `69a7e1b946`).
+Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review`.
+
+- **All findings closed:** F1 (structured `namespace` identity preserved through `skald-spec` -> `skald-agent` dispatch, whole-batch refusal before tool execution, dotted ordinary `crm.lookup` regression, `loop_runtime/tool_dispatch.rs` split clean), F2 (full `test:principals:integration` 184/184), F3 (Responses PyO3 views relocated into `sdks/wyrd-sdk-python/src/prompt/openai_responses.rs`), F4 (Rustdoc across `skald-spec`, `adapter.rs`, and `openai_responses.rs` including `PyOpenAiResponsesRequest.inner` and `compaction`), merge integration with TASK-001/TASK-012, PR #363 governance.
+- **Verified evidence:** `test:principals:integration` (184/184), `test:gateway:coding-clients` (`codex`, `claude`, `antigravity` all exit 0), `test_gateway_openai_client.py` (26/26), `dev:test` (`skald-spec` 120, `skald-providers` 70, `skald-agent` 20+146, `wyrd-gateway` 119, `wyrd-spec` 848, `vala-verify-agent` 58), `py:test:unit` (730), `lint:wyrd-sdk-python`, Clippy `-D warnings`, `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`, `py:lints`, `py:typecheck`, `docs:check`, `git diff --check`.
+- No open findings. Ready for PR and immediate merge.

@@ -43,6 +43,8 @@ NEW_ADAPTERS = ("deepseek", "grok", "mistral", "meta")
 """Built-in adapters whose credentials carry a ``builtin:`` identity."""
 
 INVALID = "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
+CLOSED_FIELDS = ("provider", "adapter", "deployments[1].adapter")
+"""Field a build that reads an adapter names when refusing it as a credential, a deployment, and both."""
 TENANT = "cutover"
 KEYS = {"openai/gpt-4o": "sk-openai", "own/deepseek-chat": "sk-own-deepseek"}
 """The supplier key of each model traffic calls. ``own`` is the tenant's own provider ``deepseek``."""
@@ -454,7 +456,11 @@ class Traffic:
 
 
 def stop(replicas: list[Replica], traffic: Traffic) -> None:
-    """Close traffic and stop every replica, letting the first finish a call it admitted before."""
+    """Close traffic, let the last open call finish, and only then stop every replica.
+
+    A stopping server cancels the gateway calls it still holds, so an operator who
+    skips the wait loses them.
+    """
     Supplier.arrived.clear()
     Supplier.release.clear()
     held: list[tuple[int, str]] = []
@@ -464,20 +470,19 @@ def stop(replicas: list[Replica], traffic: Traffic) -> None:
     caller.start()
     assert Supplier.arrived.wait(30), "the held call never reached the supplier"
     traffic.close()
-    replicas[0].process.send_signal(signal.SIGTERM)
-    time.sleep(1)
-    assert replicas[0].process.poll() is None, "the replica left an admitted call behind"
+    assert caller.is_alive(), "the held call ended before it was released"
     Supplier.release.set()
     caller.join(60)
-    assert held and held[0][0] == 200, f"the admitted call was lost: {held}"
-    exits = {replicas[0].name: replicas[0].process.wait(60)}
-    # One replica left is the state an upgrade must not start from.
-    refused(lambda: none_remain(replicas), "is still running")
-    for replica in replicas[1:]:
+    assert held and held[0][0] == 200, f"the last open call was lost: {held}"
+    note("drained", last_call=held[0][0])
+    exits = {}
+    for replica in replicas:
+        # One replica left is the state an upgrade must not start from.
+        refused(lambda: none_remain(replicas), "is still running")
         replica.process.send_signal(signal.SIGTERM)
         exits[replica.name] = replica.process.wait(60)
     assert set(exits.values()) == {0}, f"a replica did not stop cleanly: {exits}"
-    note("stopped", exits=exits, drained_call=held[0][0])
+    note("stopped", exits=exits)
     none_remain(replicas)
 
 
@@ -502,11 +507,15 @@ def inventory(replica: Replica, token: str) -> dict[str, Any]:
     return read
 
 
-def refuses(replica: Replica, token: str, adapter: str) -> list[str]:
-    """Submit ``adapter`` by every write route, requiring a refusal that stores nothing."""
+def refuses(replica: Replica, token: str, adapter: str) -> list[tuple[str, str | None]]:
+    """Submit ``adapter`` by every write route, requiring a refusal that stores nothing.
+
+    Returns each refusal's code and the field it names.
+    """
     before = inventory(replica, token)
     key = credential(f"new-{adapter}-key", f"builtin:{adapter}", "sk-new")
-    # The credential it names exists, so only the adapter can be at fault.
+    # No stored credential can match the adapter, so only the field the refusal
+    # names tells a closed adapter from a mismatched credential.
     target = deployment(f"new-{adapter}", adapter, "openai-key")
     ordinary = credential("beside-key", "openai", "sk-beside")
     writes = [
@@ -524,14 +533,15 @@ def refuses(replica: Replica, token: str, adapter: str) -> list[str]:
             },
         ),
     ]
-    codes = []
+    refusals = []
     for method, route, body in writes:
         status, text = replica.admin(token, route, method=method, body=body)
         assert 400 <= status < 500, f"{replica.name} accepted {adapter} at {route}: {status} {text}"
         assert "sk-" not in text, f"{replica.name} disclosed a supplier key"
-        codes.append(json.loads(text)["code"])
+        refusal = json.loads(text)
+        refusals.append((refusal["code"], (refusal.get("details") or {}).get("field")))
     assert inventory(replica, token) == before, f"refusing {adapter} changed the tenant"
-    return codes
+    return refusals
 
 
 def administer(
@@ -566,7 +576,8 @@ def administer(
         if adapter not in enabled
     }
     if reads:
-        assert all(set(codes) == {INVALID} for codes in refusals.values()), refusals
+        closed = [(INVALID, field) for field in CLOSED_FIELDS]
+        assert all(refusal == closed for refusal in refusals.values()), refusals
     read = [inventory(replica, token) for replica in replicas]
     assert read[0] == read[1], "the replicas read different configuration"
     stored = {

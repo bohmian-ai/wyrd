@@ -423,8 +423,9 @@ nor CI provisions Caddy, so run it after any ingress or streaming change.
 
 `mise run test:gateway:coding-clients claude` owns the stock coding-CLI proof.
 It needs the exact Claude Code version named in
-`scripts/server/test-coding-clients.py` on `PATH` and fails naming it otherwise,
-so no routine lane runs it. Against a controlled supplier it completes one
+`scripts/server/test-coding-clients.py` and Linux `strace` on `PATH`, and fails
+naming whichever is missing, so no routine lane runs it. It traces every process
+the client starts and fails on a connection to anything but Wyrd. Against a controlled supplier it completes one
 session with a client-initiated summary and interrupts another mid-stream. Run
 it after changing native Messages ingress or the Anthropic adapter.
 

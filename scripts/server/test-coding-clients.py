@@ -3,13 +3,16 @@
 Each unmodified binary runs in an empty profile holding only a Wyrd API key. A
 controlled supplier drives it through a local file read, the client's own context
 summary, a file copy and an answer, refusing any turn that lost what the last one
-carried. A second session is interrupted mid-stream. No supplier is contacted.
+carried. A second session is interrupted mid-stream. No supplier is contacted:
+every connection of each client's process tree is traced, and one that reaches
+anything but Wyrd fails the lane.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -119,10 +122,124 @@ def isolated(home: Path, seen: Observed) -> dict[str, str]:
     return {
         "PATH": os.environ["PATH"],
         "HOME": str(home),
-        "HTTP_PROXY": seen.url,
-        "HTTPS_PROXY": seen.url,
-        "NO_PROXY": "127.0.0.1",
+        **dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), seen.url),
+        **dict.fromkeys(("http_proxy", "https_proxy", "all_proxy"), seen.url),
+        **dict.fromkeys(("NO_PROXY", "no_proxy"), "127.0.0.1"),
     }
+
+
+ADDRESS = re.compile(
+    r"""sin6?_port=htons\((\d+)\).*?(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]+)\""""
+)
+"""Port and address of an IP destination as strace prints it."""
+
+
+@dataclass
+class Tracer:
+    """Every network destination of one process tree, whatever its proxy settings."""
+
+    pipe: Path
+    lines: list[str] = field(default_factory=list)
+    reader: threading.Thread = field(init=False)
+
+    def __post_init__(self) -> None:
+        os.mkfifo(self.pipe)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        with self.pipe.open() as trace:
+            self.lines.extend(trace)
+
+    def command(self, command: list[str]) -> list[str]:
+        """``command`` traced with all its descendants, still the caller's direct child."""
+        strace = shutil.which("strace")
+        if strace is None:
+            sys.exit(
+                "test:gateway:coding-clients requires strace on PATH to observe every connection"
+            )
+        calls = "trace=connect,sendto,sendmsg,sendmmsg,io_uring_setup"
+        return [strace, "-D", "-f", "-s", "0", "-e", calls, "-o", str(self.pipe), *command]
+
+    def destinations(self) -> set[str]:
+        """Every ``host:port`` the tree addressed, once all of its processes have exited.
+
+        Raises:
+            AssertionError: when a process outlives the client, the trace is cut
+                short, or it holds network use the trace cannot attribute.
+        """
+        self.reader.join(30)
+        assert not self.reader.is_alive(), "a process the client started is still running"
+        assert self.lines and "+++" in self.lines[-1], ("incomplete trace", self.lines[-3:])
+        reached = set()
+        for line in self.lines:
+            assert "io_uring_setup(" not in line, ("io_uring hides connections", line)
+            if "sa_family=AF_INET" in line:
+                found = ADDRESS.findall(line)
+                assert found, ("unreadable destination", line)
+                reached |= {f"{host}:{port}" for port, host in found}
+        return reached
+
+
+@contextmanager
+def tracer() -> Generator[Tracer]:
+    """A tracer for one client process tree."""
+    with tempfile.TemporaryDirectory() as root:
+        yield Tracer(Path(root, "trace"))
+
+
+def reached_only(trace: Tracer, url: str) -> None:
+    """Fail unless the traced tree connected to ``url`` and to nothing else.
+
+    Requiring ``url`` itself keeps a tracer that saw nothing from passing.
+    """
+    reached = trace.destinations()
+    assert reached == {urlsplit(url).netloc}, f"client connected to {sorted(reached)}, not {url}"
+
+
+BYPASS = """
+import socket, sys
+wyrd, other = map(int, sys.argv[1:])
+for port in (wyrd, other):
+    socket.create_connection(("127.0.0.1", port)).close()
+for family, host in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+    with socket.socket(family) as remote:
+        remote.setblocking(False)
+        remote.connect_ex((host, 443))
+"""
+"""Connections that ignore the proxy settings; the remote hosts are reserved for documentation."""
+
+
+def bypass_is_caught() -> None:
+    """Prove a helper process that ignores the proxy settings fails ``reached_only``."""
+
+    class Silent(BaseHTTPRequestHandler):
+        """A destination nothing needs to answer."""
+
+    with (
+        tempfile.TemporaryDirectory() as home,
+        serve(Silent) as wyrd,
+        serve(Silent) as other,
+        tracer() as trace,
+    ):
+        ports = [str(urlsplit(url).port) for url in (wyrd, other)]
+        helper = ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-c", BYPASS, *ports]
+        subprocess.run(
+            trace.command(helper), env=isolated(Path(home), Observed(wyrd)), check=True, timeout=60
+        )
+        reached = trace.destinations()
+        assert reached == {
+            urlsplit(wyrd).netloc,
+            urlsplit(other).netloc,
+            "192.0.2.1:443",
+            "2001:db8::1:443",
+        }, reached
+        try:
+            reached_only(trace, wyrd)
+        except AssertionError as caught:
+            print("Out-of-proxy connections are caught:", caught, flush=True)
+        else:
+            raise AssertionError("connections that bypass the proxy were not caught")
 
 
 def binary(name: str, version: str) -> str:
@@ -216,12 +333,16 @@ def cost(usage: dict[str, int]) -> Decimal:
 
 CLAUDE = "2.1.354"
 CLAUDE_MODEL: ModelRef = {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
-CLAUDE_REQUIRED_BETAS = {
+CLAUDE_VERSION_HEADER = "2023-06-01"
+CLAUDE_BETAS = {
     "claude-code-20250219",
     "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "thinking-token-count-2026-05-13",
     "effort-2025-11-24",
+    "thinking-display-updates-2026-08-18",
 }
-"""Betas every Claude Code request carries, whatever its body holds."""
+"""Betas every turn of a Claude Code session carries."""
 
 CLAUDE_TURNS: list[tuple[dict[str, int], dict[str, int]]] = [
     # A nearly full context makes the client summarize before its next turn.
@@ -292,13 +413,10 @@ class ClaudeSupplier:
         self.received.record(delivery)
         body = delivery.body
         assert delivery.path == "/v1/messages", delivery.path
-        assert delivery.headers.get("anthropic-version") == "2023-06-01", delivery.headers
-        required = set(CLAUDE_REQUIRED_BETAS)
-        if "context_management" in body:
-            required.add("context-management-2025-06-27")
-        if body.get("thinking", {}).get("display") == "updates":
-            required.add("thinking-display-updates-2026-08-18")
-        assert required <= betas(delivery), (required, betas(delivery))
+        assert delivery.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER, delivery.headers
+        assert betas(delivery) == CLAUDE_BETAS, betas(delivery) ^ CLAUDE_BETAS
+        assert "context_management" in body, sorted(body)
+        assert body["thinking"]["display"] == "updates", body["thinking"]
         assert body["model"] == CLAUDE_MODEL["model"], body["model"]
         assert body["stream"] is True
         assert '"cache_control"' in json.dumps(body), "no cache marker"
@@ -469,10 +587,15 @@ def claude_session(path: str) -> None:
             return {"type": "text", "text": done}
 
         supplier = ClaudeSupplier(turns=[read, summarize, copy, finish])
-        with claude_gateway(supplier) as (server, key), observer(server) as seen:
+        with (
+            claude_gateway(supplier) as (server, key),
+            observer(server) as seen,
+            tracer() as trace,
+        ):
             before = Gateway(client_of(server)).status()["recording"]
+            command = claude_command(path, "Copy input.txt to output.txt, then say you are done.")
             run = subprocess.run(
-                claude_command(path, "Copy input.txt to output.txt, then say you are done."),
+                trace.command(command),
                 cwd=project,
                 env=claude_env(home, seen, seen.url, key),
                 stdin=subprocess.DEVNULL,
@@ -496,12 +619,14 @@ def claude_session(path: str) -> None:
             assert_upstream_credentials(supplier.received, "x-api-key", PROVIDER_KEY, key)
 
             assert not seen.denied, seen.denied
+            reached_only(trace, seen.url)
             inference = [sent for sent in seen.requests if sent.path.startswith("/v1/messages")]
             assert len(inference) == len(received), [sent.path for sent in inference]
             for sent, arrived in zip(inference, received, strict=True):
                 assert sent.path == "/v1/messages?beta=true"
                 assert sent.body["model"] == "anthropic/claude-sonnet-4-6"
                 assert arrived.body == {**sent.body, "model": CLAUDE_MODEL["model"]}
+                assert sent.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER
                 assert betas(arrived) == betas(sent)
                 assert not [name for name in arrived.headers if name.startswith("x-claude-code")]
 
@@ -533,12 +658,13 @@ def claude_cancellation(path: str) -> None:
         tempfile.TemporaryDirectory() as home,
         claude_gateway(supplier) as (server, key),
         observer(server) as seen,
+        tracer() as trace,
     ):
         before = Gateway(client_of(server)).status()["recording"]
         # Straight to Wyrd, so the disconnect it sees is the client's own.
         env = claude_env(Path(home), seen, server.base_url, key)
         with subprocess.Popen(
-            claude_command(path, "Answer at length."),
+            trace.command(claude_command(path, "Answer at length.")),
             cwd=home,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -571,6 +697,7 @@ def claude_cancellation(path: str) -> None:
         assert not supplier.failures, supplier.failures
         assert len(supplier.received.deliveries) == 1, "the call was replayed"
         assert not seen.denied, seen.denied
+        reached_only(trace, server.base_url)
     print(
         "Interrupting Claude Code closed the upstream stream and settled once",
         flush=True,
@@ -591,5 +718,6 @@ if __name__ == "__main__":
     selected = sys.argv[1:]
     if not selected or not set(selected) <= CLIENTS.keys():
         sys.exit(f"usage: {sys.argv[0]} {{{','.join(CLIENTS)}}}...")
+    bypass_is_caught()
     for name in selected:
         CLIENTS[name]()

@@ -13,7 +13,6 @@ use skald_providers::{
 };
 use skald_spec::ProviderRequest;
 use wyrd_spec::gateway::GatewayOperation;
-use wyrd_spec::ids::ModelId;
 
 use super::stream::{Frames, MediaCapture, relay, relay_media};
 use super::{Answer, NativeBody, Prepared, Unmapped, complete, prepare, refusal};
@@ -26,7 +25,6 @@ use crate::protocols::openai::media::MediaRequest;
 use crate::protocols::openai::{ChatChunks, embeddings, route};
 use crate::protocols::{IngressDialect, Wire};
 use crate::providers::{BuiltinEndpoints, Connection, Destination, Provider};
-use crate::snapshot::PreparedDeployment;
 use skald_providers::EndpointPolicy;
 
 /// Provider dispatch through Skald provider clients under an endpoint policy.
@@ -67,16 +65,16 @@ impl HttpProviderDispatch {
         })
     }
 
-    /// Authenticates the shared transport with `credential` for one attempt on
-    /// `deployment` and `model`.
+    /// Authenticates the shared transport with the credential of `attempt` for
+    /// that attempt alone.
     ///
     /// No network client is built: the pooled connection client, retry policy,
     /// and parsed endpoint are the prepared ones every attempt reuses. The
     /// returned Skald client pairs them with its own copy of the credential
-    /// and serves only this attempt, so neither `self` nor `deployment` ever
+    /// and serves only this attempt, so neither `self` nor the deployment ever
     /// holds one.
     ///
-    /// The engine resolved `credential` before dispatch and keeps it until the
+    /// The engine resolved the credential before dispatch and keeps it until the
     /// attempt ends. The endpoint policy is applied on every call, before the
     /// plaintext is exposed to build the client. An unusable endpoint is
     /// therefore refused after resolution, but its client never receives the
@@ -88,13 +86,8 @@ impl HttpProviderDispatch {
     /// Whether the credential is a valid header value is not checked here:
     /// Skald checks it while building the request headers and fails the
     /// exchange before sending.
-    fn client(
-        &self,
-        deployment: &PreparedDeployment,
-        model: &ModelId,
-        credential: Option<&ProviderSecret>,
-    ) -> Option<Client> {
-        let provider = deployment.provider();
+    fn client(&self, attempt: &ProviderAttempt<'_>) -> Option<Client> {
+        let provider = attempt.deployment.provider();
         let base = match provider.destination(&self.endpoints)? {
             Destination::Configured(url) if !self.policy.admits(url) => return None,
             Destination::Configured(url) => Some(url.as_str().trim_end_matches('/')),
@@ -102,10 +95,11 @@ impl HttpProviderDispatch {
         };
         let connection = Connection {
             base,
-            credential,
-            model: model.as_str(),
+            credential: attempt.credential,
+            model: attempt.model.as_str(),
             transport: &self.transport,
             retry: &self.retry,
+            betas: attempt.ingress.betas(),
         };
         Some(match provider {
             Provider::OpenAi(provider) => Client::OpenAi(provider.client(&connection)?),
@@ -629,7 +623,7 @@ impl HttpProviderDispatch {
                 return failed(FailureClass::Rejected);
             }
         };
-        let Some(client) = self.client(deployment, attempt.model, attempt.credential) else {
+        let Some(client) = self.client(&attempt) else {
             tracing::warn!(
                 deployment = deployment.name.as_str(),
                 "gateway deployment endpoint, authentication, or credential is not usable"

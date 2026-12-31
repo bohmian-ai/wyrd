@@ -508,7 +508,7 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, CaptureDrop> {
 fn ingress_dialect(ingress: IngressDialect, operation: GatewayOperation) -> String {
     match ingress {
         IngressDialect::OpenAi => format!("openai_{}", operation_name(operation)),
-        IngressDialect::AnthropicMessages => "anthropic_messages".to_owned(),
+        IngressDialect::AnthropicMessages(_) => "anthropic_messages".to_owned(),
         IngressDialect::GeminiGenerateContent => "gemini_generate_content".to_owned(),
         IngressDialect::VertexGenerateContent => "vertex_generate_content".to_owned(),
         IngressDialect::Jev => "jev_systemone".to_owned(),

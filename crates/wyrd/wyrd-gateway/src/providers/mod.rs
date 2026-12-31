@@ -25,6 +25,7 @@ use url::Url;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderDeployment};
 
 use crate::credential::ProviderSecret;
+use crate::protocols::anthropic::AnthropicBetas;
 use crate::protocols::{IngressDialect, Wire};
 
 use anthropic::Anthropic;
@@ -115,6 +116,9 @@ pub(crate) struct Connection<'a> {
     pub(crate) transport: &'a HttpTransport,
     /// Retry policy of the client.
     pub(crate) retry: &'a RetryPolicy,
+    /// Beta capabilities a native Messages call enables; only Anthropic reads
+    /// them.
+    pub(crate) betas: AnthropicBetas,
 }
 
 impl<'a> Connection<'a> {
@@ -249,6 +253,7 @@ mod tests {
             model: "m",
             transport: &transport,
             retry: &retry,
+            betas: AnthropicBetas::default(),
         };
         for (adapter, accepted) in [
             (json!("openai"), [false, true, false, false]),

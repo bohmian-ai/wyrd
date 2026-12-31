@@ -7,7 +7,6 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use reqwest::header::HeaderName;
 use secrecy::SecretString;
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -15,7 +14,7 @@ use url::Url;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::gateway::{
     ExternalSecretReference, GatewayCapturePolicy, GatewayFallbackPolicy, GatewayGovernancePolicy,
-    ProviderAdapter, ProviderAuth, ProviderCredentialState, ProviderDeployment,
+    ProviderCredentialState, ProviderDeployment,
 };
 use wyrd_spec::ids::{
     CredentialBindingName, ProviderCredentialName, ProviderDeploymentName, ProviderId,
@@ -23,6 +22,7 @@ use wyrd_spec::ids::{
 };
 use wyrd_spec::security::SecretRef;
 
+use crate::providers::Provider;
 use crate::{CredentialError, PriceCatalog};
 
 /// Complete gateway configuration of one tenant at call admission.
@@ -65,12 +65,14 @@ impl GatewayTenantSnapshot {
     }
 }
 
-/// One deployment with the endpoint configuration every attempt on it reuses.
+/// One deployment bound to its supplier, with the endpoint configuration every
+/// attempt on it reuses.
 ///
-/// Decoding a tenant snapshot prepares each deployment once: a compatible base
-/// URL is parsed and a custom key header name is checked there, not per
-/// attempt. Clones share that one preparation, so a call keeps the destination
-/// it was admitted with after a newer snapshot replaces it.
+/// Decoding a tenant snapshot prepares each deployment once: its [`Provider`]
+/// is selected, a compatible base URL parsed, and a custom key header name
+/// checked there, not per attempt. Clones share that one preparation, so a
+/// call keeps the destination it was admitted with after a newer snapshot
+/// replaces it.
 ///
 /// It holds no secret, only the credential's name. The secret is resolved per
 /// attempt from the snapshot's credentials, so rotating an external value
@@ -85,23 +87,35 @@ pub struct PreparedDeployment(Arc<Prepared>);
 struct Prepared {
     /// The deployment as the tenant configured it.
     deployment: ProviderDeployment,
-    /// Parsed base URL of an `OpenAiCompatible` deployment.
-    endpoint: Option<Url>,
-    /// Header name of an `ApiKeyHeader` deployment.
-    key_header: Option<HeaderName>,
+    /// The supplier serving it.
+    provider: Provider,
 }
 
 impl PreparedDeployment {
+    /// The supplier this deployment is bound to.
+    pub(crate) fn provider(&self) -> &Provider {
+        &self.0.provider
+    }
+
+    /// Provider name of the deployment's adapter as it appears on the wire and
+    /// in telemetry, never the operator-chosen deployment name.
+    pub(crate) fn provider_name(&self) -> &'static str {
+        self.adapter
+            .builtin_provider()
+            .unwrap_or("openai_compatible")
+    }
+
     /// The parsed base URL of an `OpenAiCompatible` deployment; `None` for a
     /// built-in adapter.
     pub(crate) fn endpoint(&self) -> Option<&Url> {
-        self.0.endpoint.as_ref()
-    }
-
-    /// The header an `ApiKeyHeader` deployment authenticates with; `None` for
-    /// other authentication.
-    pub(crate) fn key_header(&self) -> Option<&HeaderName> {
-        self.0.key_header.as_ref()
+        match self.provider() {
+            Provider::Compatible(provider) => provider.endpoint(),
+            Provider::OpenAi(_)
+            | Provider::Anthropic(_)
+            | Provider::Gemini(_)
+            | Provider::Vertex(_)
+            | Provider::Jev(_) => None,
+        }
     }
 }
 
@@ -112,24 +126,10 @@ impl From<ProviderDeployment> for PreparedDeployment {
     /// conversion runs. Should a validated value still not convert, it is kept
     /// absent and dispatch refuses the attempts that need it.
     fn from(deployment: ProviderDeployment) -> Self {
-        let endpoint = match &deployment.adapter {
-            ProviderAdapter::OpenAiCompatible { base_url } => Url::parse(base_url.as_str()).ok(),
-            ProviderAdapter::OpenAi
-            | ProviderAdapter::Anthropic
-            | ProviderAdapter::Gemini
-            | ProviderAdapter::Vertex { .. }
-            | ProviderAdapter::Jev => None,
-        };
-        let key_header = match &deployment.auth {
-            ProviderAuth::ApiKeyHeader { header, .. } => {
-                HeaderName::from_bytes(header.as_str().as_bytes()).ok()
-            }
-            ProviderAuth::None | ProviderAuth::Bearer { .. } => None,
-        };
+        let provider = Provider::from(&deployment);
         Self(Arc::new(Prepared {
             deployment,
-            endpoint,
-            key_header,
+            provider,
         }))
     }
 }

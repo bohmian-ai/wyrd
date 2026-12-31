@@ -2,22 +2,18 @@
 //!
 //! Every provider exchange goes through a Skald provider client, which owns
 //! provider URLs, authentication headers, the HTTP exchange, bounded reads,
-//! and wire decoding. This module authenticates the client of a deployment,
-//! screens tenant-supplied base URLs, and maps the outcome to attempt
-//! evidence.
+//! and wire decoding. The deployment's provider binding chooses the endpoint,
+//! authentication, and protocol; this module screens the endpoint, wires those
+//! choices to one client, and maps the outcome to attempt evidence.
 
 use serde_json::value::RawValue;
-use skald_providers::auth::{
-    AnthropicAuth, GoogleApiKeyAuth, GoogleOAuth, JevAuth, OpenAiAuth, VertexAuth,
-};
 use skald_providers::{
     AnthropicClient, GoogleClient, HttpTransport, JevClient, MediaAnswer, OpenAiClient,
     OpenAiMediaRoute, OpenAiRoute, ProviderByteStream, ProviderError, ProviderResult, RetryPolicy,
     VertexClient,
 };
 use skald_spec::ProviderRequest;
-use url::Url;
-use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderAuth};
+use wyrd_spec::gateway::GatewayOperation;
 use wyrd_spec::ids::ModelId;
 
 use super::stream::{ChatChunks, Frames, MediaCapture, relay, relay_media};
@@ -29,31 +25,9 @@ use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
+use crate::providers::{BuiltinEndpoints, Connection, Destination, Provider};
 use crate::snapshot::PreparedDeployment;
 use skald_providers::EndpointPolicy;
-
-/// Base URL overrides of the built-in adapters.
-///
-/// `None` keeps the Skald client's provider endpoint, which production uses;
-/// tests and local development point the built-ins at local provider
-/// fixtures, the latter through the server's non-production
-/// `[gateway.endpoints]` configuration. OpenAI-compatible deployments always
-/// use their own declared base URL.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BuiltinEndpoints {
-    /// `OpenAI` API base, including its `/v1` segment.
-    pub openai: Option<Url>,
-    /// Anthropic API base.
-    pub anthropic: Option<Url>,
-    /// Gemini API base.
-    pub gemini: Option<Url>,
-    /// Vertex AI base; `None` selects the regional endpoint of each
-    /// deployment's location.
-    pub vertex: Option<Url>,
-    /// TypeSafe API base, without the `/v1` segment.
-    pub jev: Option<Url>,
-}
 
 /// Provider dispatch through Skald provider clients under an endpoint policy.
 ///
@@ -108,115 +82,39 @@ impl HttpProviderDispatch {
     /// therefore refused after resolution, but its client never receives the
     /// credential.
     ///
-    /// `OpenAI` takes bearer authentication; compatible endpoints take any
-    /// style; Anthropic takes its `x-api-key` header; Gemini its
-    /// `x-goog-api-key` header; Vertex a bearer access token; Jev a bearer API
-    /// key. Returns `None`
-    /// for any other combination, a base URL the policy does not admit, or a
-    /// missing credential. Whether the credential is a valid header value is
-    /// not checked here: Skald checks it while building the request headers
-    /// and fails the exchange before sending.
+    /// The deployment's provider binding owns the destination and the accepted
+    /// authentication. Returns `None` for authentication the provider does not
+    /// accept, a base URL the policy does not admit, or a missing credential.
+    /// Whether the credential is a valid header value is not checked here:
+    /// Skald checks it while building the request headers and fails the
+    /// exchange before sending.
     fn client(
         &self,
         deployment: &PreparedDeployment,
         model: &ModelId,
         credential: Option<&ProviderSecret>,
     ) -> Option<Client> {
-        let base = match &deployment.adapter {
-            ProviderAdapter::OpenAi => self.endpoints.openai.as_ref(),
-            ProviderAdapter::Anthropic => self.endpoints.anthropic.as_ref(),
-            ProviderAdapter::Gemini => self.endpoints.gemini.as_ref(),
-            ProviderAdapter::Vertex { .. } => self.endpoints.vertex.as_ref(),
-            ProviderAdapter::Jev => self.endpoints.jev.as_ref(),
-            ProviderAdapter::OpenAiCompatible { .. } => Some(deployment.endpoint()?),
+        let provider = deployment.provider();
+        let base = match provider.destination(&self.endpoints)? {
+            Destination::Configured(url) if !self.policy.admits(url) => return None,
+            Destination::Configured(url) => Some(url.as_str().trim_end_matches('/')),
+            Destination::Public => None,
         };
-        let base = match base {
-            Some(url) if !self.policy.admits(url) => return None,
-            base => base.map(|url| url.as_str().trim_end_matches('/')),
+        let connection = Connection {
+            base,
+            credential,
+            model: model.as_str(),
+            transport: &self.transport,
+            retry: &self.retry,
         };
-        let key = || credential.map(ProviderSecret::expose);
-        let model = model.as_str();
-        let openai = |auth: OpenAiAuth| {
-            let auth = match base {
-                Some(base) => auth.with_base_url(base),
-                None => auth,
-            };
-            Client::OpenAi(OpenAiClient::with_transport(
-                auth,
-                self.transport.clone(),
-                self.retry.clone(),
-            ))
-        };
-        let client = match (&deployment.adapter, &deployment.auth) {
-            (
-                ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. },
-                ProviderAuth::Bearer { .. },
-            ) => openai(OpenAiAuth::new(key()?)),
-            (ProviderAdapter::OpenAiCompatible { .. }, ProviderAuth::None) => {
-                openai(OpenAiAuth::unauthenticated())
-            }
-            (ProviderAdapter::OpenAiCompatible { .. }, ProviderAuth::ApiKeyHeader { .. }) => {
-                let name = deployment.key_header()?.clone();
-                openai(OpenAiAuth::with_key_header(name, key()?))
-            }
-            (ProviderAdapter::Anthropic, ProviderAuth::ApiKeyHeader { header, .. })
-                if header.as_str() == "x-api-key" =>
-            {
-                let auth = AnthropicAuth::new(key()?);
-                let auth = match base {
-                    Some(base) => auth.with_base_url(base),
-                    None => auth,
-                };
-                Client::Anthropic(AnthropicClient::with_transport(
-                    auth,
-                    self.transport.clone(),
-                    self.retry.clone(),
-                ))
-            }
-            (ProviderAdapter::Gemini, ProviderAuth::ApiKeyHeader { header, .. })
-                if header.as_str() == "x-goog-api-key" =>
-            {
-                let auth = GoogleApiKeyAuth::new(key()?);
-                let auth = match base {
-                    Some(base) => auth.with_base_url(base),
-                    None => auth,
-                };
-                Client::Google(GoogleClient::with_transport(
-                    auth,
-                    model,
-                    self.transport.clone(),
-                    self.retry.clone(),
-                ))
-            }
-            (ProviderAdapter::Vertex { project, location }, ProviderAuth::Bearer { .. }) => {
-                let oauth = GoogleOAuth::from_access_token(key()?).ok()?;
-                let auth = VertexAuth::new(project.as_str(), location.as_str(), oauth);
-                let auth = match base {
-                    Some(base) => auth.with_base_url(base),
-                    None => auth,
-                };
-                Client::Vertex(VertexClient::with_transport(
-                    auth,
-                    model,
-                    self.transport.clone(),
-                    self.retry.clone(),
-                ))
-            }
-            (ProviderAdapter::Jev, ProviderAuth::Bearer { .. }) => {
-                let auth = JevAuth::new(key()?);
-                let auth = match base {
-                    Some(base) => auth.with_base_url(base),
-                    None => auth,
-                };
-                Client::Jev(JevClient::with_transport(
-                    auth,
-                    self.transport.clone(),
-                    self.retry.clone(),
-                ))
-            }
-            _ => return None,
-        };
-        Some(client)
+        Some(match provider {
+            Provider::OpenAi(provider) => Client::OpenAi(provider.client(&connection)?),
+            Provider::Anthropic(provider) => Client::Anthropic(provider.client(&connection)?),
+            Provider::Gemini(provider) => Client::Google(provider.client(&connection)?),
+            Provider::Vertex(provider) => Client::Vertex(provider.client(&connection)?),
+            Provider::Jev(provider) => Client::Jev(provider.client(&connection)?),
+            Provider::Compatible(provider) => Client::OpenAi(provider.client(&connection)?),
+        })
     }
 }
 
@@ -348,7 +246,8 @@ impl Client {
         }
     }
 
-    /// Sends `prepared` for `operation`.
+    /// Sends `prepared` for `operation` in the `wire` protocol the provider
+    /// binding selected.
     ///
     /// Native bodies go to the client's raw route and come back as
     /// [`Answer::Native`] text, unchanged and not yet validated; translated
@@ -361,6 +260,7 @@ impl Client {
     /// carry, which preparation rules out.
     async fn send(
         self,
+        wire: Wire,
         operation: GatewayOperation,
         prepared: Prepared<'_>,
     ) -> ProviderResult<Answer> {
@@ -375,9 +275,7 @@ impl Client {
             (Self::Anthropic(client), Prepared::Native(body)) => {
                 Answer::Native(client.send_raw_text(raw(&body)?).await?)
             }
-            (Self::Google(client), Prepared::Native(body))
-                if operation == GatewayOperation::Decisions =>
-            {
+            (Self::Google(client), Prepared::Native(body)) if wire == Wire::GoogleDecisions => {
                 Answer::Native(client.send_decisions_text(raw(&body)?).await?)
             }
             (Self::Google(client), Prepared::Native(body)) => {
@@ -732,7 +630,7 @@ impl HttpProviderDispatch {
         // pass-through; on its native route it answers in its own dialect.
         let translated =
             !matches!(prepared, Prepared::Native(_)) && attempt.ingress == IngressDialect::OpenAi;
-        let wire = Wire::of(&deployment.adapter, attempt.operation);
+        let wire = deployment.provider().protocol(attempt.operation);
         let id = format!("chatcmpl-{}", attempt.call_id.as_uuid().simple());
         let model = attempt.model.as_str();
         if attempt.stream {
@@ -766,7 +664,7 @@ impl HttpProviderDispatch {
                 }
                 Err(error) => Err(error),
             },
-            None => client.send(attempt.operation, prepared).await,
+            None => client.send(wire, attempt.operation, prepared).await,
         };
         let response = match response {
             Ok(response) => response,

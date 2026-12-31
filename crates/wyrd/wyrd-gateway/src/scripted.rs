@@ -15,10 +15,11 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use wyrd_runtime::resources::WorkContext;
 
-use crate::adapter::{BuiltinEndpoints, HttpProviderDispatch};
+use crate::adapter::HttpProviderDispatch;
 use crate::credential::{CredentialResolver, ProviderSecret};
 use crate::engine::{AttemptResult, GatewayEngine, ProviderAttempt};
 use crate::health::DeploymentHealth;
+use crate::providers::BuiltinEndpoints;
 
 /// Action of one scripted provider attempt.
 #[derive(Debug)]

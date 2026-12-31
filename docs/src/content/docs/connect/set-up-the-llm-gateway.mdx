@@ -110,6 +110,54 @@ Repeat steps 1 and 2 with that provider's key and authentication:
 | Anthropic | `anthropic` | `{"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}}` |
 | Gemini | `gemini` | `{"api_key_header": {"header": "x-goog-api-key", "credential": "gemini-key"}}` |
 
+## Find a model for your request
+
+Ask the server which models you may call and which request features work together on each one:
+
+```python title="models.py"
+import httpx
+from wyrd import WyrdClient
+
+wyrd = WyrdClient()
+page = httpx.get(
+    f"{wyrd.server_url}/v1/gateway/capabilities",
+    headers={"X-Wyrd-Access-Token": f"Bearer {wyrd.access_token()}"},
+    params={"model": "openai/gpt-4o"},
+).raise_for_status().json()
+
+for item in page["items"]:
+    for entry in item["operations"]:
+        print(item["address"], entry["dialect"], entry["operation"])
+        print("  verified:", [v["features"] for v in entry["verified"]])
+        print("  refused:", [r["features"] for r in entry["refused"]])
+```
+
+Pass an item's `address` as the `model` of your request. Then check every feature you need against that model's lists:
+
+- One entry in `verified` contains all of them: the combination was tested end to end.
+- An entry in `refused` contains only features you need: Wyrd refuses the request, and `reason` says why.
+- Neither: the combination is unknown. Try it before you depend on it.
+
+Any value that is `null` is unknown too. `payer` is `workspace` because the supplier bills the key you stored. `rates` says how much is known about the price:
+
+| `basis` | Meaning |
+| --- | --- |
+| `reference_estimate` | Public list prices from the dated catalog in `revision` and `as_of`, not what you are charged |
+| `workspace_private` | An administrator recorded your own price; reading it needs the `gateway:read` permission |
+| `unknown` | Wyrd knows no price |
+
+Three query options narrow the list. Each is optional:
+
+| Option | Use |
+| --- | --- |
+| `model` | One exact `<deployment>/<model>` address |
+| `limit` | Models per page, 1 to 100; 50 by default |
+| `cursor` | The previous page's `next_cursor`; a page without one is the last |
+
+Without `model`, the list holds only models a deployment names in its `models`. A deployment without that list accepts any model, so ask for the exact address. An empty page means you may not call the model or it isn't configured.
+
+This route takes a Wyrd access token, not an API key. A malformed option gets `WYRD_GATEWAY_400_INVALID_REQUEST`, a missing token `WYRD_AUTH_401_UNAUTHENTICATED`, and an API key sent as the token `WYRD_AUTH_400_BAD_TOKEN_FORMAT`. `WYRD_SERVER_503_SERVICE_UNAVAILABLE` means the server is stopping or can't read its configuration, so retry. The [API reference](/api/openapi/) lists every field.
+
 ## Use Claude Code
 
 Add an `anthropic` deployment from the table above, then point Claude Code at your server with a Wyrd API key. Claude Code never holds the Anthropic key:

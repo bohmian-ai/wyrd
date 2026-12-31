@@ -414,12 +414,10 @@ async fn refused(body: &Value) -> String {
     .field
 }
 
-/// Stored state, background work, provider tools and anything Messages cannot
-/// say never reach the provider, and each refusal names its member.
+/// Stored state, background work, provider tools and settings Messages cannot
+/// express never reach the provider, and each refusal names its member.
 #[tokio::test]
-async fn what_messages_cannot_say_is_refused_by_name() {
-    let item = |item: Value| json!({"input": [{"role": "user", "content": "hi"}, item]});
-    let part = |part: Value| item(json!({"role": "user", "content": [part]}));
+async fn state_and_settings_messages_lacks_are_refused_by_name() {
     let function = |extra: Value| {
         let mut tool = json!({"type": "function", "name": "w", "strict": false});
         tool.as_object_mut()
@@ -427,8 +425,6 @@ async fn what_messages_cannot_say_is_refused_by_name() {
             .extend(extra.as_object().expect("object").clone());
         json!({"tools": [tool]})
     };
-    let answered =
-        json!([{"type": "output_text", "text": "a", "annotations": [{"type": "url_citation"}]}]);
     for (extra, field) in [
         (json!({"store": null}), "store"),
         (json!({"store": true}), "store"),
@@ -474,6 +470,35 @@ async fn what_messages_cannot_say_is_refused_by_name() {
             json!({"tool_choice": {"type": "web_search_preview"}}),
             "tool_choice",
         ),
+    ] {
+        assert_eq!(refused(&turn(&extra)).await, field, "{extra}");
+    }
+    let unverified = deployment(
+        "anthropic/claude-sonnet-5",
+        json!("anthropic"),
+        json!("none"),
+    );
+    let error = prepare(
+        IngressDialect::OpenAi,
+        GatewayOperation::Responses,
+        false,
+        &turn(&json!({})),
+        &unverified,
+        None,
+    )
+    .expect_err("an unreviewed model translates no Responses");
+    assert_eq!(error.field, "model");
+}
+
+/// Input items, roles and parts without a Messages equivalent never reach the
+/// provider, and each refusal names its place in the conversation.
+#[tokio::test]
+async fn items_messages_cannot_hold_are_refused_by_place() {
+    let item = |item: Value| json!({"input": [{"role": "user", "content": "hi"}, item]});
+    let part = |part: Value| item(json!({"role": "user", "content": [part]}));
+    let answered =
+        json!([{"type": "output_text", "text": "a", "annotations": [{"type": "url_citation"}]}]);
+    for (extra, field) in [
         (json!({"input": ""}), "input"),
         (json!({"input": []}), "input"),
         (
@@ -523,21 +548,6 @@ async fn what_messages_cannot_say_is_refused_by_name() {
     ] {
         assert_eq!(refused(&turn(&extra)).await, field, "{extra}");
     }
-    let unverified = deployment(
-        "anthropic/claude-sonnet-5",
-        json!("anthropic"),
-        json!("none"),
-    );
-    let error = prepare(
-        IngressDialect::OpenAi,
-        GatewayOperation::Responses,
-        false,
-        &turn(&json!({})),
-        &unverified,
-        None,
-    )
-    .expect_err("an unreviewed model translates no Responses");
-    assert_eq!(error.field, "model");
 }
 
 /// Calls and results that do not pair up under one call identifier are refused

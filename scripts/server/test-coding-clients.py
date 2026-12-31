@@ -20,14 +20,14 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -43,7 +43,13 @@ from tests.integration.gateway.support import (
     subject,
 )
 from tests.integration.support import client_of
-from tests.upstream import Delivery, Receiver
+from tests.upstream import (
+    Delivery,
+    Receiver,
+    responses_answer,
+    responses_events,
+    responses_message,
+)
 
 RATES = {
     "input_tokens": "3",
@@ -472,10 +478,241 @@ def cost(usage: dict[str, int]) -> Decimal:
     return sum((Decimal(RATES[name]) * count for name, count in billed.items()), Decimal(0)) / 10**6
 
 
-# Claude Code
+Turn = Callable[[dict[str, Any]], dict[str, Any]]
+"""Checks one request body and returns what the supplier answers it with."""
 
-CLAUDE = "2.1.354"
-CLAUDE_MODEL: ModelRef = {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
+UNFINISHED = "This answer never finishes."
+
+
+@dataclass
+class Client:
+    """One pinned CLI together with the controlled supplier its session reaches.
+
+    ``turns`` answers each request in order; a failed expectation is kept in
+    ``failures`` and refused, so a client retry can never hide it.
+    """
+
+    NAME: ClassVar[str]
+    """The CLI's command, and its key on this script's command line."""
+    TITLE: ClassVar[str]
+    VERSION: ClassVar[str]
+    PROVIDER: ClassVar[Literal["openai", "anthropic"]]
+    MODEL: ClassVar[str]
+    """The supplier's own model ID; the client selects ``PROVIDER/MODEL``."""
+    PATH: ClassVar[str]
+    """Path of every inference request at the supplier."""
+    INGRESS_PATH: ClassVar[str]
+    """Path of every inference request the client sends."""
+    DIALECT: ClassVar[str]
+    CREDENTIAL: ClassVar[tuple[str, str]]
+    """Header and value holding the supplier credential."""
+    PRIVATE_HEADERS: ClassVar[str]
+    """Prefix of the client's own headers, which must stop at Wyrd."""
+    USAGE: ClassVar[list[tuple[dict[str, Any], dict[str, int]]]]
+    """Each turn's reported usage and its normalized form."""
+
+    turns: list[Turn] = field(default_factory=list)
+    received: Receiver = field(default_factory=lambda: Receiver(""))
+    failures: list[str] = field(default_factory=list)
+    streaming: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+
+    def check(self, delivery: Delivery) -> None:
+        """Fail unless ``delivery`` holds what every request of this client must."""
+        raise NotImplementedError
+
+    def events(self, index: int, content: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
+        """The events streaming ``content`` as turn ``index``, ending in ``None`` to stay open."""
+        raise NotImplementedError
+
+    def command(self, path: str, prompt: str) -> list[str]:
+        """A headless run that may read files and copy the input."""
+        raise NotImplementedError
+
+    def env(self, home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
+        """An isolated profile calling Wyrd at ``url``, and no one else, with ``key``."""
+        raise NotImplementedError
+
+    def script(self, project: Path, secret: str, marker: str, done: str) -> list[Turn]:
+        """The turns that read ``secret``, summarize as ``marker``, copy the file and say ``done``."""
+        raise NotImplementedError
+
+    def unfinished(self) -> dict[str, Any]:
+        """The content of an answer whose stream stays open."""
+        raise NotImplementedError
+
+    def answered(self, stdout: str) -> str | None:
+        """The final answer ``stdout`` reports, or ``None`` when it reports an error."""
+        raise NotImplementedError
+
+    def relayed(self, sent: Delivery, arrived: Delivery) -> None:
+        """Fail unless what is particular to this client in ``sent`` survived in ``arrived``."""
+
+    def answer(self, delivery: Delivery) -> Iterator[dict[str, Any] | None]:
+        """The events answering ``delivery``."""
+        index = len(self.received.deliveries)
+        self.received.record(delivery)
+        assert delivery.path == self.PATH, delivery.path
+        assert delivery.body["model"] == self.MODEL, delivery.body["model"]
+        assert delivery.body["stream"] is True
+        self.check(delivery)
+        assert index < len(self.turns), f"unexpected request {index + 1}"
+        return self.events(index, self.turns[index](delivery.body))
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        """The HTTP handler serving this session."""
+        client = self
+
+        class Supplier(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                try:
+                    events = client.answer(Delivery(self.path, headers, body))
+                except (AssertionError, KeyError) as error:
+                    client.failures.append(repr(error))
+                    self.send_error(400)
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                for event in events:
+                    if event is None:
+                        client.streaming.set()
+                        self.connection.settimeout(60)
+                        if self.connection.recv(1) == b"":
+                            client.closed.set()
+                        return
+                    frame = f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                    self.wfile.write(frame.encode())
+                    self.wfile.flush()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        return Supplier
+
+    @contextmanager
+    def gateway(self) -> Generator[tuple[WyrdTestServer, str]]:
+        """A server whose deployment reaches this supplier, and a workload's Wyrd key."""
+        os.environ["WYRD_TEST_GATEWAY_PROVIDER_KEY"] = PROVIDER_KEY
+        with (
+            serve(self.handler()) as url,
+            WyrdTestServer(provider_base_url=url, mutate_env=False) as server,
+        ):
+            deploy(server, self.PROVIDER)
+            govern(server, {"deployment": self.PROVIDER, "model": self.MODEL})
+            yield server, server.bootstrap_service(["workload"], name=f"{self.NAME}-cli")
+
+
+def session(kind: type[Client], path: str) -> None:
+    """Read a secret, summarize, copy the file and answer, with every call accounted."""
+    secret, marker, done = (f"{name}-{uuid4().hex}" for name in ("value", "summary", "done"))
+    with tempfile.TemporaryDirectory() as root:
+        home, project = Path(root, "home"), Path(root, "project")
+        home.mkdir()
+        project.mkdir()
+        (project / "input.txt").write_text(secret)
+        client = kind()
+        client.turns = client.script(project, secret, marker, done)
+        with client.gateway() as (server, key), observer(server) as seen, tracer() as trace:
+            before = Gateway(client_of(server)).status()["recording"]
+            command = client.command(path, "Copy input.txt to output.txt, then say you are done.")
+            run = subprocess.run(
+                trace.command(command),
+                cwd=project,
+                env=client.env(home, seen, seen.url, key),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            output = (run.stdout[-4000:], run.stderr[-2000:])
+            assert not client.failures, (client.failures, output)
+            assert (run.returncode, client.answered(run.stdout)) == (0, done), output
+            assert (project / "output.txt").read_text() == secret
+            received = client.received.deliveries
+            assert len(received) == len(client.USAGE), len(received)
+            assert_upstream_credentials(client.received, *client.CREDENTIAL, key)
+
+            assert not seen.denied, seen.denied
+            reached_only(trace, seen.url)
+            inference = [sent for sent in seen.requests if sent.path.startswith(client.PATH)]
+            assert len(inference) == len(received), [sent.path for sent in inference]
+            for sent, arrived in zip(inference, received, strict=True):
+                assert sent.path == client.INGRESS_PATH
+                assert sent.body["model"] == f"{client.PROVIDER}/{client.MODEL}"
+                assert arrived.body == {**sent.body, "model": client.MODEL}
+                private = [n for n in arrived.headers if n.startswith(client.PRIVATE_HEADERS)]
+                assert not private, private
+                client.relayed(sent, arrived)
+
+            rows = settled(server, key, len(client.USAGE))
+            for row, (_, usage) in zip(rows, client.USAGE, strict=True):
+                assert (row["deployment"], row["model"]) == (client.PROVIDER, client.MODEL), row
+                assert row["ingress_dialect"] == client.DIALECT, row
+                assert (row["outcome"], row["attempt_count"]) == ("succeeded", 1), row
+                assert {u["dimension"]: int(u["quantity"]) for u in row["usage"]} == usage, row
+                assert Decimal(row["cost"]) == cost(usage), row
+            assert quota(server, "spend") == sum(cost(usage) for _, usage in client.USAGE)
+            assert quota(server, "concurrent_calls") == 0
+            after = Gateway(client_of(server)).status()["recording"]
+            assert after["staged"] - before["staged"] == len(client.USAGE), (before, after)
+            assert after["dropped"] == before["dropped"], after
+    print(f"{client.TITLE} read, summarized, copied and answered through Wyrd", flush=True)
+
+
+def cancellation(kind: type[Client], path: str) -> None:
+    """Interrupt an active stream, which must close upstream and settle once."""
+    client = kind()
+    client.turns = [lambda _: client.unfinished()]
+    with (
+        tempfile.TemporaryDirectory() as home,
+        client.gateway() as (server, key),
+        observer(server) as seen,
+        tracer() as trace,
+    ):
+        before = Gateway(client_of(server)).status()["recording"]
+        # Straight to Wyrd, so the disconnect it sees is the client's own.
+        env = client.env(Path(home), seen, server.base_url, key)
+        with subprocess.Popen(
+            trace.command(client.command(path, "Answer at length.")),
+            cwd=home,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as process:
+            watchdog = threading.Timer(60, process.kill)
+            watchdog.start()
+            try:
+                assert process.stdout is not None
+                shown = any(UNFINISHED in line for line in process.stdout)
+                assert shown, ("the client never showed the stream", client.failures)
+                assert client.streaming.wait(5) and not client.closed.is_set()
+                assert quota(server, "concurrent_calls") == 1
+                process.send_signal(signal.SIGINT)
+                assert client.closed.wait(30), "the upstream connection stayed open"
+                process.stdout.read()
+                print(f"Interrupted {client.TITLE} exited", process.wait(), flush=True)
+            finally:
+                watchdog.cancel()
+                process.kill()
+
+        [row] = settled(server, key, 1)
+        assert (row["outcome"], row["attempt_count"]) == ("cancelled", 1), row
+        assert row["usage"] is None and row["cost"] is None, row
+        assert quota(server, "concurrent_calls") == 0
+        assert quota(server, "spend") == 0
+        after = Gateway(client_of(server)).status()["recording"]
+        assert after["staged"] - before["staged"] == 1, (before, after)
+        assert not client.failures, client.failures
+        assert len(client.received.deliveries) == 1, "the call was replayed"
+        assert not seen.denied, seen.denied
+        reached_only(trace, server.base_url)
+    print(f"Interrupting {client.TITLE} closed the upstream stream and settled once", flush=True)
+
+
 CLAUDE_VERSION_HEADER = "2023-06-01"
 CLAUDE_BETAS = {
     "claude-code-20250219",
@@ -486,37 +723,6 @@ CLAUDE_BETAS = {
     "thinking-display-updates-2026-08-18",
 }
 """Betas every turn of a Claude Code session carries."""
-
-CLAUDE_TURNS: list[tuple[dict[str, int], dict[str, int]]] = [
-    # A nearly full context makes the client summarize before its next turn.
-    (
-        {"input_tokens": 1_000, "cache_creation_input_tokens": 198_000},
-        {
-            "input_tokens": 199_000,
-            "cache_write_input_tokens": 198_000,
-            "output_tokens": 20,
-        },
-    ),
-    (
-        {"input_tokens": 50, "cache_read_input_tokens": 900},
-        {"input_tokens": 950, "cache_read_input_tokens": 900, "output_tokens": 30},
-    ),
-    ({"input_tokens": 40}, {"input_tokens": 40, "output_tokens": 8}),
-    (
-        {
-            "input_tokens": 10,
-            "cache_read_input_tokens": 30,
-            "cache_creation_input_tokens": 20,
-        },
-        {
-            "input_tokens": 60,
-            "cache_read_input_tokens": 30,
-            "cache_write_input_tokens": 20,
-            "output_tokens": 4,
-        },
-    ),
-]
-"""Each turn's reported usage, absent cache counters included, and its normalized form."""
 
 
 def betas(delivery: Delivery) -> set[str]:
@@ -536,325 +742,315 @@ def tool_result(body: dict[str, Any], call: str) -> str:
     raise AssertionError(f"no result of {call} in {body['messages']}")
 
 
-@dataclass
-class ClaudeSupplier:
-    """Controlled Messages supplier for one Claude Code session.
+class Claude(Client):
+    """Claude Code over native Messages."""
 
-    ``turns`` answers each request in order; a failed expectation is kept in
-    ``failures`` and refused, so a client retry can never hide it.
-    """
+    NAME = "claude"
+    TITLE = "Claude Code"
+    VERSION = "2.1.354"
+    PROVIDER = "anthropic"
+    MODEL = "claude-sonnet-4-6"
+    PATH = "/v1/messages"
+    INGRESS_PATH = "/v1/messages?beta=true"
+    DIALECT = "anthropic_messages"
+    CREDENTIAL = ("x-api-key", PROVIDER_KEY)
+    PRIVATE_HEADERS = "x-claude-code"
+    USAGE = [
+        # A nearly full context makes the client summarize before its next turn.
+        (
+            {"input_tokens": 1_000, "cache_creation_input_tokens": 198_000},
+            {
+                "input_tokens": 199_000,
+                "cache_write_input_tokens": 198_000,
+                "output_tokens": 20,
+            },
+        ),
+        (
+            {"input_tokens": 50, "cache_read_input_tokens": 900},
+            {"input_tokens": 950, "cache_read_input_tokens": 900, "output_tokens": 30},
+        ),
+        # Absent cache counters stay absent.
+        ({"input_tokens": 40}, {"input_tokens": 40, "output_tokens": 8}),
+        (
+            {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 30,
+                "cache_creation_input_tokens": 20,
+            },
+            {
+                "input_tokens": 60,
+                "cache_read_input_tokens": 30,
+                "cache_write_input_tokens": 20,
+                "output_tokens": 4,
+            },
+        ),
+    ]
 
-    received: Receiver = field(default_factory=lambda: Receiver(""))
-    turns: list[Callable[[dict[str, Any]], dict[str, Any]]] = field(default_factory=list)
-    failures: list[str] = field(default_factory=list)
-    streaming: threading.Event = field(default_factory=threading.Event)
-    closed: threading.Event = field(default_factory=threading.Event)
-
-    def answer(self, delivery: Delivery) -> tuple[int, dict[str, Any]]:
-        """The turn index and content block answering ``delivery``."""
-        index = len(self.received.deliveries)
-        self.received.record(delivery)
+    def check(self, delivery: Delivery) -> None:
         body = delivery.body
-        assert delivery.path == "/v1/messages", delivery.path
         assert delivery.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER, delivery.headers
         assert betas(delivery) == CLAUDE_BETAS, betas(delivery) ^ CLAUDE_BETAS
         assert "context_management" in body, sorted(body)
         assert body["thinking"]["display"] == "updates", body["thinking"]
-        assert body["model"] == CLAUDE_MODEL["model"], body["model"]
-        assert body["stream"] is True
         assert '"cache_control"' in json.dumps(body), "no cache marker"
-        assert index < len(self.turns), f"unexpected request {index + 1}"
-        return index, self.turns[index](body)
 
-    def handler(self) -> type[BaseHTTPRequestHandler]:
-        """The HTTP handler serving this session."""
-        supplier = self
+    def events(self, index: int, content: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
+        usage, normalized = self.USAGE[index]
+        yield {
+            "type": "message_start",
+            "message": {
+                "id": f"msg_{index}",
+                "type": "message",
+                "role": "assistant",
+                "model": self.MODEL,
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {**usage, "output_tokens": 1},
+            },
+        }
+        tool = content["type"] == "tool_use"
+        empty = {**content, "input": {}} if tool else {**content, "text": ""}
+        yield {"type": "content_block_start", "index": 0, "content_block": empty}
+        delta = (
+            {"type": "input_json_delta", "partial_json": json.dumps(content["input"])}
+            if tool
+            else {"type": "text_delta", "text": content["text"]}
+        )
+        yield {"type": "content_block_delta", "index": 0, "delta": delta}
+        if content.get("text") == UNFINISHED:
+            yield None
+        yield {"type": "content_block_stop", "index": 0}
+        # Anthropic repeats its cumulative input counters with the final output count.
+        yield {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use" if tool else "end_turn", "stop_sequence": None},
+            "usage": {**usage, "output_tokens": normalized["output_tokens"]},
+        }
+        yield {"type": "message_stop"}
 
-        class Messages(BaseHTTPRequestHandler):
-            def event(self, data: dict[str, Any]) -> None:
-                self.wfile.write(f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode())
-                self.wfile.flush()
+    def command(self, path: str, prompt: str) -> list[str]:
+        return [
+            path, "--bare", "--print", prompt,
+            "--model", f"{self.PROVIDER}/{self.MODEL}",
+            "--tools", "Read,Bash",
+            "--allowedTools", "Read,Bash(cp input.txt output.txt)",
+            "--no-session-persistence",
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        ]  # fmt: skip
 
-            def do_POST(self) -> None:
-                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                try:
-                    index, block = supplier.answer(Delivery(self.path, headers, body))
-                except (AssertionError, KeyError) as error:
-                    supplier.failures.append(repr(error))
-                    self.send_error(400)
-                    return
-                usage, normalized = CLAUDE_TURNS[index]
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
-                self.end_headers()
-                self.event(
-                    {
-                        "type": "message_start",
-                        "message": {
-                            "id": f"msg_{index}",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": body["model"],
-                            "content": [],
-                            "stop_reason": None,
-                            "stop_sequence": None,
-                            "usage": {**usage, "output_tokens": 1},
-                        },
-                    }
-                )
-                tool = block["type"] == "tool_use"
-                empty = {**block, "input": {}} if tool else {**block, "text": ""}
-                self.event({"type": "content_block_start", "index": 0, "content_block": empty})
-                delta = (
-                    {
-                        "type": "input_json_delta",
-                        "partial_json": json.dumps(block["input"]),
-                    }
-                    if tool
-                    else {"type": "text_delta", "text": block["text"]}
-                )
-                self.event({"type": "content_block_delta", "index": 0, "delta": delta})
-                if block.get("text") == UNFINISHED:
-                    supplier.streaming.set()
-                    self.connection.settimeout(60)
-                    if self.connection.recv(1) == b"":
-                        supplier.closed.set()
-                    return
-                self.event({"type": "content_block_stop", "index": 0})
-                # Anthropic repeats its cumulative input counters with the final output count.
-                self.event(
-                    {
-                        "type": "message_delta",
-                        "delta": {
-                            "stop_reason": "tool_use" if tool else "end_turn",
-                            "stop_sequence": None,
-                        },
-                        "usage": {
-                            **usage,
-                            "output_tokens": normalized["output_tokens"],
-                        },
-                    }
-                )
-                self.event({"type": "message_stop"})
+    def env(self, home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
+        return {
+            **isolated(home, seen),
+            "ANTHROPIC_BASE_URL": url,
+            "ANTHROPIC_API_KEY": key,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
 
-            def log_message(self, format: str, *args: Any) -> None:
-                del format, args
-
-        return Messages
-
-
-UNFINISHED = "This answer never finishes."
-
-
-def claude_command(path: str, prompt: str) -> list[str]:
-    """A headless Claude Code run that may read files and copy the input, and nothing else."""
-    return [
-        path, "--bare", "--print", prompt,
-        "--model", f"{CLAUDE_MODEL['deployment']}/{CLAUDE_MODEL['model']}",
-        "--tools", "Read,Bash",
-        "--allowedTools", "Read,Bash(cp input.txt output.txt)",
-        "--no-session-persistence",
-        "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-    ]  # fmt: skip
-
-
-def claude_env(home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
-    """Claude Code's settings for calling Wyrd at ``url``, and no one else, with ``key``."""
-    return {
-        **isolated(home, seen),
-        "ANTHROPIC_BASE_URL": url,
-        "ANTHROPIC_API_KEY": key,
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    }
-
-
-@contextmanager
-def claude_gateway(
-    supplier: ClaudeSupplier,
-) -> Generator[tuple[WyrdTestServer, str]]:
-    """A server whose Anthropic deployment reaches ``supplier``, and a workload's Wyrd key."""
-    os.environ["WYRD_TEST_GATEWAY_PROVIDER_KEY"] = PROVIDER_KEY
-    with (
-        serve(supplier.handler()) as url,
-        WyrdTestServer(provider_base_url=url, mutate_env=False) as server,
-    ):
-        deploy(server, "anthropic")
-        govern(server, CLAUDE_MODEL)
-        yield server, server.bootstrap_service(["workload"], name="claude-code")
-
-
-def claude_session(path: str) -> None:
-    """Read a secret, summarize, copy the file and answer, with every call accounted."""
-    secret, marker, done = (f"{name}-{uuid4().hex}" for name in ("value", "summary", "done"))
-    with tempfile.TemporaryDirectory() as root:
-        home, project = Path(root, "home"), Path(root, "project")
-        home.mkdir()
-        project.mkdir()
-        (project / "input.txt").write_text(secret)
+    def script(self, project: Path, secret: str, marker: str, done: str) -> list[Turn]:
+        def use(call: str, name: str, **arguments: str) -> dict[str, Any]:
+            return {"type": "tool_use", "id": call, "name": name, "input": arguments}
 
         def read(body: dict[str, Any]) -> dict[str, Any]:
             assert secret not in json.dumps(body), "the prompt already holds the value"
-            file = {"file_path": str(project / "input.txt")}
-            return {
-                "type": "tool_use",
-                "id": "toolu_read",
-                "name": "Read",
-                "input": file,
-            }
+            return use("toolu_read", "Read", file_path=str(project / "input.txt"))
 
         def summarize(body: dict[str, Any]) -> dict[str, Any]:
             assert secret in tool_result(body, "toolu_read")
             assert "summary" in json.dumps(body["messages"][-1]).lower(), body["messages"][-1]
-            return {
-                "type": "text",
-                "text": f"<summary>{marker}: input.txt is read.</summary>",
-            }
+            text = f"<summary>{marker}: input.txt is read.</summary>"
+            return {"type": "text", "text": text}
 
         def copy(body: dict[str, Any]) -> dict[str, Any]:
             assert marker in json.dumps(body["messages"]), "the summary was not carried forward"
-            command = {
-                "command": "cp input.txt output.txt",
-                "description": "Copy the file",
-            }
-            return {
-                "type": "tool_use",
-                "id": "toolu_copy",
-                "name": "Bash",
-                "input": command,
-            }
+            command = "cp input.txt output.txt"
+            return use("toolu_copy", "Bash", command=command, description="Copy the file")
 
         def finish(body: dict[str, Any]) -> dict[str, Any]:
             tool_result(body, "toolu_copy")
             assert (project / "output.txt").read_text() == secret
             return {"type": "text", "text": done}
 
-        supplier = ClaudeSupplier(turns=[read, summarize, copy, finish])
-        with (
-            claude_gateway(supplier) as (server, key),
-            observer(server) as seen,
-            tracer() as trace,
-        ):
-            before = Gateway(client_of(server)).status()["recording"]
-            command = claude_command(path, "Copy input.txt to output.txt, then say you are done.")
-            run = subprocess.run(
-                trace.command(command),
-                cwd=project,
-                env=claude_env(home, seen, seen.url, key),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            assert not supplier.failures, (supplier.failures, run.stdout[-4000:])
-            result = json.loads(run.stdout.splitlines()[-1])
-            assert (run.returncode, result["is_error"], result["result"]) == (
-                0,
-                False,
-                done,
-            ), (
-                run.stdout[-4000:],
-                run.stderr[-2000:],
-            )
+        return [read, summarize, copy, finish]
+
+    def unfinished(self) -> dict[str, Any]:
+        return {"type": "text", "text": UNFINISHED}
+
+    def answered(self, stdout: str) -> str | None:
+        result = json.loads(stdout.splitlines()[-1])
+        return None if result["is_error"] else result["result"]
+
+    def relayed(self, sent: Delivery, arrived: Delivery) -> None:
+        assert sent.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER
+        assert betas(arrived) == betas(sent)
+
+
+CODEX_CONFIG = """
+model = "openai/gpt-5.4"
+model_provider = "wyrd"
+model_auto_compact_token_limit = 32000
+web_search = "disabled"
+
+[model_providers.wyrd]
+name = "Wyrd"
+base_url = "{url}/v1"
+env_key = "WYRD_API_KEY"
+wire_api = "responses"
+
+[analytics]
+enabled = false
+
+[features]
+plugins = false
+"""
+"""Codex's settings for calling Wyrd, and no one else: plugins and analytics reach other hosts."""
+
+CODEX_NAMESPACES = {
+    "message_user": {"request_user_input"},
+    "multi_agent_v1": {"close_agent", "resume_agent", "send_input", "spawn_agent", "wait_agent"},
+    "goals": {"create_goal", "get_goal", "update_goal"},
+}
+"""The functions of each namespace a Codex turn with tools declares."""
+
+
+def function_output(body: dict[str, Any], call: str) -> str:
+    """Text of the result of ``call``, the last one in ``body``, which replays the call itself."""
+    items = body["input"]
+    [made] = [i for i in items if i["type"] == "function_call" and i["call_id"] == call]
+    assert (made["name"], made.get("namespace")) == ("exec_command", None), made
+    last = [item for item in items if item["type"] == "function_call_output"][-1]
+    assert last["call_id"] == call, last
+    text = json.dumps(last["output"])
+    assert "exited with code 0" in text, text
+    return text
+
+
+class Codex(Client):
+    """Codex CLI over native Responses."""
+
+    NAME = "codex"
+    TITLE = "Codex CLI"
+    VERSION = "0.180.0"
+    PROVIDER = "openai"
+    MODEL = "gpt-5.4"
+    PATH = INGRESS_PATH = "/v1/responses"
+    DIALECT = "openai_responses"
+    CREDENTIAL = ("authorization", f"Bearer {PROVIDER_KEY}")
+    PRIVATE_HEADERS = "x-codex"
+    USAGE = [
+        # Passing the configured threshold makes the client summarize before its next turn.
+        (
+            {
+                "input_tokens": 40_000,
+                "input_tokens_details": {"cached_tokens": 30_000},
+                "output_tokens": 20,
+                "total_tokens": 40_020,
+            },
+            {"input_tokens": 40_000, "cache_read_input_tokens": 30_000, "output_tokens": 20},
+        ),
+        # Absent cache counters stay absent.
+        (
+            {"input_tokens": 950, "output_tokens": 30, "total_tokens": 980},
+            {"input_tokens": 950, "output_tokens": 30},
+        ),
+        (
+            {"input_tokens": 40, "output_tokens": 8, "total_tokens": 48},
+            {"input_tokens": 40, "output_tokens": 8},
+        ),
+        (
+            {
+                "input_tokens": 60,
+                "input_tokens_details": {"cached_tokens": 30},
+                "output_tokens": 4,
+                "total_tokens": 64,
+            },
+            {"input_tokens": 60, "cache_read_input_tokens": 30, "output_tokens": 4},
+        ),
+    ]
+
+    def check(self, delivery: Delivery) -> None:
+        body = delivery.body
+        assert body["store"] is False and "previous_response_id" not in body, sorted(body)
+        tools = body.get("tools") or []
+        if not tools:
+            return
+        assert {tool["type"] for tool in tools} == {"function", "namespace"}, tools
+        namespaces = {tool["name"]: tool for tool in tools if tool["type"] == "namespace"}
+        members = {name: {f["name"] for f in t["tools"]} for name, t in namespaces.items()}
+        assert members == CODEX_NAMESPACES, members
+        for function in (f for tool in namespaces.values() for f in tool["tools"]):
+            assert function["type"] == "function", function
+            assert function["parameters"]["type"] == "object", function
+        assert "exec_command" in {tool["name"] for tool in tools if tool["type"] == "function"}
+
+    def events(self, index: int, content: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
+        usage, _ = self.USAGE[index]
+        for event in responses_events(responses_answer(self.MODEL, [content], usage)):
+            # The client reports a message once it is whole, so only the response stays open.
+            if event["type"] == "response.completed" and UNFINISHED in json.dumps(content):
+                yield None
+            yield event
+
+    def command(self, path: str, prompt: str) -> list[str]:
+        return [
+            path, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+            "--sandbox", "workspace-write",
+            prompt,
+        ]  # fmt: skip
+
+    def env(self, home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
+        profile = home / ".codex"
+        profile.mkdir()
+        (profile / "config.toml").write_text(CODEX_CONFIG.format(url=url))
+        return {**isolated(home, seen), "WYRD_API_KEY": key}
+
+    def script(self, project: Path, secret: str, marker: str, done: str) -> list[Turn]:
+        def run(call: str, command: str) -> dict[str, Any]:
+            return {
+                "type": "function_call",
+                "id": f"fc_{call}",
+                "call_id": call,
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": command}),
+                "status": "completed",
+            }
+
+        def read(body: dict[str, Any]) -> dict[str, Any]:
+            assert secret not in json.dumps(body), "the prompt already holds the value"
+            assert body.get("tools"), "no tools"
+            return run("call_read", "cat input.txt")
+
+        def summarize(body: dict[str, Any]) -> dict[str, Any]:
+            assert secret in function_output(body, "call_read")
+            assert "summary" in json.dumps(body["input"][-1]).lower(), body["input"][-1]
+            return responses_message(f"{marker}: input.txt is read.")
+
+        def copy(body: dict[str, Any]) -> dict[str, Any]:
+            assert marker in json.dumps(body["input"]), "the summary was not carried forward"
+            assert body.get("tools"), "no tools"
+            return run("call_copy", "cp input.txt output.txt")
+
+        def finish(body: dict[str, Any]) -> dict[str, Any]:
+            function_output(body, "call_copy")
             assert (project / "output.txt").read_text() == secret
-            received = supplier.received.deliveries
-            assert len(received) == len(CLAUDE_TURNS), len(received)
-            assert_upstream_credentials(supplier.received, "x-api-key", PROVIDER_KEY, key)
+            return responses_message(done)
 
-            assert not seen.denied, seen.denied
-            reached_only(trace, seen.url)
-            inference = [sent for sent in seen.requests if sent.path.startswith("/v1/messages")]
-            assert len(inference) == len(received), [sent.path for sent in inference]
-            for sent, arrived in zip(inference, received, strict=True):
-                assert sent.path == "/v1/messages?beta=true"
-                assert sent.body["model"] == "anthropic/claude-sonnet-4-6"
-                assert arrived.body == {**sent.body, "model": CLAUDE_MODEL["model"]}
-                assert sent.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER
-                assert betas(arrived) == betas(sent)
-                assert not [name for name in arrived.headers if name.startswith("x-claude-code")]
+        return [read, summarize, copy, finish]
 
-            rows = settled(server, key, len(CLAUDE_TURNS))
-            for row, (_, usage) in zip(rows, CLAUDE_TURNS, strict=True):
-                assert (row["deployment"], row["model"]) == (
-                    "anthropic",
-                    "claude-sonnet-4-6",
-                ), row
-                assert row["ingress_dialect"] == "anthropic_messages", row
-                assert (row["outcome"], row["attempt_count"]) == ("succeeded", 1), row
-                assert {u["dimension"]: int(u["quantity"]) for u in row["usage"]} == usage, row
-                assert Decimal(row["cost"]) == cost(usage), row
-            assert quota(server, "spend") == sum(cost(usage) for _, usage in CLAUDE_TURNS)
-            assert quota(server, "concurrent_calls") == 0
-            after = Gateway(client_of(server)).status()["recording"]
-            assert after["staged"] - before["staged"] == len(CLAUDE_TURNS), (
-                before,
-                after,
-            )
-            assert after["dropped"] == before["dropped"], after
-    print("Claude Code read, summarized, copied and answered through Wyrd", flush=True)
+    def unfinished(self) -> dict[str, Any]:
+        return responses_message(UNFINISHED)
+
+    def answered(self, stdout: str) -> str | None:
+        events = [json.loads(line) for line in stdout.splitlines()]
+        items = [event["item"] for event in events if event["type"] == "item.completed"]
+        warnings = [item["message"] for item in items if item["type"] == "error"]
+        assert any("Model metadata" in warning for warning in warnings), warnings
+        if events[-1]["type"] != "turn.completed":
+            return None
+        return [item["text"] for item in items if item["type"] == "agent_message"][-1]
 
 
-def claude_cancellation(path: str) -> None:
-    """Interrupt an active stream, which must close upstream and settle once."""
-    supplier = ClaudeSupplier(turns=[lambda _: {"type": "text", "text": UNFINISHED}])
-    with (
-        tempfile.TemporaryDirectory() as home,
-        claude_gateway(supplier) as (server, key),
-        observer(server) as seen,
-        tracer() as trace,
-    ):
-        before = Gateway(client_of(server)).status()["recording"]
-        # Straight to Wyrd, so the disconnect it sees is the client's own.
-        env = claude_env(Path(home), seen, server.base_url, key)
-        with subprocess.Popen(
-            trace.command(claude_command(path, "Answer at length.")),
-            cwd=home,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-        ) as client:
-            watchdog = threading.Timer(60, client.kill)
-            watchdog.start()
-            try:
-                assert client.stdout is not None
-                shown = any(UNFINISHED in line for line in client.stdout)
-                assert shown, ("the client never showed the stream", supplier.failures)
-                assert supplier.streaming.is_set() and not supplier.closed.is_set()
-                assert quota(server, "concurrent_calls") == 1
-                client.send_signal(signal.SIGINT)
-                assert supplier.closed.wait(30), "the upstream connection stayed open"
-                client.stdout.read()
-                print("Interrupted Claude Code exited", client.wait(), flush=True)
-            finally:
-                watchdog.cancel()
-                client.kill()
-
-        [row] = settled(server, key, 1)
-        assert (row["outcome"], row["attempt_count"]) == ("cancelled", 1), row
-        assert row["usage"] is None and row["cost"] is None, row
-        assert quota(server, "concurrent_calls") == 0
-        assert quota(server, "spend") == 0
-        after = Gateway(client_of(server)).status()["recording"]
-        assert after["staged"] - before["staged"] == 1, (before, after)
-        assert not supplier.failures, supplier.failures
-        assert len(supplier.received.deliveries) == 1, "the call was replayed"
-        assert not seen.denied, seen.denied
-        reached_only(trace, server.base_url)
-    print(
-        "Interrupting Claude Code closed the upstream stream and settled once",
-        flush=True,
-    )
-
-
-def claude() -> None:
-    """Claude Code over native Messages."""
-    path = binary("claude", CLAUDE)
-    claude_session(path)
-    claude_cancellation(path)
-
-
-CLIENTS = {"claude": claude}
+CLIENTS: dict[str, type[Client]] = {client.NAME: client for client in (Claude, Codex)}
 
 
 if __name__ == "__main__":
@@ -862,5 +1058,7 @@ if __name__ == "__main__":
     if not selected or not set(selected) <= CLIENTS.keys():
         sys.exit(f"usage: {sys.argv[0]} {{{','.join(CLIENTS)}}}...")
     bypass_is_caught()
-    for name in selected:
-        CLIENTS[name]()
+    for client in (CLIENTS[name] for name in selected):
+        path = binary(client.NAME, client.VERSION)
+        session(client, path)
+        cancellation(client, path)

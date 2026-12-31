@@ -8,6 +8,7 @@ reaches the shared recording upstream, and each call is recorded in
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import openai
@@ -31,6 +32,24 @@ pytestmark = pytest.mark.integration
 
 MESSAGES: list[Any] = [{"role": "user", "content": "hi"}]
 VERTEX = "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+
+
+LOOKUP: dict[str, Any] = {
+    "type": "function",
+    "name": "lookup",
+    "description": "Find a record.",
+    "parameters": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "additionalProperties": False,
+    },
+    "strict": False,
+}
+
+
+def namespace(tools: Any) -> dict[str, Any]:
+    """A ``crm`` namespace declaring ``tools``."""
+    return {"type": "namespace", "name": "crm", "description": "Customer records.", "tools": tools}
 
 
 def openai_client(server: WyrdTestServer, token: str) -> openai.OpenAI:
@@ -158,6 +177,89 @@ def test_translated_tool_stream_is_refused_without_dispatch(
 
     assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
     assert "tools" in refused.value.message
+    assert upstream.deliveries == []
+
+
+def test_namespaced_function_result_reaches_its_own_call(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    client = openai_client(server, server.access_token())
+    tools: list[Any] = [LOOKUP, namespace([LOOKUP])]
+    turn: list[Any] = [{"role": "user", "content": "Look the record up in both places."}]
+
+    with client.responses.stream(model="openai/gpt-5.4", input=turn, tools=tools) as stream:
+        called = stream.get_final_response()
+    calls_made = [item for item in called.output if item.type == "function_call"]
+    results = [
+        {
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": f"{call.namespace or 'ordinary'} record",
+        }
+        for call in calls_made
+    ]
+    history: list[Any] = [
+        *turn,
+        *(call.model_dump(exclude_none=True) for call in calls_made),
+        *reversed(results),
+    ]
+    answer = client.responses.create(model="openai/gpt-5.4", input=history, tools=tools)
+
+    assert {(call.call_id, call.namespace, call.name) for call in calls_made} == {
+        ("call_ordinary", None, "lookup"),
+        ("call_crm", "crm", "lookup"),
+    }
+    assert json.loads(answer.output_text) == {
+        "call_ordinary": "ordinary record",
+        "call_crm": "crm record",
+    }
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/responses"] * 2
+    for delivery in upstream.deliveries:
+        assert delivery.body["model"] == "gpt-5.4"
+        assert delivery.body["tools"] == tools
+    assert upstream.deliveries[1].body["input"] == history
+    rows = calls(server, "operation = 'responses'", "outcome, usage")
+    assert [(row["outcome"], usage([row])) for row in rows] == [
+        ("succeeded", {("input_tokens", "11"), ("output_tokens", "4")})
+    ] * 2
+
+    # The provider tells crossed identities apart, so its acceptance above is evidence.
+    _, ordinary, crm, *_ = history
+    bare = {name: value for name, value in crm.items() if name != "namespace"}
+    for label, crossed in (
+        ("dropped namespace", [ordinary, bare]),
+        ("swapped namespace", [{**ordinary, "namespace": "crm"}, bare]),
+        ("unknown call", [ordinary, {**crm, "call_id": "call_other"}]),
+    ):
+        replayed: list[Any] = [*crossed, *results]
+        with pytest.raises(openai.BadRequestError) as refused:
+            client.responses.create(model="openai/gpt-5.4", input=replayed, tools=tools)
+        assert refused.value.code == "crossed_call", label
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        pytest.param(namespace([{"type": "web_search"}]), id="hosted-search-in-namespace"),
+        pytest.param(namespace([namespace([LOOKUP])]), id="nested-namespace"),
+        pytest.param(namespace(LOOKUP), id="tools-not-a-list"),
+        pytest.param(namespace([{"type": "function"}]), id="unnamed-function"),
+        pytest.param({"type": "web_search"}, id="hosted-search"),
+    ],
+)
+def test_malformed_namespace_or_hosted_search_is_refused_without_dispatch(
+    backends: tuple[WyrdTestServer, Receiver], tool: Any
+) -> None:
+    server, upstream = backends
+    tools: list[Any] = [LOOKUP, tool]
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        openai_client(server, server.access_token()).responses.create(
+            model="openai/gpt-5.4", input="hi", tools=tools
+        )
+
+    assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
     assert upstream.deliveries == []
 
 

@@ -421,13 +421,14 @@ trailers, trusted and untrusted upstreams), then the ignored
 `pg_router_smoke::gateway_stream_disconnect_releases_its_query`. Neither `gate`
 nor CI provisions Caddy, so run it after any ingress or streaming change.
 
-`mise run test:gateway:coding-clients claude` owns the stock coding-CLI proof.
-It needs the exact Claude Code version named in
+`mise run test:gateway:coding-clients claude` (or `codex`) owns the stock
+coding-CLI proof, one client per run. It needs that client's exact version named in
 `scripts/server/test-coding-clients.py` and Linux `strace` on `PATH`, and fails
 naming whichever is missing, so no routine lane runs it. It traces every process
 the client starts and fails on a connection to anything but Wyrd. Against a controlled supplier it completes one
 session with a client-initiated summary and interrupts another mid-stream. Run
-it after changing native Messages ingress or the Anthropic adapter.
+it for `claude` after changing native Messages ingress or the Anthropic adapter,
+and for `codex` after changing native Responses or its tool contract.
 
 ## Fixtures and harnesses
 

@@ -238,7 +238,8 @@ class Upstream(BaseHTTPRequestHandler):
     greeting names the requested model, as the provider does. A chat or
     Responses request whose structured output names the ``Verdict`` schema
     gets ``VERDICT``, unless it offers ``wyrd_tool``: then it searches and
-    cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
+    cites as ``_evidence_step`` describes. A Responses request declaring a
+    namespace plays ``_namespace_turn``. Jev or Gemini Decisions Choice
     questions are answered ``passed``.
     """
 
@@ -273,6 +274,16 @@ class Upstream(BaseHTTPRequestHandler):
             body.get("text", {}).get("format", {}).get("schema")
         ):
             self._send("application/json", json.dumps(_responses_verdict_turn(body)))
+        elif self.path == "/v1/responses" and any(
+            tool["type"] == "namespace" for tool in body.get("tools", [])
+        ):
+            status, answer = _namespace_turn(body)
+            if status == 200 and body.get("stream"):
+                events = responses_events(answer)
+                frames = (f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+                self._send("text/event-stream", "".join(frames))
+            else:
+                self._send("application/json", json.dumps(answer), status)
         elif self.path == "/v1/embeddings" and body.get("encoding_format") == "base64":
             packed = base64.b64encode(struct.pack("<3f", *EMBEDDING_VECTOR)).decode()
             answer = {
@@ -386,6 +397,66 @@ def _chat_evidence_turn(body: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+OPENAI_RESPONSES_USAGE = {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15}
+
+
+def responses_message(text: str) -> dict[str, Any]:
+    """A completed Responses assistant message of ``text``."""
+    part = {"type": "output_text", "text": text, "annotations": []}
+    return {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [part],
+    }
+
+
+def responses_answer(
+    model: str, output: list[dict[str, Any]], usage: dict[str, Any]
+) -> dict[str, Any]:
+    """A completed Responses answer of ``model`` carrying ``output``."""
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": model,
+        "status": "completed",
+        "output": output,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": usage,
+    }
+
+
+def responses_events(answer: dict[str, Any]) -> list[dict[str, Any]]:
+    """The events streaming a completed Responses ``answer``, in provider order."""
+    opened = {**answer, "status": "in_progress", "output": [], "usage": None}
+    events: list[dict[str, Any]] = [{"type": "response.created", "response": opened}]
+    for index, item in enumerate(answer["output"]):
+        at = {"output_index": index, "item_id": item["id"]}
+        if item["type"] == "function_call":
+            empty = {**item, "arguments": "", "status": "in_progress"}
+            arguments = {"type": "response.function_call_arguments.delta", **at}
+            deltas = [{**arguments, "delta": item["arguments"]}]
+        else:
+            [part] = item["content"]
+            at["content_index"] = 0
+            empty = {**item, "content": [], "status": "in_progress"}
+            deltas = [
+                {"type": "response.content_part.added", **at, "part": {**part, "text": ""}},
+                {"type": "response.output_text.delta", **at, "delta": part["text"], "logprobs": []},
+            ]
+        events += [
+            {"type": "response.output_item.added", "output_index": index, "item": empty},
+            *deltas,
+            {"type": "response.output_item.done", "output_index": index, "item": item},
+        ]
+    events.append({"type": "response.completed", "response": answer})
+    return [{**event, "sequence_number": number} for number, event in enumerate(events)]
+
+
 def _responses_verdict_turn(body: dict[str, Any]) -> dict[str, Any]:
     """A Responses answer to a Verdict request: an evidence judge's next step, else ``VERDICT``."""
     items = body.get("input", [])
@@ -425,6 +496,46 @@ def _responses_verdict_turn(body: dict[str, Any]) -> dict[str, Any]:
         "output": [output],
         "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
     }
+
+
+NAMESPACED_CALLS = {"call_ordinary": (None, "lookup"), "call_crm": ("crm", "lookup")}
+"""The namespace and name of each call ``_namespace_turn`` makes."""
+
+
+def _namespace_turn(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """The status and answer of a provider holding one ordinary and one namespaced ``lookup``.
+
+    It first calls both. Once their results return it answers with a JSON
+    object of the output it read for each call, and like the provider refuses
+    history whose calls lost or crossed their namespace, name, or result.
+    """
+    calls = [item for item in body["input"] if item.get("type") == "function_call"]
+    outputs = {
+        item["call_id"]: _text(item["output"])
+        for item in body["input"]
+        if item.get("type") == "function_call_output"
+    }
+    if not calls and not outputs:
+        output: list[dict[str, Any]] = [
+            {
+                "type": "function_call",
+                "id": f"fc_{call_id}",
+                "call_id": call_id,
+                "name": name,
+                **({"namespace": namespace} if namespace else {}),
+                "arguments": "{}",
+                "status": "completed",
+            }
+            for call_id, (namespace, name) in NAMESPACED_CALLS.items()
+        ]
+    elif {
+        call["call_id"]: (call.get("namespace"), call["name"]) for call in calls
+    } != NAMESPACED_CALLS or outputs.keys() != NAMESPACED_CALLS.keys():
+        error = {"message": "crossed call identity", "type": "invalid_request_error"}
+        return 400, {"error": {**error, "param": "input", "code": "crossed_call"}}
+    else:
+        output = [responses_message(json.dumps(outputs))]
+    return 200, responses_answer(body["model"], output, OPENAI_RESPONSES_USAGE)
 
 
 def _text(content: Any) -> str:

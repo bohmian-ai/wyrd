@@ -32,11 +32,8 @@ MODULE_TOKEN = re.compile(
     r"""(?P<attr>#\s*!?\s*\[)|\bmod\s+(?P<name>\w+)\s*(?P<opener>[;{])"""
     r"""|\binclude\s*!\s*[(\[{]\s*"(?P<include>\d+)"\s*,?\s*[)\]}]|(?P<punct>[{};])"""
 )
-# `ident!(`, `ident![`, `ident!{`, and `macro_rules! name {`, but not `if !(...)`, whose `!` is an operator.
-# `include!` stays visible because it loads a file into the module tree.
-MACRO_CALL = re.compile(
-    r"\b(?!(?:as|break|else|if|in|include|match|return|while)\b)[^\W\d]\w*\s*!\s*(?:[^\W\d]\w*\s*)?[(\[{]"
-)
+# The macro forms whose tokens never compile where they are written. Any other macro may forward its tokens as live code.
+INERT_MACRO = re.compile(r"\b(?:macro_rules\s*!\s*\w+|stringify\s*!)\s*[(\[{]")
 STRING_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|\r?\n[ \t\r\n]*|(.))")
 PATH_ATTRIBUTE = re.compile(r"""\bpath\s*=\s*"(\d+)\"""")
 
@@ -215,11 +212,11 @@ def token_tree_end(src: str, start: int) -> int:
     return len(src)
 
 
-def blank_macro_bodies(src: str) -> str:
-    """Empty macro arguments and `macro_rules!` bodies: they are tokens, not live attributes or modules."""
+def blank_inert_macros(src: str) -> str:
+    """Empty `stringify!` arguments and `macro_rules!` definitions: they are not live attributes or modules."""
     out: list[str] = []
     pos = 0
-    while call := MACRO_CALL.search(src, pos):
+    while call := INERT_MACRO.search(src, pos):
         out.append(src[pos : call.end()])
         pos = token_tree_end(src, call.end())
     out.append(src[pos:])
@@ -247,7 +244,7 @@ def string_value(literal: str) -> str:
 def mask_rust(raw: bytes) -> tuple[str, list[str]]:
     """Return Rust source reduced to live tokens, and the literals it replaced.
 
-    Comments become spaces, macro bodies are emptied, raw identifiers lose `r#`, and each string or char literal
+    Comments become spaces, inert macro bodies are emptied, raw identifiers lose `r#`, and each string or char literal
     becomes `"<index>"`.
     """
     src = raw.decode("utf-8-sig", errors="replace")
@@ -255,7 +252,7 @@ def mask_rust(raw: bytes) -> tuple[str, list[str]]:
     # Like rustc, treat a leading `#!` as a shebang unless `[` follows it, ignoring comments.
     if src.startswith("#!") and not ATTRIBUTE.match(masked[0]):
         masked = mask_tokens(src.partition("\n")[2])
-    return blank_macro_bodies(masked[0]), masked[1]
+    return blank_inert_macros(masked[0]), masked[1]
 
 
 def attribute_body(src: str, start: int) -> tuple[str, int]:

@@ -315,7 +315,8 @@ def test_clippy_opt_in_changed_file() -> None:
             "one-lint": "#![warn(clippy::too_many_lines)]\n",
             "conditional": f'#![cfg_attr(feature = "x", warn({both}))]\n',
             "outer": f"#[warn({both})]\n",
-            "macro-tokens": f"const S: &str = stringify!({OPT_IN});\n",
+            "stringify-opt-in": f"const S: &str = stringify!({OPT_IN});\n",
+            "macro-opt-in": f"items! {{ {OPT_IN} }}\n",
             "forbid": f"#![forbid({both})]\n",
             "nested-module": f"mod inner {{\n{OPT_IN}}}\n",
         }
@@ -331,8 +332,8 @@ def test_clippy_opt_in_changed_file() -> None:
             "deny": f"#![deny({both})]\n",
             "raw-identifiers": "#![warn(clippy::r#cognitive_complexity, clippy::r#too_many_lines)]\n",
             "comment-in-attribute": f"#! /* why */ [warn({both})]\n",
-            "macro-inner-allow": f"{OPT_IN}const S: &str = stringify!(#![allow(clippy::too_many_lines)]);\n",
-            "macro-item-allow": f"{OPT_IN}const S: &str = stringify!(#[allow(clippy::too_many_lines)]);\n",
+            "stringify-inner-allow": f"{OPT_IN}const S: &str = stringify!(#![allow(clippy::too_many_lines)]);\n",
+            "stringify-item-allow": f"{OPT_IN}const S: &str = core::stringify!(#[allow(clippy::too_many_lines)]);\n",
             "shebang": f"#!/usr/bin/env run-cargo-script\n{OPT_IN}",
             "item-expect": f'{OPT_IN}#[expect(clippy::too_many_lines, reason = "table")]\n',
         }
@@ -350,6 +351,7 @@ def test_clippy_opt_in_changed_file() -> None:
             "inner-expect": "#![expect(clippy::too_many_lines)]\n",
             "conditional-allow": "#![cfg_attr(test, allow(clippy::too_many_lines))]\n",
             "raw-identifier-allow": '#![allow(clippy::r#too_many_lines, reason="fixture")]\n',
+            "macro-body-allow": "fn check() { assert!({ #![allow(clippy::too_many_lines)] true }); }\n",
             "allow-after-macro": "const S: &str = stringify!(a[0] { b });\n#[allow(clippy::too_many_lines)]\n",
             "item-allow": "#[allow(clippy::too_many_lines)]\n",
         }
@@ -409,12 +411,12 @@ def test_clippy_opt_in_module_tree() -> None:
         ("raw-path", '#[path = r#"a.rs"#] mod c;', {}, "a.rs", True),
         ("raw-path-keeps-escapes", r'#[path = r"\x61.rs"] mod c;', {}, "a.rs", False),
         ("commented", '// mod a;\nconst S: &str = "mod a;";', {}, "a.rs", False),
-        ("macro-parens", "const S: &str = stringify!(mod a;);", {}, "a.rs", False),
-        ("macro-brackets", "const S: &str = stringify![{ x } mod a;];", {}, "a.rs", False),
-        ("macro-braces", "wrap! { mod a; }", {}, "a.rs", False),
+        ("stringify-parens", "const S: &str = stringify!(mod a;);", {}, "a.rs", False),
+        ("stringify-brackets", "const S: &str = std::stringify![{ x } mod a;];", {}, "a.rs", False),
+        ("forwarding-macro", "items! { mod work; }", {}, "work.rs", True),
+        ("forwarding-macro-path", 'items!(#[path = "work.rs"] mod reused;);', {}, "work.rs", True),
         ("macro-rules", "macro_rules! wrap { () => { mod a; } }", {}, "a.rs", False),
         ("after-macro", "const S: &str = stringify!(mod b;); mod a;", {}, "a.rs", True),
-        ("negated-block", "fn f() { if !{ mod a; true } {} }", {}, "a.rs", True),
     ]
     with tempfile.TemporaryDirectory() as d:
         repo = Path(d)

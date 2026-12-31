@@ -50,8 +50,8 @@ No blanket relaxation for Google, discovery route or new provider here.
    details. Check upstream closure, released reservation and actual usage delta
    once per billable call independently of captured row count.
 4. Execution record. Base `ac4bfb164cc16717075818b78dcfbfdf299948ec`,
-   tested code revision `1b2566cb5acde928e8b4fab73d35dee169505049`. Later
-   commits change this file only. Remediation rounds 1 to 4 are included.
+   tested code revision `620fad39a0f07d09c80b5d5c67618ec66ed1b73d`. Later
+   commits change this file only. Remediation rounds 1 to 5 are included.
    - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
      selects the address from `/v1/models`, receives leading text and two
      fragmented calls, runs the function and replays results in reverse
@@ -70,7 +70,10 @@ No blanket relaxation for Google, discovery route or new provider here.
      a history is valid; a target only decides whether it can represent it.
      `message_content_is_judged_by_its_role` and
      `tool_members_are_judged_by_role_shape_and_pairing` state each verdict
-     and require it of compact and decoded bodies alike. The planner case is
+     and require it of compact and decoded bodies alike.
+     `an_assistant_message_says_one_thing` covers an assistant message with
+     nothing to say and a refusal beside text or another refusal. Chat
+     Completions allows text parts or exactly one refusal part. The planner case is
      `malformed_tool_history_never_moves_to_a_native_fallback`: each malformed
      turn alone, after and before a valid custom call, for verified and
      unverified models, with native-first controls. Valid custom calls and user
@@ -103,7 +106,7 @@ No blanket relaxation for Google, discovery route or new provider here.
      `kept_tool_arguments_are_charged_until_the_stream_ends` and
      `many_empty_calls_finish_under_constrained_memory`.
    - **Commands, all exit 0.** `mise run dev:test -- wyrd-gateway 'all()'`
-     (113 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
+     (114 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
      `-- wyrd-skald-spec 'test(/openai_chat/)'` (11 passed);
      `mise run test:ingress:journey` (all controls passed, includes `py:setup`; run at
      `bf6e29f3d8`; relay and ingress code are unchanged since);
@@ -114,7 +117,9 @@ No blanket relaxation for Google, discovery route or new provider here.
      `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
      `py:lints`, `py:typecheck`; `git diff --check`.
      The two spec lanes, `check:deps` and `codegen:check` ran at `85517c4a06`;
-     rounds 3 and 4 changed no spec, dependency or generated file.
+     rounds 3 to 5 changed no spec, dependency or generated file. The Python
+     lanes ran at `1b2566cb5a`; round 5 changed only gateway history validation,
+     its Rust tests and rustdoc.
    - **Falsification.** Removing, one at a time, the planner's history check,
      the block-index check, the argument decode, the provisional-usage rule or
      the growth bound failed the matching unit test in round 1. Round 2 did the
@@ -122,7 +127,8 @@ No blanket relaxation for Google, discovery route or new provider here.
      usage event types and the total's overflow check. Round 3 did it for the
      role, empty-name, empty-identifier and empty-list rules. Round 4 did it for
      planner validation, standalone validation, result content, messages after a
-     custom call and positional objects.
+     custom call and positional objects, and round 5 for silent assistant
+     messages and refusal combinations.
    - **Complexity lints.** Every new or edited `src/` Rust file warns on
      cognitive complexity and function length. Child modules inherit that, so
      long tests in the capture, Google and Jev modules were split as well.

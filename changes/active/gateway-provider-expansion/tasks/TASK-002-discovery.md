@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: in_progress
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-003, REQ-005, REQ-009, REQ-010]
@@ -49,6 +49,71 @@ client wrappers, persistence, live probes or second capability table.
    jev-1.16.0 for native SystemOne and constrained Chat. Inspect the
    unqualified upstream ID, unchanged answers and refusal of streaming.
    Retain existing alias coverage without duplicating the policy suite.
+
+7. Execution record. Base `87de7954b3706`, tested code revision
+   `cb41b9e8b0`. Later commits change this file only.
+   - **Design.** One table in `wyrd-spec` holds the reviewed model facts and
+     verified combinations; routing and discovery both read it. Refusals come
+     from running the gateway's own request check on one small body per feature
+     combination, so there is no second list. The route is mounted in
+     `wyrd-server` outside the tenant prefix, behind access-token
+     authentication only.
+   - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
+     now picks its model by the advertised combination, checks supplier,
+     revision, payer, price basis, limits, modalities and a refusal, then
+     completes the turn. `reviewed_and_unreviewed_models_differ_only_by_their_facts`,
+     `listed_dialects_are_the_accepted_ones` and
+     `verified_combinations_are_never_refused` tie the answer to routing.
+   - **Item 2.** `test_two_users_page_only_the_models_they_may_invoke` pages
+     two grant sets and refuses raw keys and malformed queries.
+     `gateway_capabilities_page_by_fifty_up_to_a_hundred`,
+     `gateway_capabilities_disclose_only_invokable_models` and
+     `gateway_capabilities_filter_refuse_and_audit` cover page sizes, order,
+     cursors, private names and prices, identical empty filters, open
+     deployments and the exact audited decisions.
+     `gateway_api_keys_remain_rejected_outside_ingress` refuses a raw key that
+     ingress already exchanged.
+   - **Item 3.** The paging journey revokes the grant between pages, then
+     refuses the call. `test_fallback_never_reaches_a_denied_or_incapable_model`
+     runs policy and override fallback: the throttled primary is the only
+     delivery, and the incapable model is refused as the primary.
+   - **Item 4.** `capability_pages_read_memory_from_authentication_to_answer`
+     captures whole HTTP requests at 1 and 50 visible models beside as many
+     denied: no SQL warm or while reloading, the changed inventory afterwards,
+     one authority read, one snapshot read and no other query across eight cold
+     pages at either size, and no request at the configured supplier.
+     `gateway_capabilities_read_memory_at_any_size` requires one shared load
+     with identical statements at both sizes.
+     `gateway_capabilities_cold_load_uses_indexes` explains that load beside
+     20,000 rows of another tenant: index reads only, no sort.
+   - **Item 5.** `capability_discovery_publishes_its_typed_contract` and the
+     route inventories check the served document. The gateway guide gained
+     "Find a model for your request".
+   - **Item 6.** The native and Chat Jev journeys run for `jev-latest` and
+     `jev-1.16.0`, including refused streaming.
+     `test_jev_discovery_lists_only_keyed_questions` covers discovery.
+   - **Commands, all exit 0.** `mise run dev:test -- wyrd-spec
+     'test(/^gateway::/)'` (25 passed), `-- wyrd-gateway 'all()'` (122);
+     `wyrd-server-gateway --lib` under Postgres (115); `wyrd-testing --test
+     gateway` `native::` (5) and `discovery::` (1);
+     `mise run test:principals:integration`; `mise run py:setup`;
+     `test_gateway_openai_client.py` with `test_gateway_jev.py` (57), the
+     former again after a type annotation (23); Clippy over the five affected
+     crates with all features and targets; `fmt:check`,
+     `lint:workspace:governance`, `check:deps`, `codegen:check`, `py:lints`,
+     `py:typecheck`, `docs:check`; `git diff --check`. The last code commits
+     changed only `discovery.rs`; its journey, the raw-key journey, Clippy on
+     `wyrd-testing`, `fmt:check` and governance were rerun after them.
+   - **Falsification.** Ignoring the authorization verdict failed the
+     disclosure, filter and size-independence tests. Other tests were not
+     mutated.
+   - **Baseline.** No base run was made. `console_live_route_inventory` failed
+     once because its list of unscoped routes lacked the new one; it now shares
+     the inventory's list.
+   - **Limits.** Suppliers are local mocks. Model limits come from supplier
+     documentation read on 2026-12-31. Jev token limits are reported unknown,
+     and native Anthropic Messages lists no verified combination. Tenant prices
+     show only as `workspace_private`. The guide's Python sample was not run.
 
 ## Verification
 

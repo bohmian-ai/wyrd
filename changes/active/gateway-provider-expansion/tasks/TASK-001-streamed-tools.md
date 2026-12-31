@@ -50,8 +50,8 @@ No blanket relaxation for Google, discovery route or new provider here.
    details. Check upstream closure, released reservation and actual usage delta
    once per billable call independently of captured row count.
 4. Execution record. Base `ac4bfb164cc16717075818b78dcfbfdf299948ec`,
-   tested code revision `5e0d01bfb5289d84a7f7f699dad3922a4f46be6a`. Later
-   commits change this file only. Remediation rounds 1 to 3 are included.
+   tested code revision `1b2566cb5acde928e8b4fab73d35dee169505049`. Later
+   commits change this file only. Remediation rounds 1 to 4 are included.
    - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
      selects the address from `/v1/models`, receives leading text and two
      fragmented calls, runs the function and replays results in reverse
@@ -63,15 +63,20 @@ No blanket relaxation for Google, discovery route or new provider here.
      `interleaved_calls_keep_their_own_index_and_arguments` covers interleaving.
    - **Item 2.** The existing refusal test is unchanged.
      `test_malformed_tool_history_is_refused_without_dispatch` runs with an
-     eligible OpenAI fallback: mismatched results, truncated arguments, an
-     incomplete call, an unknown call kind and a call or result identifier on
-     a user message are each refused by field with
-     zero deliveries, and a valid history then reaches that fallback. The planner case is
-     `malformed_tool_history_never_moves_to_a_native_fallback`, which also
-     keeps a custom tool call moving to the native provider.
-     `tool_history_rules_match_anthropic_translation` drives the planner and
-     the Anthropic check over every role with each shape of `tool_calls` and
-     `tool_call_id` and requires the same verdict. Over HTTP
+     eligible OpenAI fallback: mismatched results, broken calls, tool members
+     on a user message, assistant media beside a call and mixed, missing or
+     null results are each refused by field with zero deliveries, and a valid
+     history then reaches that fallback. `chat::history` alone decides whether
+     a history is valid; a target only decides whether it can represent it.
+     `message_content_is_judged_by_its_role` and
+     `tool_members_are_judged_by_role_shape_and_pairing` state each verdict
+     and require it of compact and decoded bodies alike. The planner case is
+     `malformed_tool_history_never_moves_to_a_native_fallback`: each malformed
+     turn alone, after and before a valid custom call, for verified and
+     unverified models, with native-first controls. Valid custom calls and user
+     images still reach the fallback there; HTTP ingress refuses custom calls
+     earlier. `tool_results_are_sent_as_written_or_refused` covers standalone
+     preparation. Over HTTP
      dispatch, `tool_choice_and_parallel_permission_translate_separately`
      reads the forced name upstream, and
      `unverified_streamed_tool_requests_are_refused` and
@@ -98,7 +103,7 @@ No blanket relaxation for Google, discovery route or new provider here.
      `kept_tool_arguments_are_charged_until_the_stream_ends` and
      `many_empty_calls_finish_under_constrained_memory`.
    - **Commands, all exit 0.** `mise run dev:test -- wyrd-gateway 'all()'`
-     (111 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
+     (113 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
      `-- wyrd-skald-spec 'test(/openai_chat/)'` (11 passed);
      `mise run test:ingress:journey` (all controls passed, includes `py:setup`; run at
      `bf6e29f3d8`; relay and ingress code are unchanged since);
@@ -109,13 +114,15 @@ No blanket relaxation for Google, discovery route or new provider here.
      `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
      `py:lints`, `py:typecheck`; `git diff --check`.
      The two spec lanes, `check:deps` and `codegen:check` ran at `85517c4a06`;
-     round 3 changed no spec, dependency or generated file.
+     rounds 3 and 4 changed no spec, dependency or generated file.
    - **Falsification.** Removing, one at a time, the planner's history check,
      the block-index check, the argument decode, the provisional-usage rule or
      the growth bound failed the matching unit test in round 1. Round 2 did the
      same for the planner's argument check, its refusal of unreadable calls, the
      usage event types and the total's overflow check. Round 3 did it for the
-     role, empty-name, empty-identifier and empty-list rules.
+     role, empty-name, empty-identifier and empty-list rules. Round 4 did it for
+     planner validation, standalone validation, result content, messages after a
+     custom call and positional objects.
    - **Complexity lints.** Every new or edited `src/` Rust file warns on
      cognitive complexity and function length. Child modules inherit that, so
      long tests in the capture, Google and Jev modules were split as well.

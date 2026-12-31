@@ -106,6 +106,52 @@ Responses item lifecycle. No prompt-based schema enforcement or new IO.
      regard to case. An invalid `pattern` is left to the supplier's own 400.
      Translation to Gemini now also refuses keywords Google ignores.
 
+6. Remediation Round 1. Tested code revision
+   `079e082e758516cdd0e1bafd73173f9fefc0c17b`. The later commit changes this file only. Where it
+   differs from item 5, this record applies.
+   - **F1.** Translation to Gemini refuses `oneOf`, `anyOf` beside a `type`, and
+     any `format` except `date-time`, `date` and `time`: Google documents that it
+     loosens or ignores each. An `anyOf` without a `type` still translates.
+     `each_target_keeps_or_refuses_every_keyword` states the rules;
+     `a_schema_never_moves_to_a_weaker_candidate` and
+     `test_a_schema_no_candidate_can_keep_is_refused_without_dispatch` show no
+     Anthropic-to-Gemini fallback and zero deliveries for `oneOf`, `anyOf`
+     beside a `type` and `minLength`.
+   - **F2.** `test_refused_and_truncated_native_answers_are_not_structured_results`
+     sends the schema on every Responses request, streamed ones included.
+     Truncated JSON never parses into a `Report`, and `status` and
+     `incomplete_details` reach the caller. The client does parse an incomplete
+     answer whose JSON is whole, so the test pins its `incomplete` status, and
+     the setup guide says to check the status first. A typed stream raises
+     instead of returning a final response.
+   - **F3.** Usage is unknown when a subset exceeds its total, an OpenAI total is
+     not input plus output, or a Google total is below its parts. A higher Google
+     total stays known because it also counts tool-use prompts.
+     `contradictory_usage_is_unknown` and
+     `impossible_provider_counts_are_unknown_everywhere` cover normalization.
+     `covered_tokens_count_subsets_once_and_keep_unknown_usage_unknown` covers
+     the ledger, and
+     `test_contradictory_usage_is_unknown_and_keeps_its_reservation` covers
+     settlement and Bifrost for Chat and Responses.
+   - **F4.** The `JsonSchema` descriptions in `capabilities.rs` and
+     `deployment.rs` no longer promise enum capitalization, matching the guide.
+   - **Commands, all exit 0.** `mise run py:setup`; `dev:test` on `wyrd-gateway`
+     (129 passed), `wyrd-spec` `gateway::` (25 passed) and `wyrd-skald-spec`
+     `test(/openai_chat|openai_responses|anthropic|google/)` (47 passed). Under
+     repository Postgres: `test_gateway_openai_client.py` (40 passed), the other
+     Python gateway files including native clients (19 passed),
+     `wyrd-server-gateway --lib` (117 passed), `test:gateway:native:inner` (33
+     passed, 2 skipped) and `test:principals:integration:inner`. Clippy
+     `-D warnings` on `wyrd-spec`, `wyrd-gateway` and `wyrd-server-gateway`;
+     `codegen:check`, `check:deps`, `fmt:check`, `lint:workspace:governance`,
+     `py:lints`, `py:typecheck`, `py:format:check`, `docs:check`;
+     `git diff --check origin/main HEAD`.
+   - **Falsification.** Undoing each Gemini rule, the subset check, either total
+     check or the ledger's subset rule failed the matching unit test.
+   - **Limits.** The supplier is the local mock. An OpenAI-compatible supplier
+     that leaves reasoning out of its completion count but adds it to the total
+     now has unknown usage.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec and wyrd-gateway for schema, usage

@@ -138,7 +138,9 @@ async fn answering() -> MockServer {
 }
 
 /// `(path, x-acme-key)` of every request `upstream` received, in order, after
-/// requiring that none carried another credential or a Wyrd header.
+/// requiring exactly one `x-acme-key` value on each and no other credential:
+/// no other authentication or Wyrd header, and no provider key, all of which
+/// start with `sk-` here, in any other header's values.
 ///
 /// # Panics
 /// Panics when recording is off or a request carried anything else.
@@ -147,16 +149,39 @@ async fn deliveries(upstream: &MockServer) -> Vec<(String, String)> {
     received
         .iter()
         .map(|request| {
-            assert!(
-                request.headers.keys().all(|name| {
-                    let name = name.as_str();
-                    name != "authorization" && !name.contains("wyrd")
-                }),
-                "only the deployment's key authenticates: {:?}",
-                request.headers
-            );
-            let key = request.headers["x-acme-key"].to_str().expect("key header");
-            (request.url.path().to_owned(), key.to_owned())
+            let mut keys = Vec::new();
+            for (name, value) in &request.headers {
+                let (name, value) = (name.as_str(), value.to_str().expect("text header"));
+                if name == "x-acme-key" {
+                    keys.push(value.to_owned());
+                    continue;
+                }
+                let authenticates = ["authorization", "cookie", "key", "token", "wyrd"]
+                    .iter()
+                    .any(|part| name.contains(part));
+                assert!(
+                    !authenticates && !value.contains("sk-"),
+                    "only the deployment's key authenticates, not {name}: {value}"
+                );
+            }
+            assert_eq!(keys.len(), 1, "exactly one key value: {keys:?}");
+            (request.url.path().to_owned(), keys.remove(0))
+        })
+        .collect()
+}
+
+/// First message content of every request `upstream` received, in order, which
+/// names the call that sent it.
+///
+/// # Panics
+/// Panics when recording is off or a body is not JSON.
+async fn messages(upstream: &MockServer) -> Vec<Value> {
+    let received = upstream.received_requests().await.expect("recording");
+    received
+        .iter()
+        .map(|request| {
+            let body: Value = request.body_json().expect("json body");
+            body["messages"][0]["content"].clone()
         })
         .collect()
 }
@@ -219,7 +244,10 @@ async fn a_price_and_destination_change_applies_only_to_calls_admitted_after_it(
 
     let caller = invoker(tenant, 1, [open_access()]);
     let invocation = GatewayInvocation::new(&state);
-    let call = || request("acme/m", None, Duration::from_secs(30));
+    let call = |marker: &str| GatewayCallRequest {
+        body: json!({"model": "acme/m", "messages": [{"role": "user", "content": marker}]}).into(),
+        ..request("acme/m", None, Duration::from_secs(30))
+    };
     let change = async {
         vault.entered.acquire().await.expect("open").forget();
         let destination = format!("{}/new/v1", new.uri());
@@ -247,16 +275,26 @@ async fn a_price_and_destination_change_applies_only_to_calls_admitted_after_it(
             "the held call has not used a destination yet"
         );
         vault.released.add_permits(2);
-        let late = invocation.invoke(&caller, call()).await;
+        let late = invocation.invoke(&caller, call("next")).await;
         (new_price, late.expect("later call completes"))
     };
-    let (early, (new_price, late)) = tokio::join!(invocation.invoke(&caller, call()), change);
+    let (early, (new_price, late)) = tokio::join!(invocation.invoke(&caller, call("held")), change);
     let early = early.expect("held call completes");
     drain_gateway(&state).await;
 
     let sent = |path: &str| vec![(path.to_owned(), "sk-acme".to_owned())];
     assert_eq!(deliveries(&old).await, sent("/old/v1/chat/completions"));
     assert_eq!(deliveries(&new).await, sent("/new/v1/chat/completions"));
+    assert_eq!(
+        messages(&old).await,
+        ["held"],
+        "the held call kept its route"
+    );
+    assert_eq!(
+        messages(&new).await,
+        ["next"],
+        "the next call took the new route"
+    );
     let before = captured(&scribe, early.call_id);
     assert_eq!(before["pricing_versions"], json!([old_price]), "{before}");
     assert_cost(&row_cost(&before), "0.0006");

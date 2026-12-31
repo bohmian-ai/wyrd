@@ -98,19 +98,24 @@ impl HttpProviderDispatch {
     ///
     /// No network client is built: the pooled connection client, retry policy,
     /// and parsed endpoint are the prepared ones every attempt reuses. The
-    /// returned Skald client only pairs them with the credential. It is the
-    /// credential's only holder, so it is never retained here or in
-    /// `deployment`, where another tenant or a rotated-out key could reach it.
-    /// The endpoint policy is applied on every call, before the credential is
-    /// read.
+    /// returned Skald client pairs them with its own copy of the credential
+    /// and serves only this attempt, so neither `self` nor `deployment` ever
+    /// holds one.
+    ///
+    /// The engine resolved `credential` before dispatch and keeps it until the
+    /// attempt ends. The endpoint policy is applied on every call, before the
+    /// plaintext is exposed to build the client. An unusable endpoint is
+    /// therefore refused after resolution, but its client never receives the
+    /// credential.
     ///
     /// `OpenAI` takes bearer authentication; compatible endpoints take any
     /// style; Anthropic takes its `x-api-key` header; Gemini its
     /// `x-goog-api-key` header; Vertex a bearer access token; Jev a bearer API
     /// key. Returns `None`
-    /// for any other combination, a base URL the policy does not admit, a
-    /// missing credential, or a credential or header name that is not a valid
-    /// header.
+    /// for any other combination, a base URL the policy does not admit, or a
+    /// missing credential. Whether the credential is a valid header value is
+    /// not checked here: Skald checks it while building the request headers
+    /// and fails the exchange before sending.
     fn client(
         &self,
         deployment: &PreparedDeployment,

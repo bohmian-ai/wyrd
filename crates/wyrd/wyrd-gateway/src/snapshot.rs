@@ -72,9 +72,9 @@ impl GatewayTenantSnapshot {
 /// attempt. Clones share that one preparation, so a call keeps the destination
 /// it was admitted with after a newer snapshot replaces it.
 ///
-/// It holds no secret. The credential is resolved per attempt and only ever
-/// enters that attempt's client, so rotating a secret needs no new
-/// preparation. It also carries no endpoint policy verdict: dispatch screens
+/// It holds no secret, only the credential's name. The secret is resolved per
+/// attempt from the snapshot's credentials, so rotating an external value
+/// needs no new preparation. It also carries no endpoint policy verdict: dispatch screens
 /// the prepared URL before each attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "ProviderDeployment")]
@@ -93,23 +93,24 @@ struct Prepared {
 
 impl PreparedDeployment {
     /// The parsed base URL of an `OpenAiCompatible` deployment; `None` for a
-    /// built-in adapter, and for a base URL that does not parse, which
-    /// dispatch refuses.
+    /// built-in adapter.
     pub(crate) fn endpoint(&self) -> Option<&Url> {
         self.0.endpoint.as_ref()
     }
 
     /// The header an `ApiKeyHeader` deployment authenticates with; `None` for
-    /// other authentication, and for an invalid name, which dispatch refuses.
+    /// other authentication.
     pub(crate) fn key_header(&self) -> Option<&HeaderName> {
         self.0.key_header.as_ref()
     }
 }
 
 impl From<ProviderDeployment> for PreparedDeployment {
-    /// Prepares `deployment`. An unusable endpoint or header name is kept
-    /// absent rather than refused, so it fails only the attempts on that
-    /// deployment and never the tenant's whole snapshot.
+    /// Prepares `deployment`, whose field types already validated its base URL
+    /// and header name when it was built or decoded. A malformed stored value
+    /// therefore fails decoding of the whole tenant snapshot before this
+    /// conversion runs. Should a validated value still not convert, it is kept
+    /// absent and dispatch refuses the attempts that need it.
     fn from(deployment: ProviderDeployment) -> Self {
         let endpoint = match &deployment.adapter {
             ProviderAdapter::OpenAiCompatible { base_url } => Url::parse(base_url.as_str()).ok(),

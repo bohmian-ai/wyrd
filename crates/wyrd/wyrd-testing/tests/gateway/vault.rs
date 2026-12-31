@@ -327,11 +327,15 @@ impl VaultJourney {
             .expect("the ingress request sends")
     }
 
-    /// Bearer credentials every upstream request carried, in order.
+    /// Bearer credentials every upstream request carried, in order, after
+    /// requiring exactly one `authorization` value on each and no other
+    /// credential: no other authentication or Wyrd header, and no provider key,
+    /// caller token, or Vault token in any other header's values.
     ///
     /// # Panics
     ///
-    /// Panics when the mock is not recording requests.
+    /// Panics when the mock is not recording requests or a request carried
+    /// anything else.
     async fn upstream_bearers(&self) -> Vec<String> {
         self.upstream
             .received_requests()
@@ -339,12 +343,26 @@ impl VaultJourney {
             .expect("request recording is on")
             .iter()
             .map(|request| {
-                request
-                    .headers
-                    .get("authorization")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned()
+                let mut bearers = Vec::new();
+                for (name, value) in &request.headers {
+                    let (name, value) = (name.as_str(), value.to_str().expect("text header"));
+                    if name == "authorization" {
+                        bearers.push(value.to_owned());
+                        continue;
+                    }
+                    let authenticates = ["authorization", "cookie", "key", "token", "wyrd"]
+                        .iter()
+                        .any(|part| name.contains(part));
+                    let leaks = ["sk-", self.admin.as_str(), ROOT_TOKEN]
+                        .iter()
+                        .any(|secret| value.contains(secret));
+                    assert!(
+                        !authenticates && !leaks,
+                        "only the deployment's bearer authenticates, not {name}"
+                    );
+                }
+                assert_eq!(bearers.len(), 1, "exactly one authorization value");
+                bearers.remove(0)
             })
             .collect()
     }

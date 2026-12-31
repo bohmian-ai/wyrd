@@ -38,6 +38,47 @@ fn queries(ran: &[Statement]) -> Vec<&Statement> {
         .collect()
 }
 
+/// Forgets everything counted so far, so the next [`spent`] covers only what
+/// runs after this.
+fn forget(capture: &StatementCapture) {
+    let _ = (capture.take(), capture.take_submissions());
+}
+
+/// The statements run since the last count, none of which may be a Bifrost
+/// query.
+///
+/// # Panics
+/// Panics when a request or a background reload queried Bifrost.
+fn spent(capture: &StatementCapture) -> Vec<Statement> {
+    assert_eq!(capture.take_submissions(), 0, "discovery queried Bifrost");
+    capture.take()
+}
+
+/// Shows that [`spent`] would see a Bifrost query: one HTTP read that makes
+/// one is counted by the same capture.
+///
+/// # Panics
+/// Panics when the read is refused or goes uncounted.
+async fn assert_bifrost_is_counted(journey: &Journey, capture: &StatementCapture) {
+    forget(capture);
+    let now = chrono::Utc::now();
+    let answer = journey
+        .http
+        .post(format!(
+            "{}/v1/tenants/test-tenant-1/observe/attributes",
+            journey.base
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .json(&json!({"signal": "logs", "from": now - chrono::TimeDelta::minutes(1), "to": now}))
+        .send()
+        .await
+        .expect("Bifrost read sends");
+    let status = answer.status();
+    let body = answer.text().await.expect("Bifrost read answers");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(capture.take_submissions() > 0, "a Bifrost read is counted");
+}
+
 /// Reads one page of up to `limit` models as the journey's granted caller.
 ///
 /// # Panics
@@ -102,11 +143,11 @@ async fn capability_pages_admit_subscriptions_from_memory() {
 /// reaches the next pages through the background reload, which no page waits
 /// on. Eight pages a restarted server answers at once share one authority
 /// read, one snapshot read and, when the deployment sells `billing`'s plans,
-/// one policy read. No page reaches a supplier.
+/// one policy read. No page reaches a supplier or queries Bifrost.
 ///
 /// # Panics
-/// Panics when a page fails, omits a model, repeats a read or reaches a
-/// supplier.
+/// Panics when a page fails, omits a model, repeats a read, reaches a supplier
+/// or queries Bifrost.
 async fn read_budget(billing: Option<BillingSimulator>) {
     let capture = StatementCapture::installed(COUNTED);
     let policy_reads = usize::from(billing.is_some());
@@ -127,18 +168,19 @@ async fn read_budget(billing: Option<BillingSimulator>) {
             !capture.take().is_empty(),
             "the capture sees whole requests"
         );
+        forget(capture);
         let warm = page(&journey, 100).await;
         assert_eq!(warm["items"].as_array().map(Vec::len), Some(models));
-        assert_eq!(capture.take(), Vec::new(), "warm: {models}");
+        assert_eq!(spent(capture), Vec::new(), "warm: {models}");
 
         journey = journey.restart().await;
         let policies = &journey.server.state().tenant_policies;
         policies.listening_for_test().await;
         policies.forget_for_test();
-        capture.take();
+        forget(capture);
         let cold = futures_util::future::join_all((0..8).map(|_| page(&journey, 100))).await;
         assert!(cold.iter().all(|answer| *answer == warm));
-        let mut ran = capture.take();
+        let mut ran = spent(capture);
         assert_eq!(reads(&ran, "request", "auth_authorization_rev"), 1);
         assert_eq!(reads(&ran, "request", "gateway_provider_deployments"), 1);
         assert_eq!(reads(&ran, "request", "tenant_policies"), policy_reads);
@@ -154,6 +196,7 @@ async fn read_budget(billing: Option<BillingSimulator>) {
     assert_eq!(cold_statements[0], cold_statements[1], "at either size");
     let supplied = journey.upstream.received_requests().await;
     assert_eq!(supplied.map(|requests| requests.len()), Some(0));
+    assert_bifrost_is_counted(&journey, capture).await;
 }
 
 /// A transaction of the journey's tenant outside the server.
@@ -224,13 +267,13 @@ async fn callers_racing_an_invalidation_share_one_load() {
     deploy(&journey, 1).await;
     journey.settled(heard + 2).await;
     page(&journey, 100).await;
-    capture.take();
+    forget(capture);
 
     let heard = journey.invalidations();
     let conn = connection(&journey).await;
     tokio::join!(race(&journey, 1, 2), relist(conn));
     journey.settled(heard + 1).await;
-    let ran = capture.take();
+    let ran = spent(capture);
     let deployments = "gateway_provider_deployments";
     assert_eq!(reads(&ran, "gateway_snapshot_reload", deployments), 1);
     assert_eq!(queries(&ran).len(), 1, "the reload alone reads: {ran:#?}");
@@ -252,7 +295,7 @@ async fn callers_racing_an_invalidation_share_one_load() {
         conn.commit().await.expect("revocation commits");
     };
     tokio::join!(race(&journey, 2, 0), revoke);
-    let ran = capture.take();
+    let ran = spent(capture);
     assert_eq!(reads(&ran, "request", "auth_authorization_rev"), 1);
     assert_eq!(queries(&ran).len(), 1, "eight callers share it: {ran:#?}");
 }
@@ -274,7 +317,7 @@ async fn a_cold_load_overtaken_by_a_change_is_repeated_once() {
     let journey = journey.restart().await;
     journey.server.state().gateway.snapshots().listening().await;
     let heard = journey.invalidations();
-    capture.take();
+    forget(capture);
 
     let mut holder = connection(&journey).await;
     sqlx::query("LOCK TABLE wyrd.gateway_provider_deployments IN ACCESS EXCLUSIVE MODE")
@@ -308,7 +351,7 @@ async fn a_cold_load_overtaken_by_a_change_is_repeated_once() {
     for answer in pages {
         assert_eq!(answer["items"].as_array().map(Vec::len), Some(2));
     }
-    let ran = capture.take();
+    let ran = spent(capture);
     let deployments = "gateway_provider_deployments";
     let shared = reads(&ran, "request", deployments);
     let reloaded = reads(&ran, "gateway_snapshot_reload", deployments);

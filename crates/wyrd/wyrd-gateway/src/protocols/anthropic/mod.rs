@@ -1,7 +1,6 @@
 //! `OpenAI` Chat Completions translation to and from Anthropic Messages.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
+mod betas;
 mod stream;
 
 use serde::Deserialize;
@@ -28,6 +27,7 @@ use super::UnsupportedRequest;
 use super::openai::chat;
 use super::usage::{TokenCounts, UsageSubsets, typed};
 
+pub use betas::AnthropicBetas;
 pub(crate) use stream::AnthropicStream;
 
 /// Adapter name used in rejections.

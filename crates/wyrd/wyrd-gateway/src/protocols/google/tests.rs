@@ -1,7 +1,5 @@
 //! `GenerateContent` translation and Gemini Decisions through HTTP dispatch.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -429,31 +427,37 @@ fn decisions_compact_and_decoded_bodies_validate_alike() {
     }
 }
 
-/// [`decisions_body`] with its `member` set to `value`.
-fn decisions_with(member: &str, value: Value) -> Value {
-    let mut body = decisions_body();
-    body[member] = value;
-    body
-}
-
-/// Decisions bodies preparation refuses, whether each streams, and the field
-/// its refusal names.
-fn bad_decisions() -> Vec<(Value, bool, &'static str)> {
+/// Decisions bodies with unknown members, Google-undocumented forms, broken
+/// bounds, or streaming are refused by preparation; a Decisions body never
+/// reaches another adapter, and another dialect never reaches Decisions.
+///
+/// # Panics
+///
+/// Panics when an unrepresentable request prepares or names another field.
+#[test]
+fn decisions_bad_forms_are_rejected_before_provider_io() {
+    let gemini = decisions_deployment();
+    let decisions = GatewayOperation::Decisions;
+    let with = |member: &str, value: Value| {
+        let mut body = decisions_body();
+        body[member] = value;
+        body
+    };
     let question = |value: Value| {
         let mut body = decisions_body();
         body["questions"]["billing"] = value;
         body
     };
-    vec![
+    let cases = [
         (
-            decisions_with("generation_config", json!({"temperature": 0.1})),
+            with("generation_config", json!({"temperature": 0.1})),
             false,
             "body",
         ),
-        (decisions_with("tools", json!([])), false, "body"),
-        (decisions_with("input", json!([])), false, "input"),
+        (with("tools", json!([])), false, "body"),
+        (with("input", json!([])), false, "input"),
         (
-            decisions_with(
+            with(
                 "input",
                 json!({"type": "image", "uri": "gs://bucket/a.png", "mime_type": "image/png"}),
             ),
@@ -473,7 +477,7 @@ fn bad_decisions() -> Vec<(Value, bool, &'static str)> {
             "questions.billing.criteria",
         ),
         (
-            decisions_with(
+            with(
                 "questions",
                 json!({"bad key": {"type": "noul", "instructions": "x"}}),
             ),
@@ -481,21 +485,8 @@ fn bad_decisions() -> Vec<(Value, bool, &'static str)> {
             "questions.bad key",
         ),
         (decisions_body(), true, "stream"),
-    ]
-}
-
-/// Decisions bodies with unknown members, Google-undocumented forms, broken
-/// bounds, or streaming are refused by preparation; a Decisions body never
-/// reaches another adapter, and another dialect never reaches Decisions.
-///
-/// # Panics
-///
-/// Panics when an unrepresentable request prepares or names another field.
-#[tokio::test]
-async fn decisions_bad_forms_are_rejected_before_provider_io() {
-    let gemini = decisions_deployment();
-    let decisions = GatewayOperation::Decisions;
-    for (body, stream, field) in bad_decisions() {
+    ];
+    for (body, stream, field) in cases {
         let error = prepare(
             IngressDialect::GeminiDecisions,
             decisions,
@@ -537,19 +528,25 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
             "{ingress:?} {operation:?}"
         );
     }
+}
 
+/// A Decisions body preparation refuses is a rejection that never reaches the
+/// provider.
+///
+/// # Panics
+///
+/// Panics when the attempt is not rejected or the provider receives it.
+#[tokio::test]
+async fn refused_decisions_never_reach_the_provider() {
+    let mut body = decisions_body();
+    body["tools"] = json!([]);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(decisions_answer()))
         .expect(0)
         .mount(&server)
         .await;
-    let result = decisions_attempt(
-        &dispatch(&server),
-        &gemini,
-        &decisions_with("tools", json!([])),
-    )
-    .await;
+    let result = decisions_attempt(&dispatch(&server), &decisions_deployment(), &body).await;
     assert!(
         matches!(
             result,

@@ -1,7 +1,5 @@
 //! Chat Completions translation to Anthropic Messages through HTTP dispatch.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};

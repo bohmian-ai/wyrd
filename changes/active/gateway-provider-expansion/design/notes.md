@@ -183,7 +183,18 @@ BYOK tests establish usage and settlement, never a paid launch.
 
 ## Delivery plan
 
-One change and one specification. Set task boundaries after spec approval.
+Deliver by direct task dependencies. Start TASK-001 and TASK-010
+independently. TASK-002 follows TASK-001. TASK-003, TASK-007, TASK-008
+and TASK-009 independently follow TASK-002. TASK-004 follows TASK-003.
+TASK-005 and TASK-006 independently follow TASK-004. TASK-011 and
+TASK-012 independently follow TASK-010. Start each eligible task as soon
+as its prerequisites have merged and been verified on main. Run
+independent work in isolated worktrees, staggering conflicting writes,
+shared fixtures and packet edits. Preserve reader-before-writer rollout,
+converter and capability co-delivery, and each writer’s compatibility
+and rollback proof. Verify cross-provider and cross-client obligations on
+the integrated change. Group numbers below organize outcomes only and
+impose no additional delivery barriers.
 
 | Order | Result and smallest decisive proof |
 |---|---|
@@ -214,8 +225,8 @@ Rustdoc under [repository policy](../../../../TESTING.md). No benchmarks.
 
 ## Approval boundary
 
-The discovery read, credential identities, qualification matrix and seven
-phases are locked. Claude Code, Codex CLI and Antigravity CLI are required
+The discovery read, credential identities and qualification matrix
+are locked. Claude Code, Codex CLI and Antigravity CLI are required
 in this packet. Gemini and Vertex provider coverage stays unchanged.
 Before specification approval resolve any
 new authentication or authority boundary and any client-required operation

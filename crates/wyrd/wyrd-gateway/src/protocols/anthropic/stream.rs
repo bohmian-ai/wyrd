@@ -3,8 +3,6 @@
 //! This module owns the order an Anthropic answer's events come in: the relay
 //! hands it every event and never reads one itself.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use serde_json::{Map, Value};
 use skald_spec::wire::anthropic_messages::{
     AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields,

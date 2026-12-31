@@ -4,8 +4,6 @@
 //! Chat Completions and Responses streams share content and usage reading but
 //! end, and report errors, differently.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use serde_json::{Value, json};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoiceDelta, OpenAiChatStreamChoice, OpenAiChatStreamChunk, OpenAiUsage,

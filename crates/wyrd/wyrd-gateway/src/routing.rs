@@ -10,8 +10,6 @@
 //! adapter cannot represent the request body is dropped later by
 //! [`CallPlan::retain_representable`].
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use skald_spec::ProviderName;
 use wyrd_spec::gateway::{
     FallbackScope, GatewayCallId, GatewayFallbackOverride, GatewayOperation, ModelRef,

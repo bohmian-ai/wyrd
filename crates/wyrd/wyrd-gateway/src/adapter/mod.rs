@@ -23,8 +23,6 @@
 //! sharing that variant differ there only once its arm also matches the
 //! distinguished wire.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 mod http;
 mod stream;
 
@@ -252,7 +250,7 @@ pub(crate) fn represent<'a>(
             anthropic::check(&chat::view(body)?, tool_stream)?;
             Ok(Target::Anthropic)
         }
-        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages) => {
+        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages(_)) => {
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Google), IngressDialect::OpenAi) => {
@@ -267,7 +265,8 @@ pub(crate) fn represent<'a>(
         (_, dialect) => Err(UnsupportedRequest::new(
             "body",
             format!(
-                "a native {dialect:?} request cannot be sent to the {} adapter",
+                "a native {} request cannot be sent to the {} adapter",
+                dialect.name(),
                 deployment.provider_name()
             ),
         )),

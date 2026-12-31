@@ -12,7 +12,7 @@ depends_on: [TASK-002]
 
 [Phase 6](../design/notes.md#delivery-plan) · [Spec](../spec.md) · [Shared delivery rules](TASK-001-streamed-tools.md#shared-delivery-rules)
 
-TASK-002 supplies combination discovery. Roll out after phase 5.
+TASK-002 supplies combination discovery.
 Extend the existing Chat checks and Anthropic conversion with Skald wire
 owners. Keep native OpenAI behavior and preserve stronger existing
 translations. This slice settles option fidelity separately from the

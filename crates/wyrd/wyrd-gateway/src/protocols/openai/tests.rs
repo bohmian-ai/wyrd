@@ -1,8 +1,6 @@
 //! `OpenAI` pass-through, Embeddings, Images, Audio, Batches and Responses
 //! through HTTP dispatch.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -90,12 +88,11 @@ async fn compatible_passthrough_rewrites_model_and_uses_provider_credential() {
     );
 }
 
-/// A large body with escapes and extension members reaches an
-/// OpenAI-compatible provider byte-identical apart from its model, serialized
-/// once into a buffer sized up front that never grows and keeps little spare
-/// capacity.
+/// A large body with escapes and extension members reaches the provider
+/// byte-identical apart from its model, serialized once into a buffer sized
+/// up front that never grows and keeps little spare capacity.
 #[tokio::test]
-async fn compatible_passthrough_keeps_a_large_extended_body() {
+async fn large_bodies_change_only_their_model_and_serialize_once() {
     let server = MockServer::start().await;
     answer(
         &server,

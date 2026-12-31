@@ -1,8 +1,6 @@
 //! Answer decoding, response capture and credential scrubbing, for every
 //! protocol.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::num::NonZeroU32;
 
 use base64::Engine as _;
@@ -141,23 +139,48 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
     assert_eq!(known, 5, "the cases that carry representable usage");
 }
 
-/// How a native answer maps: `Ok` holds the relayed text, usage, and capture
+/// Usage member of the native answers the mapping tests send.
+const USAGE: &str = r#"{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}"#;
+
+/// A mapped native answer: `Ok` holds the relayed text, usage, and capture
 /// copy; `Err` whether the answer was not JSON at all.
 type Mapped = Result<(String, AttemptUsage, Option<Value>), bool>;
 
-/// A complete `OpenAI` usage object.
-const USAGE: &str = r#"{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}"#;
+/// Maps `body` in two scans, the reference single-pass mapping must equal: a
+/// `RawValue` validation, then a decode of the usage member, or of the whole
+/// answer for `capture`.
+fn two_scans(wire: Wire, body: &str, capture: bool) -> Mapped {
+    let raw = RawValue::from_string(body.to_owned()).map_err(|_| true)?;
+    let text = raw.get().to_owned();
+    if capture {
+        let whole: Value = serde_json::from_str(raw.get()).map_err(|_| false)?;
+        return Ok((text, usage::usage(wire, &whole), Some(whole)));
+    }
+    let usage = usage_member(wire, raw.get())
+        .map_err(|_| false)?
+        .map_or_else(AttemptUsage::default, |member| counted(wire, &member));
+    Ok((text, usage, None))
+}
 
-/// Native answers of each shape the mapping treats differently.
-fn native_answers() -> Vec<(Wire, String)> {
+/// Native answer text maps exactly as [`two_scans`] does: the same trimmed
+/// answer bytes, usage, decoded capture copy, and failure class, from one pass
+/// that keeps the answer's own allocation.
+///
+/// # Panics
+///
+/// Panics when the single pass disagrees with the two scans or copies an
+/// answer it could keep.
+#[test]
+fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
+    let usage = USAGE;
     let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    vec![
-        (Wire::OpenAi, format!(" \n{{\"id\": \"a\", \"usage\": {USAGE}}}\n\n")),
-        (Wire::OpenAi, format!(r#"{{"usage": {{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}, "usage": {USAGE}}}"#)),
-        (Wire::OpenAi, format!(r#"{{"usage": {USAGE}, "text": "\"é\n"}}"#)),
+    let corpus = [
+        (Wire::OpenAi, format!(" \n{{\"id\": \"a\", \"usage\": {usage}}}\n\n")),
+        (Wire::OpenAi, format!(r#"{{"usage": {{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}, "usage": {usage}}}"#)),
+        (Wire::OpenAi, format!(r#"{{"usage": {usage}, "text": "\"é\n"}}"#)),
         (Wire::Google, r#"{"usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}, "usage_metadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}}"#.to_owned()),
         (Wire::Anthropic, json!({"usage": {"input_tokens": u64::MAX, "output_tokens": 1, "cache_read_input_tokens": 1}}).to_string()),
-        (Wire::Jev, format!("[{{\"usage\": {USAGE}}}]")),
+        (Wire::Jev, format!("[{{\"usage\": {usage}}}]")),
         (Wire::OpenAi, "42".to_owned()),
         (Wire::OpenAi, "\"text\"".to_owned()),
         (Wire::OpenAi, "null".to_owned()),
@@ -170,50 +193,14 @@ fn native_answers() -> Vec<(Wire, String)> {
         (Wire::OpenAi, r#"{"n": 1e400}"#.to_owned()),
         (Wire::OpenAi, r#"{"n": -1e400, "usage": null}"#.to_owned()),
         (Wire::OpenAi, r#"{"s": "\ud800"}"#.to_owned()),
-        (Wire::OpenAi, format!(r#"{{"usage": {USAGE}, "deep": {deep}}}"#)),
+        (Wire::OpenAi, format!(r#"{{"usage": {usage}, "deep": {deep}}}"#)),
         (Wire::OpenAi, format!(r#"{{"deep": {}{}}}"#, "[".repeat(126), "]".repeat(126))),
-    ]
-}
-
-/// Maps `body` as the former two-scan path did.
-fn former(wire: Wire, body: &str, capture: bool) -> Mapped {
-    match RawValue::from_string(body.to_owned()) {
-        Err(_) => Err(true),
-        Ok(raw) if capture => serde_json::from_str::<Value>(raw.get())
-            .map(|whole| {
-                (
-                    raw.get().to_owned(),
-                    usage::usage(wire, &whole),
-                    Some(whole),
-                )
-            })
-            .map_err(|_| false),
-        Ok(raw) => usage_member(wire, raw.get())
-            .map(|member| {
-                let usage =
-                    member.map_or_else(AttemptUsage::default, |member| counted(wire, &member));
-                (raw.get().to_owned(), usage, None)
-            })
-            .map_err(|_| false),
-    }
-}
-
-/// Native answer text maps exactly as the former two-scan path did, where
-/// Skald first validated a `RawValue` and the adapter then decoded the
-/// usage member, or the whole answer for capture: the same trimmed answer
-/// bytes, usage, decoded capture copy, and failure class, now from one pass
-/// that keeps the answer's own allocation.
-///
-/// # Panics
-///
-/// Panics when the single pass disagrees with the former path or copies an
-/// answer it could keep.
-#[test]
-fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
+    ];
     let mut outcomes = [0_usize; 3];
-    for (wire, body) in &native_answers() {
+    for (wire, body) in &corpus {
         let wire = *wire;
         for capture in [false, true] {
+            let former = two_scans(wire, body, capture);
             // A reader's buffer usually has spare capacity, which a kept
             // answer keeps rather than shrinking into a fresh allocation.
             let mut text = String::with_capacity(body.len() + 64);
@@ -239,11 +226,7 @@ fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
                     Err(false)
                 }
             };
-            assert_eq!(
-                single,
-                former(wire, body, capture),
-                "{body:?} capture {capture}"
-            );
+            assert_eq!(single, former, "{body:?} capture {capture}");
             if let Ok((answer, ..)) = &single {
                 assert_eq!(
                     kept,
@@ -265,32 +248,16 @@ fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
     );
 }
 
-/// Answers Chat requests of `user` with `status` and `body` of `content_type`.
-async fn answer_user(
-    server: &MockServer,
-    user: &str,
-    status: u16,
-    body: String,
-    content_type: &str,
-) {
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(wiremock::matchers::body_partial_json(json!({"user": user})))
-        .respond_with(ResponseTemplate::new(status).set_body_raw(body, content_type))
-        .mount(server)
-        .await;
-}
-
-/// Dispatch relays a native answer's bytes without surrounding whitespace.
-/// Text that is not JSON fails as an upstream failure, JSON a value decode
-/// refuses fails as rejected, and a refusal still relays.
+/// Through dispatch, a native answer relays without surrounding whitespace and
+/// with the same usage whether or not it is captured, text that is not JSON
+/// fails as an upstream failure, JSON a value decode refuses fails as rejected,
+/// and a refusal still relays.
 ///
 /// # Panics
 ///
-/// Panics when dispatch changes the relayed bytes, reads other usage under
-/// capture, or classifies an answer differently.
+/// Panics when dispatch changes an answer or classifies one differently.
 #[tokio::test]
-async fn dispatched_native_answers_keep_their_bytes_and_failure_class() {
+async fn native_answers_relay_and_fail_by_class_through_dispatch() {
     let server = MockServer::start().await;
     let answer = format!("{{\"id\": \"chatcmpl-1\", \"choices\": [], \"usage\": {USAGE}}}");
     for (user, status, body) in [
@@ -299,7 +266,12 @@ async fn dispatched_native_answers_keep_their_bytes_and_failure_class() {
         ("range", 200, r#"{"n": 1e400}"#.to_owned()),
         ("refused", 400, r#"{"error": {"message": "no"}}"#.to_owned()),
     ] {
-        answer_user(&server, user, status, body, "application/json").await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_partial_json(json!({"user": user})))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
     }
     let dispatch = dispatch(&server);
     let target = deployment("openai/gpt-5", json!("openai"), bearer());
@@ -450,6 +422,16 @@ async fn capturing(
         .await
 }
 
+/// Mounts `body` as the Chat Completions answer to requests from `user`.
+async fn chat_answer(server: &MockServer, user: &str, body: &str, content_type: &str) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(json!({"user": user})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.to_owned(), content_type))
+        .mount(server)
+        .await;
+}
+
 /// Selected capture removes the attempt's credential from a buffered answer
 /// and from streamed events echoing it under innocuous nested keys, while the
 /// caller's bytes stay unchanged; unselected attempts keep nothing, and
@@ -466,30 +448,16 @@ async fn selected_capture_is_scrubbed_bounded_and_leaves_answers_unchanged() {
     let answer = format!(
         r#"{{"id":"c1","choices":[],"meta":{{"echo":{{"note":"{CANARY}"}}}},"x":"\u00e9 é","usage":{{"total_tokens":8,"prompt_tokens":3,"completion_tokens":5}}}}"#
     );
-    answer_user(&server, "buffered", 200, answer.clone(), "application/json").await;
+    chat_answer(&server, "buffered", &answer, "application/json").await;
     let events = format!(
         "data: {{\"id\":\"c1\",\"choices\":[],\"meta\":{{\"echo\":\"{CANARY}\"}}}}\n\ndata: [DONE]\n\n"
     );
-    answer_user(
-        &server,
-        "streamed",
-        200,
-        events.clone(),
-        "text/event-stream",
-    )
-    .await;
+    chat_answer(&server, "streamed", &events, "text/event-stream").await;
     let filler = "x".repeat(GATEWAY_JSON_MAX_BYTES / 2 + 1);
     let oversized = format!(
         "data: {{\"filler\":\"{filler}\"}}\n\ndata: {{\"filler\":\"{filler}\"}}\n\ndata: [DONE]\n\n"
     );
-    answer_user(
-        &server,
-        "oversized",
-        200,
-        oversized.clone(),
-        "text/event-stream",
-    )
-    .await;
+    chat_answer(&server, "oversized", &oversized, "text/event-stream").await;
     let dispatch = dispatch(&server);
     let target = deployment("openai/gpt-5", json!("openai"), bearer());
     let chat = |user: &str, stream: bool| json!({"model": "m", "messages": [], "user": user, "stream": stream});

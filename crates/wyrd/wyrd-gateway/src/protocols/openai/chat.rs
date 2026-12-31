@@ -6,8 +6,6 @@
 //! What a target makes of them stays in the target's own protocol module,
 //! which names itself through the `adapter` argument of each rejection.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Formatter};

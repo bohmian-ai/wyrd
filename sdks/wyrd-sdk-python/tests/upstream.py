@@ -56,6 +56,8 @@ class Receiver:
     holds: dict[str, tuple[threading.Event, threading.Event]] = field(default_factory=dict)
     """The ``(arrived, released)`` events of each held answer, by the request fragment that
     holds it."""
+    refusal: tuple[int, dict[str, Any]] | None = None
+    """Status and JSON body answered to every request instead of its mock answer."""
     answers: dict[str, deque[Answer]] = field(default_factory=dict)
     """Scripted answers by path, each used once in order before the fixed ones."""
 
@@ -262,7 +264,8 @@ IMAGE = {
 class Upstream(BaseHTTPRequestHandler):
     """Mock built-in provider API recording each request into ``upstream``.
 
-    Each route answers its fixed greeting or Noul by default. A chat or
+    Each route answers its fixed greeting or Noul by default; an Anthropic
+    greeting names the requested model, as the provider does. A chat or
     Responses request whose structured output names the ``Verdict`` schema
     gets ``VERDICT``, unless it offers ``wyrd_tool``: then it searches and
     cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
@@ -277,6 +280,9 @@ class Upstream(BaseHTTPRequestHandler):
         self.upstream.record(Delivery(self.path, headers, body))
         if scripted := self.upstream.next_answer(self.path):
             self._answer(scripted)
+        elif self.upstream.refusal:
+            status, refusal = self.upstream.refusal
+            self._send("application/json", json.dumps(refusal), status)
         elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("text/event-stream", _sse([*OPENAI_CHUNKS, "[DONE]"]))
         elif self.path == "/v1/chat/completions" and _verdict(
@@ -345,8 +351,8 @@ class Upstream(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def _send(self, content_type: str, text: str) -> None:
-        self._answer(Answer(text, content_type=content_type))
+    def _send(self, content_type: str, text: str, status: int = 200) -> None:
+        self._answer(Answer(text, status, content_type=content_type))
 
     def _answer(self, answer: Answer) -> None:
         """Send ``answer`` and end the connection the way it names."""

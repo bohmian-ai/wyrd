@@ -12,8 +12,8 @@ depends_on: [TASK-002]
 
 [Phase 6](../design/notes.md#delivery-plan) · [Spec](../spec.md) · [Shared delivery rules](TASK-001-streamed-tools.md#shared-delivery-rules)
 
-Use TASK-002 eligibility and TASK-001 Messages tool semantics. Phase 5
-precedes rollout. Extend existing Responses wire and gateway protocol
+Use TASK-002 eligibility and TASK-001 Messages tool semantics.
+Extend existing Responses wire and gateway protocol
 selection to reach Anthropic Messages. Keep existing native state pinned.
 TASK-008 shares conversion and tests but adds no required state machinery.
 No hosted continuation, lossy Chat intermediate or new storage.

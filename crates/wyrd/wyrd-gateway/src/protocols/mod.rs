@@ -11,8 +11,6 @@
 //! a new event or usage member changes one protocol module. A rule only one
 //! provider needs belongs in that provider's binding, never here.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 pub(crate) mod anthropic;
 pub(crate) mod google;
 pub(crate) mod jev;
@@ -26,7 +24,7 @@ use wyrd_spec::gateway::GatewayCallOutcome;
 
 use wyrd_runtime::resources::ByteCharge;
 
-use anthropic::AnthropicStream;
+use anthropic::{AnthropicBetas, AnthropicStream};
 use openai::ChatChunks;
 use usage::{TokenCounts, UsageSubsets};
 
@@ -35,8 +33,9 @@ use usage::{TokenCounts, UsageSubsets};
 pub enum IngressDialect {
     /// OpenAI-compatible routes: Chat Completions, Responses, and Embeddings.
     OpenAi,
-    /// Native Anthropic Messages produced by Skald.
-    AnthropicMessages,
+    /// Native Anthropic Messages, from an Anthropic client or Skald, with the
+    /// beta capabilities the call enables.
+    AnthropicMessages(AnthropicBetas),
     /// Native Gemini `GenerateContent` produced by Skald.
     GeminiGenerateContent,
     /// Native Vertex `GenerateContent` produced by Skald.
@@ -52,11 +51,35 @@ impl IngressDialect {
     /// carry it in the method instead, and the rest never stream.
     pub(crate) const fn streams_in_body(self) -> bool {
         match self {
-            Self::OpenAi | Self::AnthropicMessages => true,
+            Self::OpenAi | Self::AnthropicMessages(_) => true,
             Self::GeminiGenerateContent
             | Self::VertexGenerateContent
             | Self::Jev
             | Self::GeminiDecisions => false,
+        }
+    }
+
+    /// Beta capabilities the call enables; only native Messages has any.
+    pub(crate) fn betas(self) -> AnthropicBetas {
+        match self {
+            Self::AnthropicMessages(betas) => betas,
+            Self::OpenAi
+            | Self::GeminiGenerateContent
+            | Self::VertexGenerateContent
+            | Self::Jev
+            | Self::GeminiDecisions => AnthropicBetas::default(),
+        }
+    }
+
+    /// Name of the dialect in rejections.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAi",
+            Self::AnthropicMessages(_) => "AnthropicMessages",
+            Self::GeminiGenerateContent => "GeminiGenerateContent",
+            Self::VertexGenerateContent => "VertexGenerateContent",
+            Self::Jev => "Jev",
+            Self::GeminiDecisions => "GeminiDecisions",
         }
     }
 }

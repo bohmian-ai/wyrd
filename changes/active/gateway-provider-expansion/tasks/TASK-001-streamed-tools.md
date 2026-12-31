@@ -147,9 +147,12 @@ exact-model native Messages. TASK-002 adds discovery selection to this same jour
 Apply to every charter in this directory. Follow [revision 1](../spec.md)
 and its [phase order](../design/notes.md#delivery-plan). Land the packet
 with the first slice or earlier. Merge and verify prerequisites before
-dependent rollout. Phase barriers are 001 → 002 → 003 → 004 → {005,006}
-→ 007 → {008,009} → {010,011,012}. Finish each group before the next.
-Check phase completion before marking any task ready. Metadata lists
+dependent rollout. Deliver by direct task dependencies. Start TASK-001
+and TASK-010 independently. TASK-002 follows TASK-001. TASK-003, TASK-007,
+TASK-008 and TASK-009 independently follow TASK-002. TASK-004 follows
+TASK-003. TASK-005 and TASK-006 independently follow TASK-004. TASK-011 and
+TASK-012 independently follow TASK-010. Start each eligible task as soon as
+its prerequisites have merged and been verified on main. Metadata lists
 direct inputs only. Within a phase, common files
 constrain simultaneous edits without creating new behavior dependencies.
 Coordinate shared fixtures,

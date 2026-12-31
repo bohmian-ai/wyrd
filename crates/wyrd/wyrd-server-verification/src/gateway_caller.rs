@@ -11,6 +11,8 @@
 //! one of that lane's model-call permits, so the lane's concurrency is bounded
 //! before the call reaches the gateway's own admission and accounting.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,7 +25,7 @@ use skald_providers::{ProviderError, RemoteProblem};
 use skald_spec::{ProviderRequest, ProviderResponse};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use wyrd_gateway::{IngressDialect, RequestJson, ResponseBody};
+use wyrd_gateway::{AnthropicBetas, IngressDialect, RequestJson, ResponseBody};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{GatewayOperation, ModelRef};
 
@@ -183,7 +185,7 @@ impl WyrdGatewayCaller for ServerWyrdGatewayCaller {
                 IngressDialect::OpenAi | IngressDialect::Jev | IngressDialect::GeminiDecisions => {
                     usage_bound(operation, &body)
                 }
-                IngressDialect::AnthropicMessages => anthropic_usage_bound(&body),
+                IngressDialect::AnthropicMessages(_) => anthropic_usage_bound(&body),
                 IngressDialect::GeminiGenerateContent | IngressDialect::VertexGenerateContent => {
                     google_usage_bound(&body)
                 }
@@ -326,7 +328,7 @@ impl NativeCall {
             ),
             ProviderRequest::AnthropicMessage(body) => (
                 GatewayOperation::ChatCompletions,
-                IngressDialect::AnthropicMessages,
+                IngressDialect::AnthropicMessages(AnthropicBetas::default()),
                 Answer::AnthropicMessages,
                 encode(body)?,
                 Some(model.model.to_string()),

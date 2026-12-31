@@ -1,8 +1,6 @@
 //! Jev `systemone` and its Chat Completions pass-through, through HTTP
 //! dispatch.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -123,27 +121,32 @@ fn jev_with_question(question: Value) -> Value {
     body
 }
 
-/// A Chat request whose user message is ordinary text, not a Jev request.
-fn ordinary_chat() -> Value {
-    json!({"model": "jev/jev-latest",
-        "messages": [{"role": "user", "content": "Is this reply helpful?"}]})
-}
-
-/// Requests preparation refuses for a Jev deployment: dialect, operation, body,
-/// whether it streams, and the field the refusal names.
+/// Bad Jev forms, native broken bounds, chat whose last user message is not a
+/// typed Jev request (ordinary text, a `model` member, non-text parts, an
+/// unknown question form), streaming, and every other dialect are refused by
+/// preparation, so they never reach the provider; Jev bodies never reach
+/// `OpenAI` adapters either. The last user message is read even when a later
+/// assistant turn follows it.
 ///
 /// # Panics
 ///
-/// Never in practice: the replaced members exist in the [`jev_chat`] fixture.
-fn bad_jev_requests() -> Vec<(IngressDialect, GatewayOperation, Value, bool, &'static str)> {
+/// Panics when an unrepresentable request prepares or reaches the provider.
+#[test]
+fn jev_bad_forms_are_rejected_before_provider_io() {
+    let jev = jev_deployment();
     let one = GatewayOperation::SystemOne;
-    let chat = GatewayOperation::ChatCompletions;
     let mut extra = jev_body();
     extra["temperature"] = json!(0.2);
     let mut structured_state = jev_body();
     structured_state["state"] = json!({"answer": "hi"});
+    let chat = GatewayOperation::ChatCompletions;
     let with_model = json!({"model": "jev/jev-latest",
         "messages": [{"role": "user", "content": jev_body().to_string()}]});
+    let mut answered_last = jev_chat();
+    answered_last["messages"]
+        .as_array_mut()
+        .expect("messages")
+        .push(json!({"role": "assistant", "content": "done"}));
     let mut image = jev_chat();
     image["messages"][3]["content"] = json!([
         {"type": "text", "text": "{}"},
@@ -156,7 +159,7 @@ fn bad_jev_requests() -> Vec<(IngressDialect, GatewayOperation, Value, bool, &'s
         json!({"state": "s", "questions": {"helpful": {"type": "essay", "instructions": "x"}}})
             .to_string()
     );
-    vec![
+    let cases = [
         (IngressDialect::Jev, one, extra, false, "body"),
         (IngressDialect::Jev, one, structured_state, false, "body"),
         (
@@ -199,30 +202,8 @@ fn bad_jev_requests() -> Vec<(IngressDialect, GatewayOperation, Value, bool, &'s
             "messages",
         ),
         (IngressDialect::OpenAi, one, jev_body(), false, "operation"),
-    ]
-}
-
-/// Bad Jev forms, native broken bounds, chat whose last user message is not a
-/// typed Jev request (ordinary text, a `model` member, non-text parts, an
-/// unknown question form), streaming, and every other dialect are refused by
-/// preparation, so they never reach the provider; Jev bodies never reach
-/// `OpenAI` adapters either. The last user message is read even when a later
-/// assistant turn follows it.
-///
-/// # Panics
-///
-/// Panics when an unrepresentable request prepares or reaches the provider.
-#[tokio::test]
-async fn jev_bad_forms_are_rejected_before_provider_io() {
-    let jev = jev_deployment();
-    let one = GatewayOperation::SystemOne;
-    let chat = GatewayOperation::ChatCompletions;
-    let mut answered_last = jev_chat();
-    answered_last["messages"]
-        .as_array_mut()
-        .expect("messages")
-        .push(json!({"role": "assistant", "content": "done"}));
-    for (ingress, operation, body, stream, field) in bad_jev_requests() {
+    ];
+    for (ingress, operation, body, stream, field) in cases {
         let error = prepare(ingress, operation, stream, &body, &jev, None).expect_err(field);
         assert_eq!(error.field, field, "{error}");
     }
@@ -247,7 +228,22 @@ async fn jev_bad_forms_are_rejected_before_provider_io() {
             .field,
         "body"
     );
+}
 
+/// A Chat request whose content is ordinary text, not a Jev request.
+fn ordinary_chat() -> Value {
+    json!({"model": "jev/jev-latest",
+        "messages": [{"role": "user", "content": "Is this reply helpful?"}]})
+}
+
+/// A Chat request preparation refuses is a rejection that never reaches Jev.
+///
+/// # Panics
+///
+/// Panics when the attempt is not rejected or the provider receives it.
+#[tokio::test]
+async fn refused_jev_chat_never_reaches_the_provider() {
+    let chat = GatewayOperation::ChatCompletions;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(jev_answer()))

@@ -20,8 +20,6 @@
 //! unterminated so the caller aborts its transport. Either way usage stays unknown. A terminator may itself report
 //! a failed answer, which leaves the stream terminated but failed.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

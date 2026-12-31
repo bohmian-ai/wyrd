@@ -3,8 +3,6 @@
 //! Agreement between `check` and `prepare`, native pass-through, the relay,
 //! and the fixtures each protocol's own tests also drive.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 mod capture;
 
 use std::num::NonZeroU32;
@@ -30,6 +28,7 @@ use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
     StreamEnd,
 };
+use crate::protocols::anthropic::AnthropicBetas;
 use crate::protocols::google::tests::decisions_body;
 use crate::protocols::jev::tests::jev_body;
 use crate::protocols::openai::media::MediaRequest;
@@ -546,7 +545,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     let body = json!({"model": "claude", "max_tokens": 10, "messages": [], "vendor": 1});
     let result = attempt(
         &dispatch,
-        IngressDialect::AnthropicMessages,
+        IngressDialect::AnthropicMessages(AnthropicBetas::default()),
         &anthropic,
         Some("sk-ant"),
         &body,
@@ -703,7 +702,7 @@ fn operations_and_dialects_are_matched_to_the_adapter() {
             "operation",
         ),
         (
-            IngressDialect::AnthropicMessages,
+            IngressDialect::AnthropicMessages(AnthropicBetas::default()),
             GatewayOperation::ChatCompletions,
             &gemini,
             "body",
@@ -876,7 +875,7 @@ async fn native_streams_relay_bytes_and_usage() {
             tokens(3, 5),
         ),
         (
-            IngressDialect::AnthropicMessages,
+            IngressDialect::AnthropicMessages(AnthropicBetas::default()),
             deployment(
                 "anthropic/claude-sonnet-5",
                 json!("anthropic"),
@@ -1218,7 +1217,7 @@ async fn truncation_at_an_event_boundary_ends_in_the_terminal_error() {
     let (bytes, aborted, _) = open_stream(
         &dispatch,
         GatewayOperation::ChatCompletions,
-        IngressDialect::AnthropicMessages,
+        IngressDialect::AnthropicMessages(AnthropicBetas::default()),
         deployment(
             "anthropic/claude-sonnet-5",
             json!("anthropic"),

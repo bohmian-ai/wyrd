@@ -6,9 +6,11 @@
 //! What a target makes of them stays in the target's own protocol module,
 //! which names itself through the `adapter` argument of each rejection.
 
+use std::collections::HashSet;
+use std::fmt::{self, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::value::RawValue;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use skald_spec::wire::borrowed::IgnoredObject;
 use skald_spec::wire::openai_chat::{
@@ -255,30 +257,198 @@ pub(crate) fn data_url(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix("data:")?.split_once(";base64,")
 }
 
-/// Checks a tool call: a function whose arguments are a JSON object, checked
-/// as raw JSON without building it.
+/// Checks that the tool calls of `messages` and their results pair up.
+///
+/// Every call identifier is unique across the conversation, and each turn's
+/// calls are answered exactly once, in any order, by the tool messages right
+/// after it. Consecutive assistant messages form one turn. This is a property
+/// of the conversation, not of one target, so a plan that translates it
+/// applies the rule before choosing among its candidates.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming the message whose call repeats an
+/// identifier or stays unanswered, or the tool message whose `tool_call_id`
+/// matches no waiting call.
+pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
+    let unanswered = |index: usize| {
+        UnsupportedRequest::new(
+            format!("messages[{index}].tool_calls"),
+            "every tool call must be answered by the tool messages right after it",
+        )
+    };
+    let mut seen = HashSet::new();
+    let mut waiting = HashSet::new();
+    let mut caller = 0;
+    let mut previous = "";
+    for (index, message) in messages.iter().enumerate() {
+        let same_turn = message.role == "assistant" && previous == "assistant";
+        if message.role == "tool" {
+            if !message.tool_call_id.is_some_and(|id| waiting.remove(id)) {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_call_id"),
+                    "must match one unanswered tool call of the preceding assistant message",
+                ));
+            }
+        } else if !waiting.is_empty() && !same_turn {
+            return Err(unanswered(caller));
+        }
+        for call in message.tool_calls.iter().flatten() {
+            if !seen.insert(call.id) {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_calls"),
+                    "repeats a tool call id used earlier in the conversation",
+                ));
+            }
+            waiting.insert(call.id);
+            caller = index;
+        }
+        previous = message.role;
+    }
+    if waiting.is_empty() {
+        Ok(())
+    } else {
+        Err(unanswered(caller))
+    }
+}
+
+/// Checks a tool call: a function whose arguments [`replayable`] accepts,
+/// checked without building them.
 ///
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] for a non-function call or arguments that
-/// are not a JSON object.
+/// cannot be replayed.
 pub(crate) fn arguments(
     call: &OpenAiToolCallView<'_>,
     field: &str,
 ) -> Result<(), UnsupportedRequest> {
-    match serde_json::from_str::<&RawValue>(call.function.arguments) {
-        Ok(raw) if call.kind == "function" && raw.get().starts_with('{') => Ok(()),
-        _ => Err(UnsupportedRequest::new(
-            format!("{field}.tool_calls"),
-            "tool calls must be functions whose arguments are a JSON object",
-        )),
+    if call.kind == "function" && replayable(call.function.arguments) {
+        Ok(())
+    } else {
+        Err(not_replayable(field))
     }
 }
 
-/// Decoded arguments of a checked tool call; [`arguments`] admitted only a
-/// JSON object, so the empty-object fallback is never taken.
-pub(crate) fn arguments_value(call: &OpenAiToolCall) -> Value {
-    serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}))
+/// Decoded arguments of `call`, for the target being built.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] for arguments that are not a JSON object,
+/// which [`arguments`] rejects first.
+pub(crate) fn arguments_value(call: &OpenAiToolCall) -> Result<Value, UnsupportedRequest> {
+    serde_json::from_str::<Map<String, Value>>(&call.function.arguments)
+        .map(Value::Object)
+        .map_err(|_| not_replayable("messages"))
+}
+
+/// The rejection of a tool call below `field` that cannot be replayed.
+fn not_replayable(field: &str) -> UnsupportedRequest {
+    UnsupportedRequest::new(
+        format!("{field}.tool_calls"),
+        "tool calls must be functions whose arguments are a JSON object of representable values",
+    )
+}
+
+/// Whether tool-call arguments `text` are a JSON object that decodes, and
+/// reaches a provider again, with the values it was written with.
+///
+/// This one rule judges both a replayed call and a call a stream completes, so
+/// a finished call can always be sent back. Beyond syntax it refuses nesting
+/// and numbers a decode cannot hold, such as `1e400`, and whole numbers past 64
+/// bits, which a decode would round. Other numbers keep their nearest double
+/// and a repeated member its last value, as JSON readers treat both.
+pub(crate) fn replayable(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+        && serde_json::from_str::<Decodable>(text).is_ok()
+        && whole_numbers_fit(text)
+}
+
+/// Whether every number `text`, valid JSON, writes without a fraction or an
+/// exponent fits 64 bits.
+fn whole_numbers_fit(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| matches!(c, '"' | '-' | '0'..='9')) {
+        let (_, token) = rest.split_at(start);
+        if let Some(string) = token.strip_prefix('"') {
+            let mut escaped = false;
+            let end = string.find(|c| {
+                let closes = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closes
+            });
+            rest = end.and_then(|end| string.get(end + 1..)).unwrap_or("");
+            continue;
+        }
+        let end = token
+            .find(|c: char| !matches!(c, '-' | '+' | '.' | 'e' | 'E' | '0'..='9'))
+            .unwrap_or(token.len());
+        let (number, after) = token.split_at(end);
+        if !number.contains(['.', 'e', 'E'])
+            && number.parse::<i64>().is_err()
+            && number.parse::<u64>().is_err()
+        {
+            return false;
+        }
+        rest = after;
+    }
+    true
+}
+
+/// JSON that decodes as a [`Value`], read under the same rules but not kept.
+struct Decodable;
+
+impl<'de> Deserialize<'de> for Decodable {
+    /// Reads one value of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error a [`Value`] decode of the same input returns.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for Decodable {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Self, A::Error> {
+        while members.next_entry::<Self, Self>()?.is_some() {}
+        Ok(self)
+    }
 }
 
 /// Checks that every tool is a non-strict function.

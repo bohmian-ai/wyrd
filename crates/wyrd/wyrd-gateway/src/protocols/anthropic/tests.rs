@@ -6,13 +6,12 @@ use serde_json::{Value, json};
 use wiremock::MockServer;
 use wyrd_spec::gateway::{GatewayCallOutcome, GatewayOperation};
 
-use crate::adapter::Prepared;
 use crate::adapter::tests::{
-    answer, api_key, attempt, deployment, dispatch, events, parsed, payloads, prepare, received,
-    streamed, tokens_with,
+    answer, api_key, attempt, attempt_mode, deployment, dispatch, events, parsed, payloads,
+    prepare, received, streamed, tokens_with,
 };
-use crate::engine::{AttemptResult, AttemptUsage, StreamEnd};
-use crate::protocols::{IngressDialect, UnsupportedRequest};
+use crate::engine::{AttemptResult, AttemptUsage, FailureClass, StreamEnd};
+use crate::protocols::IngressDialect;
 use crate::snapshot::PreparedDeployment;
 
 /// `OpenAI` Chat Completions ingress translates to Anthropic Messages and the
@@ -127,6 +126,16 @@ fn end(index: u64) -> Value {
     json!({"type": "content_block_stop", "index": index})
 }
 
+/// The message start, counting output before any is generated.
+fn start() -> Value {
+    json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}})
+}
+
+/// The start of text block `index`.
+fn text(index: u64) -> Value {
+    json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
+}
+
 /// The stop reason with its final output count.
 fn stop(reason: &str) -> Value {
     json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": 9}})
@@ -135,7 +144,7 @@ fn stop(reason: &str) -> Value {
 /// Streams one tool turn answered by `message_start`, `sent`, and, when
 /// `terminated`, `message_stop`; returns the Chat payloads and relay end.
 async fn turn(sent: &[Value], terminated: bool) -> (Vec<Value>, StreamEnd) {
-    let start = json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}});
+    let start = start();
     let terminal = json!({"type": "message_stop"});
     let mut body = String::new();
     for event in std::iter::once(&start)
@@ -239,6 +248,16 @@ async fn broken_tool_streams_never_finish() {
             true,
         ),
         (
+            "arguments no decode can hold",
+            vec![
+                open.clone(),
+                fragment(0, "{\"a\":1e400}"),
+                end(0),
+                stop("tool_use"),
+            ],
+            true,
+        ),
+        (
             "arguments that are not an object",
             vec![open.clone(), fragment(0, "[]"), end(0), stop("tool_use")],
             true,
@@ -262,6 +281,55 @@ async fn broken_tool_streams_never_finish() {
         (
             "reused block",
             with(&[call(0, "toolu_b", "time"), end(0), stop("tool_use")]),
+            true,
+        ),
+        (
+            "call in an ended text block",
+            vec![
+                text(0),
+                end(0),
+                open.clone(),
+                fragment(0, "{}"),
+                end(0),
+                stop("tool_use"),
+            ],
+            true,
+        ),
+        (
+            "text in an ended call block",
+            with(&[text(0), end(0), stop("tool_use")]),
+            true,
+        ),
+        (
+            "end of a block that never opened",
+            with(&[end(7), stop("tool_use")]),
+            true,
+        ),
+        ("block ended twice", with(&[end(0), stop("tool_use")]), true),
+        (
+            "unended text block",
+            with(&[text(1), stop("tool_use")]),
+            true,
+        ),
+        (
+            "text delta inside a call",
+            vec![
+                open.clone(),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "{}"}}),
+                end(0),
+                stop("tool_use"),
+            ],
+            true,
+        ),
+        (
+            "second message_start inside a call",
+            vec![
+                open.clone(),
+                start(),
+                fragment(0, "{}"),
+                end(0),
+                stop("tool_use"),
+            ],
             true,
         ),
         (
@@ -333,30 +401,124 @@ async fn length_and_refusal_inside_a_call_keep_their_outcome() {
     }
 }
 
-/// Prepares streamed `body` for the verified model.
+/// `message_start` counts output before it is generated. An answer whose
+/// `message_delta` never replaces that count still finishes for the caller, but
+/// reports no usage to the caller or to accounting.
+#[tokio::test]
+async fn missing_or_malformed_final_usage_stays_unknown() {
+    for usage in [
+        None,
+        Some(Value::Null),
+        Some(json!({})),
+        Some(json!({"output_tokens": null})),
+        Some(json!({"output_tokens": "9"})),
+        Some(json!({"output_tokens": -1})),
+    ] {
+        let mut stop = stop("tool_use");
+        let members = stop.as_object_mut().expect("object");
+        members.remove("usage");
+        members.extend(usage.clone().map(|usage| ("usage".to_owned(), usage)));
+        let (chunks, relay) = turn(
+            &[
+                call(0, "toolu_a", "weather"),
+                fragment(0, "{}"),
+                end(0),
+                stop,
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(
+            chunks.last().expect("finish")["choices"][0]["finish_reason"],
+            "tool_calls",
+            "{usage:?}"
+        );
+        assert!(
+            chunks.iter().all(|chunk| chunk["usage"].is_null()),
+            "{usage:?}: {chunks:?}"
+        );
+        assert_eq!(
+            (relay.outcome, relay.usage),
+            (GatewayCallOutcome::Succeeded, AttemptUsage::default()),
+            "{usage:?}"
+        );
+    }
+}
+
+/// Dispatches streamed `body` for the verified model over HTTP and returns the
+/// attempt with every body the provider received.
+async fn dispatched(body: &Value) -> (AttemptResult, Vec<Value>) {
+    let server = MockServer::start().await;
+    events(&server, "/v1/messages", "").await;
+    let result = attempt_mode(
+        &dispatch(&server),
+        IngressDialect::OpenAi,
+        &verified(),
+        Some("key"),
+        body,
+        true,
+    )
+    .await;
+    let received = server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).expect("json body"))
+        .collect();
+    (result, received)
+}
+
+/// The one body the provider received for streamed `body`.
 ///
-/// # Errors
+/// # Panics
 ///
-/// Returns the refusal of preparation, which precedes any dispatch.
-fn prepared(body: &Value) -> Result<Value, UnsupportedRequest> {
-    let target = verified();
-    match prepare(
+/// Panics when the request is refused or sent other than once.
+async fn sent(body: &Value) -> Value {
+    let (result, mut received) = dispatched(body).await;
+    assert!(
+        matches!(result, AttemptResult::Completed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(received.len(), 1, "{body}");
+    received.remove(0)
+}
+
+/// The member streamed `body` is refused for, before the provider receives
+/// anything.
+///
+/// # Panics
+///
+/// Panics when the request is accepted or reaches the provider.
+async fn refused(body: &Value) -> String {
+    let (result, received) = dispatched(body).await;
+    assert!(
+        matches!(
+            result,
+            AttemptResult::Failed {
+                class: FailureClass::Rejected,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert!(received.is_empty(), "{body} was sent: {received:?}");
+    prepare(
         IngressDialect::OpenAi,
         GatewayOperation::ChatCompletions,
         true,
         body,
-        &target,
+        &verified(),
         None,
-    )? {
-        Prepared::Anthropic(request) => Ok(serde_json::to_value(request).expect("serializes")),
-        other => panic!("translated request expected, got {other:?}"),
-    }
+    )
+    .expect_err("refused")
+    .field
 }
 
 /// Each tool choice and the parallel switch reach Anthropic as its own
-/// control, separately and together.
-#[test]
-fn tool_choice_and_parallel_permission_translate_separately() {
+/// control, separately and together, with the forced function's name.
+#[tokio::test]
+async fn tool_choice_and_parallel_permission_translate_separately() {
     let named = json!({"type": "function", "function": {"name": "time"}});
     for (extra, expected) in [
         (json!({}), Value::Null),
@@ -380,15 +542,15 @@ fn tool_choice_and_parallel_permission_translate_separately() {
             json!({"type": "none"}),
         ),
     ] {
-        let sent = prepared(&tool_turn(&extra)).expect("supported choice");
+        let sent = sent(&tool_turn(&extra)).await;
         assert_eq!(sent["tool_choice"], expected, "{extra}");
     }
 }
 
-/// What was not verified together with streamed tools is refused before
-/// dispatch, naming the member.
-#[test]
-fn unverified_streamed_tool_requests_are_refused() {
+/// What was not verified together with streamed tools never reaches the
+/// provider, and the refusal names the member.
+#[tokio::test]
+async fn unverified_streamed_tool_requests_are_refused() {
     let function = json!({"name": "w", "parameters": {"type": "object"}, "strict": true});
     let allowed = json!({"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}});
     let schema =
@@ -406,16 +568,15 @@ fn unverified_streamed_tool_requests_are_refused() {
             "messages[0].content[1]",
         ),
     ] {
-        let error = prepared(&tool_turn(&extra)).expect_err(field);
-        assert_eq!(error.field, field, "{error}");
+        assert_eq!(refused(&tool_turn(&extra)).await, field);
     }
 }
 
 /// Results reach Anthropic under their own call in the order the caller
 /// returned them, and a history whose calls and results do not pair up is
 /// refused before dispatch.
-#[test]
-fn history_pairs_every_call_with_one_result() {
+#[tokio::test]
+async fn history_pairs_every_call_with_one_result() {
     let user = json!({"role": "user", "content": "hi"});
     let calls = |ids: &[&str]| {
         let calls: Vec<Value> = ids
@@ -426,12 +587,11 @@ fn history_pairs_every_call_with_one_result() {
     };
     let result =
         |id: &str| json!({"role": "tool", "tool_call_id": id, "content": format!("{id} result")});
-    let send = |messages: Value| prepared(&tool_turn(&json!({"messages": messages})));
+    let turn = |messages: Value| tool_turn(&json!({"messages": messages}));
 
-    let sent =
-        send(json!([user, calls(&["a", "b"]), result("b"), result("a")])).expect("paired history");
+    let paired = turn(json!([user, calls(&["a", "b"]), result("b"), result("a")]));
     assert_eq!(
-        sent["messages"],
+        sent(&paired).await["messages"],
         json!([
             {"role": "user", "content": [{"type": "text", "text": "hi"}]},
             {"role": "assistant", "content": [
@@ -444,14 +604,15 @@ fn history_pairs_every_call_with_one_result() {
             ]},
         ])
     );
-    send(json!([
-        user,
+    // Consecutive assistant messages form one turn.
+    let merged = [
+        user.clone(),
         calls(&["a"]),
         calls(&["b"]),
         result("a"),
-        result("b")
-    ]))
-    .expect("consecutive assistant messages form one turn");
+        result("b"),
+    ];
+    sent(&turn(json!(merged))).await;
 
     for (messages, field) in [
         (
@@ -476,7 +637,6 @@ fn history_pairs_every_call_with_one_result() {
         ),
         (json!([user, calls(&["a"])]), "messages[1].tool_calls"),
     ] {
-        let error = send(messages).expect_err(field);
-        assert_eq!(error.field, field, "{error}");
+        assert_eq!(refused(&turn(messages)).await, field);
     }
 }

@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
 use skald_providers::{EndpointPolicy, MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
+use skald_spec::wire::openai_chat::OpenAiToolCall;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
@@ -22,6 +23,7 @@ use crate::engine::{
 };
 use crate::protocols::IngressDialect;
 use crate::protocols::openai::batch::{BatchAction, BatchInput};
+use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
 use crate::{BuiltinEndpoints, PreparedDeployment, RequestJson};
 
@@ -1123,4 +1125,45 @@ async fn failed_and_incomplete_responses_streams_end_failed() {
         assert_eq!(String::from_utf8(bytes).expect("utf-8"), body);
         assert_eq!(end.outcome, GatewayCallOutcome::Failed, "response.{kind}");
     }
+}
+
+/// Tool-call arguments are accepted exactly when they replay as they were
+/// written: a JSON object whose nesting and numbers a decode holds, with whole
+/// numbers inside 64 bits. Accepted text always decodes for the target.
+#[test]
+fn only_arguments_that_replay_unchanged_are_accepted() {
+    let deep = |levels: usize| format!("{{\"a\":{}{}}}", "[".repeat(levels), "]".repeat(levels));
+    for (text, accepted) in [
+        ("{}", true),
+        (" {\"city\": \"Oslo\"} ", true),
+        (
+            "{\"a\":[1,-2.5,1e30,true,null],\"b\":{\"c\":18446744073709551615,\"d\":-9223372036854775808}}",
+            true,
+        ),
+        ("{\"a\\\"1\":\"99999999999999999999 \\\\\"}", true),
+        (&deep(100), true),
+        ("", false),
+        ("[]", false),
+        ("null", false),
+        ("{\"a\":", false),
+        ("{} {}", false),
+        ("{\"a\":1e400}", false),
+        ("{\"a\":18446744073709551616}", false),
+        ("{\"a\":[\"\\\\\",-9223372036854775809]}", false),
+        (&deep(200), false),
+    ] {
+        assert_eq!(chat::replayable(text), accepted, "{text}");
+        let call: OpenAiToolCall = serde_json::from_value(json!({
+            "id": "a", "type": "function", "function": {"name": "w", "arguments": text},
+        }))
+        .expect("tool call");
+        if accepted {
+            chat::arguments_value(&call).expect("accepted arguments decode");
+        }
+    }
+    let unbuildable: OpenAiToolCall = serde_json::from_value(json!({
+        "id": "a", "type": "function", "function": {"name": "w", "arguments": "{\"a\":1e400}"},
+    }))
+    .expect("tool call");
+    chat::arguments_value(&unbuildable).expect_err("never replaced by an empty object");
 }

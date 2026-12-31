@@ -17,8 +17,9 @@ use wyrd_spec::gateway::{
 use wyrd_spec::ids::ProviderDeploymentName;
 
 use crate::adapter::check;
+use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
-use crate::protocols::{IngressDialect, UnsupportedRequest};
+use crate::protocols::{IngressDialect, UnsupportedRequest, Wire};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 
@@ -168,12 +169,15 @@ impl CallPlan {
     ///
     /// Runs before admission so an unrepresentable request never reaches a
     /// provider or consumes budget, while a request some candidate can carry
-    /// still routes to it.
+    /// still routes to it. A tool history no provider could follow is not a
+    /// matter of representation: it refuses the call as [`Self::check_history`]
+    /// describes instead of moving it to a fallback.
     ///
     /// # Errors
     ///
     /// Returns the first [`UnsupportedRequest`] when no candidate can
-    /// represent the request; the plan is then empty.
+    /// represent the request, or the malformed history's; the plan is then
+    /// empty.
     pub fn retain_representable(
         &mut self,
         ingress: IngressDialect,
@@ -182,6 +186,10 @@ impl CallPlan {
         media: Option<&MediaRequest>,
     ) -> Result<(), UnsupportedRequest> {
         let operation = self.operation;
+        if let Err(error) = self.check_history(ingress, body) {
+            self.candidates.clear();
+            return Err(error);
+        }
         let mut first = None;
         self.candidates.retain(|candidate| {
             match check(
@@ -204,6 +212,38 @@ impl CallPlan {
             Some(error) if self.candidates.is_empty() => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// Checks the tool history of a Chat Completions `body` that Anthropic
+    /// would translate before any native candidate sees it.
+    ///
+    /// Without it Anthropic alone would drop out and the same malformed history
+    /// would reach a later candidate. A plan that starts at a native `OpenAI`
+    /// candidate is left to that provider's judgement, and one candidate to
+    /// its own check, which applies the same rule. A body that is not a Chat
+    /// request at all is likewise left to the candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`chat::history`] returns.
+    fn check_history(
+        &self,
+        ingress: IngressDialect,
+        body: &RequestJson,
+    ) -> Result<(), UnsupportedRequest> {
+        let translated = ingress == IngressDialect::OpenAi
+            && self.operation == GatewayOperation::ChatCompletions
+            && self.candidates.len() > 1
+            && self
+                .candidates
+                .iter()
+                .map(|candidate| candidate.deployment.provider().protocol(self.operation))
+                .take_while(|wire| *wire != Wire::OpenAi)
+                .any(|wire| wire == Wire::Anthropic);
+        if !translated {
+            return Ok(());
+        }
+        chat::view(body).map_or(Ok(()), |view| chat::history(&view.messages))
     }
 }
 
@@ -549,6 +589,74 @@ mod tests {
             models(&chat),
             ["chat/gpt-4o"],
             "an ordinary chat body is not a Jev request"
+        );
+    }
+
+    /// A tool history no provider could follow refuses the whole call when
+    /// Anthropic would translate it, even for a model it cannot stream tools
+    /// on, rather than reaching the native fallback behind it. The same plan
+    /// still falls back with a valid history, and a call that starts at the
+    /// native provider is left to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a malformed history keeps a candidate or a valid one loses
+    /// the native fallback.
+    #[test]
+    fn malformed_tool_history_never_moves_to_a_native_fallback() {
+        let anthropic: PreparedDeployment = serde_json::from_value(json!({
+            "name": "claude",
+            "adapter": "anthropic",
+            "auth": {"api_key_header": {"header": "x-api-key", "credential": "key"}},
+        }))
+        .expect("anthropic deployment decodes");
+        let snap = snapshot(
+            vec![anthropic, deployment("chat", None, None)],
+            json!({"rules": [{"scope": "global", "candidates": [
+                model("claude/claude-sonnet-4-6"), model("chat/gpt-4o"),
+            ]}]}),
+        );
+        let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "3 C"});
+        let retained = |requested: &str, results: &[Value]| {
+            let call = json!({"id": "a", "type": "function", "function": {"name": "w", "arguments": "{}"}});
+            let mut messages = vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": null, "tool_calls": [call]}),
+            ];
+            messages.extend_from_slice(results);
+            let body = RequestJson::from(json!({
+                "model": "m", "max_completion_tokens": 8, "stream": true, "messages": messages,
+                "tools": [{"type": "function", "function": {"name": "w"}}],
+            }));
+            let mut plan = chat(&snap, requested);
+            let kept = plan.retain_representable(IngressDialect::OpenAi, true, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let malformed = [
+            (vec![result("z")], "messages[2].tool_call_id"),
+            (vec![result("a"), result("a")], "messages[3].tool_call_id"),
+            (vec![], "messages[1].tool_calls"),
+        ];
+        for (results, field) in &malformed {
+            for requested in ["claude/claude-sonnet-4-6", "claude/claude-sonnet-5"] {
+                assert_eq!(
+                    retained(requested, results),
+                    (Err((*field).to_owned()), Vec::new()),
+                    "{requested}"
+                );
+            }
+            assert_eq!(
+                retained("chat/gpt-4o", results),
+                (Ok(()), vec!["chat/gpt-4o".to_owned()])
+            );
+        }
+        assert_eq!(
+            retained("claude/claude-sonnet-4-6", &[result("a")]).1,
+            ["claude/claude-sonnet-4-6", "chat/gpt-4o"]
+        );
+        assert_eq!(
+            retained("claude/claude-sonnet-5", &[result("a")]).1,
+            ["claude/claude-sonnet-4-6", "chat/gpt-4o"]
         );
     }
 }

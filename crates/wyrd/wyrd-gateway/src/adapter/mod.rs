@@ -275,8 +275,8 @@ pub(crate) fn prepare<'a>(
             Target::Anthropic => Prepared::Anthropic(Box::new(anthropic::request(
                 chat::request(body)?,
                 model.as_str(),
-            ))),
-            Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?))),
+            )?)),
+            Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?)?)),
         },
     )
 }

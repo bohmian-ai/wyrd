@@ -52,3 +52,12 @@ Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review`.
 - **All findings closed:** F1 (PR #363 Governance with `wyrd-gateway` crate-root opt-in, 0 `#[allow]`), F2 (`strace -e abbrev=none -s 0` full-tree tracing, 17 unreadable trace rejections, TCP + `sendmmsg` bypass self-checks), F3 (all 6 observed betas + incoming/outgoing `anthropic-version`), F4 (`claude-sonnet-4-6` buffered/streamed model identity), Rustdoc.
 - **Verified evidence:** `test:gateway:coding-clients claude`, `test:gateway:native:inner` (27/27), `wyrd-server-gateway --lib` (110/110), `wyrd-gateway` + `wyrd-skald-providers` `--lib` (169/169), `py:test:gateway:native:inner` (9/9), `test:ingress:journey`, `test:principals:integration`, Clippy `-D warnings`, `lint:workspace:governance` (base `95ac55b08122`), `fmt:check`, `check:deps`, `codegen:check`, `py:lints`, `py:typecheck`, `docs:check`, `git diff --check`.
 - No open findings. Ready for PR and immediate merge.
+
+## TASK-012 · 2026-12-31 (Round 2 PASS)
+
+**PASS** at candidate `a67b18b32a2b26129bf0e111942a2446a456a8dc` (tested code `ff9c97e85d`, merged with `origin/main` `87de7954b3` at `29da06e196`).
+Independent Codex `gpt-6.3-astra`, medium effort, read-only `$wyrd-task-review`.
+
+- **All findings closed:** F1 (exact seeded value whole-line read check + complete carried summary in a single part), F2 (`binary()` requires exit 0 and exact first version token with 7-case self-check), trace-reader netlink/port-0/multi-URL updates (22 refusal fixtures), denied-only `play.googleapis.com` telemetry check, signed replay, cancellation EOF, and published Antigravity CLI 1.6.7 docs.
+- **Verified evidence:** `mise run test:gateway:coding-clients antigravity` and `claude` (both exit 0), `docs:check`, `py:lints`, `ruff check`, `ruff format --check --config line-length=100`, `lint:workspace:governance` (0 changed Rust files), `git diff --check`.
+- No open findings. Ready for PR and immediate merge.

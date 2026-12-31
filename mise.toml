@@ -349,11 +349,12 @@ dir = "sdks/wyrd-sdk-python"
 run = "uv run python -m pytest -q -m integration tests/integration/gateway/test_gateway_native_clients.py"
 
 [tasks."test:gateway:coding-clients"]
-description = """Complete a stock coding CLI's session through the gateway (`mise run test:gateway:coding-clients claude`).
+description = """Complete a stock coding CLI's session through the gateway (`mise run test:gateway:coding-clients claude`,
+or `antigravity`).
 Requires Linux strace and the exact CLI version the journey names on PATH and fails naming whichever is missing,
 so no other lane runs it.
 Credential-free: every supplier is a controlled local receiver."""
-usage = 'arg "<client>" help="CLI to qualify" { choices "claude" }'
+usage = 'arg "<client>" help="CLI to qualify" { choices "claude" "antigravity" }'
 depends = ["py:setup"]
 env = { PYTHONPATH = "sdks/wyrd-sdk-python" }
 run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner \

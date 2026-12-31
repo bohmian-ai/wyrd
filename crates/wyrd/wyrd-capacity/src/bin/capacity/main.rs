@@ -269,13 +269,13 @@ mod tests {
     use crate::{gateway, query, verification};
 
     /// The host the test declarations measure on.
-    const HOST: &str = "AMD Ryzen 9 9950X 16-Core Processor, 32 CPU / 91 GiB, linux";
+    pub(crate) const HOST: &str = "AMD Ryzen 9 9950X 16-Core Processor, 32 CPU / 91 GiB, linux";
 
     /// Another host, whose records never calibrate an L2 rate on [`HOST`].
     const OTHER_HOST: &str = "Apple M4 Max, 16 CPU / 64 GiB, macos";
 
     /// Adjusts a repetition the scripted workload returns.
-    type Script = Box<dyn FnMut(&Step, Phase, &mut Repetition) + Send>;
+    pub(crate) type Script = Box<dyn FnMut(&Step, Phase, &mut Repetition) + Send>;
 
     /// The repository root that holds `benchmarks/`.
     fn repository() -> PathBuf {
@@ -297,7 +297,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the engine refuses the arguments.
-    fn declare(
+    pub(crate) fn declare(
         engine: Engine,
         level: Level,
         rest: &[&str],
@@ -436,7 +436,10 @@ mod tests {
 
     /// Runs `declaration` through the shared lifecycle on a quiet host with
     /// `script`, returning the record and the workload's calls.
-    async fn execute(declaration: Declaration, script: Script) -> (Record, Vec<(String, Phase)>) {
+    pub(crate) async fn execute(
+        declaration: Declaration,
+        script: Script,
+    ) -> (Record, Vec<(String, Phase)>) {
         let calls = Arc::default();
         let mut workload = Scripted {
             declaration: declaration.clone(),

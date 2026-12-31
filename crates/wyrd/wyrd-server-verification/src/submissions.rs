@@ -82,6 +82,8 @@ use super::fault::Hold;
 use super::group_commit::CommitError;
 use super::runner::{HostedLease, LateRelease, VerifierRunner, lifecycle_write};
 use super::scheduler::InFlight;
+#[cfg(feature = "bench")]
+use super::telemetry::{record_admissions, withdraw_admissions};
 
 /// One queued execution whose input Scribe acknowledged, or one refused
 /// before it had any.
@@ -702,6 +704,20 @@ impl OutboxSink for SubmissionSink {
                 admitted: current.remove(&submission.execution_id),
             }));
         }
+        #[cfg(feature = "bench")]
+        let queued: Vec<ExecutionId> = submissions
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| matches!(outcome, SubmissionOutcome::Accepted))
+            .map(|(submission, _)| submission.execution_id)
+            .chain(admitted.iter().filter_map(|outcome| match outcome {
+                EnqueueOutcome::Enqueued(execution) => Some(*execution),
+                _ => None,
+            }))
+            .chain(activated.iter().copied())
+            .collect();
+        #[cfg(feature = "bench")]
+        record_admissions(queued.iter().copied());
         let committed = conn.commit().await;
         #[cfg(any(test, feature = "test-support"))]
         let committed = if committed.is_ok()
@@ -716,6 +732,8 @@ impl OutboxSink for SubmissionSink {
         };
         if let Err(error) = committed {
             if error.proves_rollback() {
+                #[cfg(feature = "bench")]
+                withdraw_admissions(queued);
                 for item in &submitted {
                     item.record(None);
                 }

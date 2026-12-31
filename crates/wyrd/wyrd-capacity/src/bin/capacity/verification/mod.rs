@@ -438,7 +438,7 @@ fn work_metrics() -> Vec<Metric> {
 
 /// The metrics only the queued steps fill.
 fn queued_metrics() -> Vec<Metric> {
-    let commit = "server: per queued execution, its admission until its winning completion committed (`verification.queued.committed`), drain included; nearest-rank bucket bounds of the server's timing histograms";
+    let commit = "server: per queued execution, its admission commit being sent until its winning completion was observed committed (`verification.queued.committed`), both on the server process's one monotonic clock, drain included; nearest-rank bucket bounds of the server's timing histograms";
     let wait = "server: claimable until claimed (`wyrd_verification_queue_wait_seconds`), drain included; bucket bounds";
     ["commit_p50_ms", "commit_p95_ms", "commit_p99_ms"]
         .map(|id| Metric::raw(id, "ms", commit))
@@ -448,7 +448,7 @@ fn queued_metrics() -> Vec<Metric> {
             Metric::raw(
                 "outstanding_depth",
                 "executions",
-                "server: the time-averaged executions outstanding, the window's committed executions' summed submission-to-commit time over its seconds (Little's law); below the step's depth, the refill could not keep up",
+                "server: the time-averaged executions outstanding, the time every admitted execution was held between the window's two snapshots over the seconds between them, those still uncommitted at its end included; below the step's depth, the refill could not keep up",
             ),
             Metric::raw(
                 "driver_headroom",
@@ -914,6 +914,17 @@ fn direct(
         Criterion::every("no-lost-evidence", "lost_writes", &answered, Op::Le, 0.0),
         Criterion::every("reconciled", "unreconciled", &conversed, Op::Le, 0.0),
     ];
+    if !queued.is_empty() {
+        // Zero limits no latency: these only hold each window to the p99
+        // sample floor.
+        base.criteria.extend(
+            [
+                ("commit-samples", "commit_p99_ms"),
+                ("queue-wait-samples", "queue_wait_p99_ms"),
+            ]
+            .map(|(id, metric)| Criterion::every(id, metric, &queued, Op::Ge, 0.0).percentile(99)),
+        );
+    }
     if !paced.is_empty() {
         base.criteria.extend(
             [
@@ -1516,6 +1527,7 @@ mod tests {
                 .collect();
             let mut expected = vec!["no-errors", "no-lost-evidence"];
             expected.extend((check == "canonical").then_some("reconciled"));
+            expected.extend(["commit-samples", "queue-wait-samples"]);
             assert_eq!(judged, expected, "{id}");
             for metric in [
                 "commit_p99_ms",

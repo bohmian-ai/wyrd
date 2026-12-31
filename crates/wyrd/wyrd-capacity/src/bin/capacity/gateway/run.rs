@@ -1063,6 +1063,7 @@ mod tests {
             series: Vec::new(),
             scans: Vec::new(),
             metrics,
+            held: std::collections::BTreeMap::new(),
             dropped: 0,
             invalid_labels: 0,
         }

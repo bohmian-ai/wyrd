@@ -63,7 +63,8 @@ and staged Variant filters), every `ui-sql` page, and the
   to a selection. The summary marks every reading diagnostic.
 - `--release` measures the non-LTO `bench:build:release` binaries instead of
   the default `dist` ones, for a fast local rebuild. The record's
-  `build.profile` names the one measured; compare records of one profile.
+  `build.profile` names the one measured; compare records of one profile. A
+  sweep of any profile but `dist` is never published to history.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
   `--pace <requests/s>` offers every window open loop at that rate.
 
@@ -424,17 +425,23 @@ What each engine covers:
     execution: the driver waits on the server's one running count. Throughput
     counts completions committed inside the window, and the count must equal
     the accepted submissions once the queue drains, or the window is
-    INVALID. Read `commit_p99_ms` (submission to commit),
-    `queue_wait_p99_ms`, `outstanding_depth` (the depth actually held),
+    INVALID, as is one with under 1,000 samples behind either p99. Read
+    `commit_p99_ms` (admission to commit, on the server's own clock),
+    `queue_wait_p99_ms`, `outstanding_depth` (the average depth held,
+    executions still unfinished at the window's end included),
     `verifications_after_window` and `driver_headroom`.
   - **The complete readback.** After the last window, every L1 Verification
     case reads back every execution it was acknowledged for, warmup
-    included, and checks its verdict, input and full detail. The record
+    included, and checks its Verifier, subject, verdict, input and full
+    detail, each requirement's id and kind of check included. The record
     keeps the expected and matched counts, bytes and seconds. One execution
     missing, duplicated or wrong, or a readback that does not fit the
     150 s drain and capture allowance, makes the case INVALID.
     The case then publishes what Scribe still holds, inside the same
-    allowance, and keeps the time as `publication_seconds`.
+    allowance, and keeps the time as `publication_seconds`. A warmup that
+    was refused, lost evidence, returned a wrong verdict or disagrees with
+    the provider also makes the case INVALID; its times and counts are
+    never reported.
   - **How to read a row.** Overhead varies with the load the server
     carries, and a closed loop fixes only the client count. Each step
     records `server_concurrency`, the average number of executions in

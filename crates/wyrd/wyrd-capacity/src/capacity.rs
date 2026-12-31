@@ -463,6 +463,8 @@ pub struct Population {
     pub scans: Vec<IntervalScan>,
     /// Every standard metric series the window's later snapshot holds.
     pub metrics: Vec<IntervalMetric>,
+    /// Nanoseconds of admitted work held inside the window, by boundary.
+    pub held: std::collections::BTreeMap<String, u64>,
     /// Why the population is incomplete or untrustworthy; empty when it is
     /// complete.
     pub invalid: Vec<String>,
@@ -605,7 +607,7 @@ impl Population {
         let mut invalid = Vec::new();
         if interval.dropped > 0 {
             invalid.push(format!(
-                "{} observations overflowed the server's series bounds and were dropped",
+                "{} observations were dropped: past the server's series bounds, or of work it never saw admitted",
                 interval.dropped
             ));
         }
@@ -638,6 +640,7 @@ impl Population {
             series: interval.series,
             scans: interval.scans,
             metrics: interval.metrics,
+            held: interval.held,
             invalid,
             ..Self::default()
         }
@@ -1496,6 +1499,7 @@ mod tests {
             series,
             scans,
             metrics: Vec::new(),
+            held: std::collections::BTreeMap::new(),
             dropped,
             invalid_labels,
         };
@@ -1562,7 +1566,7 @@ mod tests {
         assert_eq!(
             broken.invalid,
             [
-                "2 observations overflowed the server's series bounds and were dropped",
+                "2 observations were dropped: past the server's series bounds, or of work it never saw admitted",
                 "3 requests declared an unknown benchmark case or phase",
                 "`bifrost.query` (success, case none, phase none) has 1 durations outside the trackable range",
                 "`bifrost.query` (success, case none, phase none) recorded 1 elapsed observations for 2 requests",

@@ -269,7 +269,7 @@ impl Sweep {
     /// The commit of a sweep that may enter history, or why it may not:
     /// a standard routine sweep (no `--cases`, `--profile` or `--pace`)
     /// whose every case is VALID and was measured from the same clean
-    /// commit.
+    /// commit in a `dist` build.
     ///
     /// # Errors
     ///
@@ -307,6 +307,12 @@ impl Sweep {
                 .ok_or_else(|| format!("{name} holds no engine record"))?;
             if engine.dirty {
                 return Err(format!("{name} was measured from a dirty tree"));
+            }
+            if engine.build["profile"] != "dist" {
+                return Err(format!(
+                    "{name} was measured from a `{}` build, not `dist`",
+                    engine.build["profile"].as_str().unwrap_or("unnamed")
+                ));
             }
             commits.insert(engine.commit);
         }
@@ -1872,14 +1878,15 @@ mod tests {
     /// case records, without artifact directories or diagnostics, under
     /// `benchmarks/history/l1/<category>/<stamp>-<sha9>/`, once; a sweep
     /// chosen by `--cases`, profiled, paced, with an INVALID case or
-    /// measured dirty never does; and a file over the 1 MiB limit leaves
-    /// history unchanged.
+    /// measured dirty or from any build but `dist` never does; and a file
+    /// over the 1 MiB limit leaves history unchanged.
     #[test]
     fn eligible_sweeps_publish_compact_records_to_history() {
         let root = tempfile::tempdir().expect("root");
         let mut record = engine_record(130.0, 10.0);
         record.dirty = false;
         record.commit = "0123456789abcdef".to_owned();
+        record.build["profile"] = serde_json::json!("dist");
         let fixture = root.path().join("fixture.json");
         std::fs::write(&fixture, serde_json::to_vec(&record).expect("json")).expect("fixture");
         let mut sweep = faked(
@@ -1943,6 +1950,13 @@ mod tests {
                 .expect_err("dirty")
                 .contains("dirty")
         );
+        for profile in [serde_json::json!("release"), serde_json::Value::Null] {
+            let mut other: serde_json::Value = serde_json::from_slice(&saved).expect("json");
+            other["record"]["build"]["profile"] = profile;
+            std::fs::write(&case_file, serde_json::to_vec(&other).expect("json")).expect("other");
+            let refused = sweep.historical(&swept).expect_err("not a dist build");
+            assert!(refused.contains("not `dist`"), "{refused}");
+        }
         std::fs::write(&case_file, &saved).expect("clean again");
 
         let history = root.path().join("benchmarks/history/l1/bifrost-reads");

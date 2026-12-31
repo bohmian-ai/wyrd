@@ -29,6 +29,9 @@ use wyrd_server_foundation::metrics::{
     VERIFICATION_RUN_FAILURES_TOTAL, VERIFICATION_SUBMIT_SECONDS, VERIFICATION_VERIFIER_SECONDS,
 };
 use wyrd_server_http::middleware::metrics::RequestArrival;
+#[cfg(feature = "bench")]
+use wyrd_spec::ids::ExecutionId;
+#[cfg(feature = "bench")]
 use wyrd_sql::queries::verifier_executions::Settlement;
 
 /// One measured `[start, end)` interval on the process-monotonic clock.
@@ -557,26 +560,43 @@ const AGENT_BOUNDARY: &str = "verification.agent";
 #[cfg(feature = "bench")]
 const COMPLETION_BOUNDARY: &str = "verification.queued.committed";
 
-/// Credit one queued execution `admitted` then, whose completion was just
-/// committed as `settlement`, to a benchmark.
+/// Hold each of `executions`, about to be admitted by one commit, as
+/// outstanding for a benchmark until its win commits.
 ///
-/// Called once a transaction commits and before anyone is answered, so a
+/// Called before that commit is sent, so no execution completes unheld. An
+/// execution that ends without a win stays outstanding.
+#[cfg(feature = "bench")]
+pub(crate) fn record_admissions(executions: impl IntoIterator<Item = ExecutionId>) {
+    wyrd_benchmark::admit(COMPLETION_BOUNDARY, identities(executions));
+}
+
+/// Stop holding `executions`, whose admission is proven rolled back.
+#[cfg(feature = "bench")]
+pub(crate) fn withdraw_admissions(executions: impl IntoIterator<Item = ExecutionId>) {
+    wyrd_benchmark::withdraw(COMPLETION_BOUNDARY, identities(executions));
+}
+
+/// Credit the wins among `settled`, every completion one transaction just
+/// committed, to a benchmark as one batch.
+///
+/// Called once the transaction commits and before anyone is answered, so a
 /// lost reply keeps its credit. Only a win is credited: the replay that
-/// follows one, and a stale lease, add nothing. Without `bench` it does
-/// nothing.
-pub(crate) fn record_commit(admitted: Instant, settlement: Settlement) {
-    #[cfg(not(feature = "bench"))]
-    let _ = (admitted, settlement);
-    #[cfg(feature = "bench")]
-    if settlement == Settlement::Applied && wyrd_benchmark::enabled() {
-        wyrd_benchmark::record_timing(
-            &tracing::Span::none(),
-            COMPLETION_BOUNDARY,
-            wyrd_benchmark::SUCCESS,
-            admitted.elapsed(),
-            None,
-        );
-    }
+/// follows one, and a stale lease, add nothing.
+#[cfg(feature = "bench")]
+pub(crate) fn record_commit(settled: impl IntoIterator<Item = (ExecutionId, Settlement)>) {
+    let won = settled
+        .into_iter()
+        .filter(|(_, settlement)| *settlement == Settlement::Applied)
+        .map(|(execution, _)| execution);
+    wyrd_benchmark::commit(COMPLETION_BOUNDARY, identities(won));
+}
+
+/// The recorder's identity of each of `executions`.
+#[cfg(feature = "bench")]
+fn identities(executions: impl IntoIterator<Item = ExecutionId>) -> impl Iterator<Item = u128> {
+    executions
+        .into_iter()
+        .map(|execution| execution.as_uuid().as_u128())
 }
 
 /// Total length of the union of `intervals`.
@@ -811,17 +831,17 @@ mod tests {
     fn only_the_wins_of_a_batch_are_credited() {
         wyrd_benchmark::install().expect("the benchmark recorder installs");
         let before = wyrd_benchmark::snapshot();
-        let admitted = Instant::now()
-            .checked_sub(Duration::from_millis(20))
-            .expect("invariant: the monotonic clock is past 20 ms");
-        for settlement in [
+        let batch = [
             Settlement::Applied,
             Settlement::Replayed,
             Settlement::StaleLease,
             Settlement::Applied,
-        ] {
-            record_commit(admitted, settlement);
-        }
+        ]
+        .map(|settlement| (ExecutionId::new_v7(), settlement));
+        record_admissions(batch.map(|(execution, _)| execution));
+        std::thread::sleep(Duration::from_millis(20));
+        record_commit(batch);
+        record_commit(batch.map(|(execution, _)| (execution, Settlement::Replayed)));
         let interval = wyrd_benchmark::snapshot()
             .since(&before)
             .expect("one process");
@@ -829,13 +849,13 @@ mod tests {
             panic!("one series: {:?}", interval.series);
         };
         assert_eq!(
-            (series.boundary.as_ref(), series.count),
-            (COMPLETION_BOUNDARY, 2)
+            (series.boundary.as_ref(), series.count, interval.dropped),
+            (COMPLETION_BOUNDARY, 2, 0)
         );
         assert!(
             series
                 .elapsed
-                .maximum()
+                .quantile(0.0)
                 .is_some_and(|bucket| bucket.highest >= 20_000_000)
         );
     }

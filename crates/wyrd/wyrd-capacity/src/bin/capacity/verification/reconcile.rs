@@ -8,10 +8,12 @@
 //! slice are open-ended, so together the slices cover everything the tenant
 //! ever ran and an execution nobody was acknowledged for is found too.
 //! Nothing is sampled: an execution counts as reconciled only when it has
-//! exactly one completed summary with the expected verdict, one input equal
-//! to what its arrival sent, and one output whose reconstructed detail is
-//! what its Verifier must record.
+//! exactly one completed summary with the expected verdict from the exact
+//! Verifier and subject its arrival named, one input equal to what that
+//! arrival sent, and one output whose reconstructed detail is what its
+//! Verifier must record.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -24,7 +26,9 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use wyrd_client::Bifrost;
-use wyrd_spec::ids::ExecutionId;
+use wyrd_client::state::WyrdState;
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{RequirementDetails, VerificationOutcome};
 
@@ -56,6 +60,50 @@ pub(super) struct Owed {
     pub sequence: u64,
     /// The call made.
     pub op: Op,
+}
+
+/// The exact Cards every owed execution must name.
+#[derive(Debug, Clone)]
+pub(super) struct Identities {
+    /// The observed Model.
+    subject: CardUid,
+    /// Each bound Verifier, by name.
+    verifiers: BTreeMap<String, CardUid>,
+}
+
+impl Identities {
+    /// The Model and Verifiers bound in `state`'s pulled bundle; every
+    /// application binds the same ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the bundle lacks the Model or resolved no UID
+    /// for one of them.
+    pub(super) fn of(state: &WyrdState) -> Result<Self> {
+        let resolved = |card: &wyrd_spec::reference::CardRef| {
+            card.uid
+                .clone()
+                .ok_or_else(|| format!("the bundle resolved no UID for {}", card.name))
+        };
+        let mut verifiers = BTreeMap::new();
+        for (key, _) in state.cards_of_kind(CardKind::Verifier) {
+            let card = state.card_ref_by_key(key)?;
+            verifiers.insert(card.name.to_string(), resolved(card)?);
+        }
+        Ok(Self {
+            subject: resolved(state.card_ref("model")?)?,
+            verifiers,
+        })
+    }
+
+    /// Whether `verifier` and `subject` are the Cards an `op` arrival names.
+    fn own(&self, op: Op, verifier: &str, subject: &str) -> bool {
+        self.subject.to_string() == subject
+            && self
+                .verifiers
+                .get(op.verifier())
+                .is_some_and(|uid| uid.to_string() == verifier)
+    }
 }
 
 /// What a readback found, complete or not.
@@ -110,6 +158,8 @@ struct Found {
 
 /// One read of one slice, judged row by row.
 struct Slice<'a> {
+    /// The Cards they must name.
+    cards: &'a Identities,
     /// The executions owed, in id order.
     owed: &'a [Owed],
     /// What was found for each.
@@ -122,8 +172,9 @@ struct Slice<'a> {
 
 impl<'a> Slice<'a> {
     /// A read of `owed`, sorted by execution, that has seen no row.
-    fn new(owed: &'a [Owed]) -> Self {
+    fn new(cards: &'a Identities, owed: &'a [Owed]) -> Self {
         Self {
+            cards,
             owed,
             found: vec![Found::default(); owed.len()],
             unexpected: 0,
@@ -146,8 +197,9 @@ impl<'a> Slice<'a> {
             .ok()
     }
 
-    /// Judges one published summary.
-    fn summary(&mut self, execution: &str, status: &str, verdict: &str) {
+    /// Judges one published summary: its execution, status, verdict,
+    /// Verifier UID, and subject UID.
+    fn summary(&mut self, [execution, status, verdict, verifier, subject]: [&str; 5]) {
         let Some(at) = self.position(execution) else {
             self.unexpected += 1;
             self.name(|| format!("execution {execution} was never acknowledged"));
@@ -160,6 +212,12 @@ impl<'a> Slice<'a> {
             self.name(|| format!("execution {execution} is `{status}` without a verdict"));
         }
         self.found[at].verdict = verdict;
+        if !self.cards.own(self.owed[at].op, verifier, subject) {
+            self.found[at].wrong = true;
+            self.name(|| {
+                format!("execution {execution} names Verifier {verifier} and subject {subject}")
+            });
+        }
     }
 
     /// Judges one retained `input` or `output` row holding `document`. Rows
@@ -240,6 +298,8 @@ impl<'a> Slice<'a> {
 struct Readback {
     /// The reader of the benchmark tenant.
     bifrost: Bifrost,
+    /// The Cards everything owed must name.
+    cards: Identities,
     /// Everything owed, in id order.
     owed: Vec<Owed>,
     /// The next slice to read.
@@ -289,7 +349,7 @@ impl Readback {
         });
         let range = format!("TRUE{from_id}{to_id}");
         let summaries = format!(
-            "SELECT execution_id, status, verdict FROM bifrost.verification.executions WHERE {range}"
+            "SELECT execution_id, status, verdict, verifier_card_uid, subject_card_uid FROM bifrost.verification.executions WHERE {range}"
         );
         let history = format!(
             "SELECT execution_id, kind, CASE WHEN kind = 'input' THEN to_json(inputs) ELSE to_json(output) END \
@@ -297,9 +357,11 @@ impl Readback {
         );
         let until = Instant::now() + VISIBLE_WAIT;
         let slice = loop {
-            let mut slice = Slice::new(&self.owed[from..to]);
-            self.rows(&summaries, |row| slice.summary(row[0], row[1], row[2]))
-                .await?;
+            let mut slice = Slice::new(&self.cards, &self.owed[from..to]);
+            self.rows(&summaries, |row| {
+                slice.summary([row[0], row[1], row[2], row[3], row[4]]);
+            })
+            .await?;
             self.rows(&history, |row| slice.history(row[0], row[1], row[2]))
                 .await?;
             if !slice.trails() || Instant::now() >= until {
@@ -367,11 +429,12 @@ fn each(batch: &RecordBatch, row: &mut impl FnMut(&[&str])) -> Result<()> {
     Ok(())
 }
 
-/// Reads back everything `owed` through `bifrost` until done or `deadline`,
-/// and returns what was found by then; one that ran out of time is not
+/// Reads back everything `owed` of `cards` through `bifrost` until done or
+/// `deadline`, and returns what was found by then; one that ran out of time is not
 /// [`Reconciled::complete`] and keeps its counts.
 pub(super) async fn reconcile(
     bifrost: Bifrost,
+    cards: Identities,
     mut owed: Vec<Owed>,
     deadline: Instant,
 ) -> Reconciled {
@@ -390,6 +453,7 @@ pub(super) async fn reconcile(
     let twice = !problems.is_empty();
     let readback = Arc::new(Readback {
         bifrost,
+        cards,
         total: Mutex::new(Reconciled {
             expected: owed.len() as u64,
             problems,
@@ -437,11 +501,47 @@ pub(super) async fn reconcile(
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use wyrd_spec::ids::ExecutionId;
+    use wyrd_spec::ids::{CardUid, ExecutionId};
 
-    use super::{Owed, Slice};
+    use super::{Identities, Owed, Slice};
     use crate::verification::run::Op;
-    use crate::verification::workload::{AGENTS, canonical_context, failing};
+    use crate::verification::workload::{
+        AGENTS, CANONICAL, CANONICAL_VERIFIER, SINGLE, SINGLE_VERIFIER, canonical_context, failing,
+    };
+
+    /// A Card UID nothing else has.
+    fn uid() -> CardUid {
+        CardUid::from_uuid(ExecutionId::new_v7().as_uuid()).expect("a UUIDv7")
+    }
+
+    /// The Cards a tenant resolved: the Model and both Verifiers.
+    fn cards() -> Identities {
+        Identities {
+            subject: uid(),
+            verifiers: [SINGLE_VERIFIER, CANONICAL_VERIFIER]
+                .map(|name| (name.to_owned(), uid()))
+                .into(),
+        }
+    }
+
+    /// The right summary of `owed`, whose execution prints as `id`, naming
+    /// the exact `verifier` and `subject`.
+    fn summary<'a>(owed: &Owed, id: &'a str, [verifier, subject]: [&'a str; 2]) -> [&'a str; 5] {
+        let verdict = if failing(owed.sequence) {
+            "failed"
+        } else {
+            "passed"
+        };
+        [id, "completed", verdict, verifier, subject]
+    }
+
+    /// The UIDs of `op`'s Verifier and the subject in `cards`.
+    fn named(cards: &Identities, op: Op) -> [String; 2] {
+        [
+            cards.verifiers[op.verifier()].to_string(),
+            cards.subject.to_string(),
+        ]
+    }
 
     /// `count` executions owed for `op`'s arrivals `0..count`, in id order.
     fn owed(op: Op, count: u64) -> Vec<Owed> {
@@ -457,8 +557,23 @@ mod tests {
     }
 
     /// The retained output of arrival `sequence` of `op`, each Agent having
-    /// run `calls` clean `code.run` operations.
+    /// run `calls` clean `code.run` operations; each check is the one the
+    /// benchmark's own Verifier Card declares.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the Card is not valid.
     fn output(op: Op, sequence: u64, calls: usize) -> Value {
+        let card = if op == Op::Canonical {
+            CANONICAL
+        } else {
+            SINGLE
+        };
+        let card = serde_json::to_value(
+            wyrd_spec::format::yaml::from_str(card).expect("a valid Verifier Card"),
+        )
+        .expect("json");
+        let check = |index: usize| card["spec"]["requirements"][index]["check"].clone();
         let outcome = if failing(sequence) {
             "failed"
         } else {
@@ -467,15 +582,15 @@ mod tests {
         let mut requirements = vec![json!({
             "id": "asserted", "statement": "d is yes.", "outcome": outcome,
             "reason": "assert", "citations": [],
-            "check": { "kind": "assert", "path": "inputs.context.d", "operator": "equals", "expected": "yes" },
+            "check": check(0),
         })];
         if op == Op::Canonical {
-            requirements.extend(AGENTS.iter().map(|agent| {
+            requirements.extend(AGENTS.iter().enumerate().map(|(index, agent)| {
                 json!({
                     "id": agent, "statement": "reads", "outcome": "passed", "reason": "read",
                     "citations": [{ "slot": "context", "locator": { "json_pointer": "/sequence" } }],
                     "data": { "agent": agent, "sequence": sequence.to_string() },
-                    "check": { "kind": "assert", "path": "inputs.context.d", "operator": "equals", "expected": "yes" },
+                    "check": check(index + 1),
                     "tool_calls": vec![json!({
                         "tool": "code.run", "arguments": {}, "output_sha256": "0".repeat(64), "returned_bytes": 1,
                     }); calls],
@@ -492,16 +607,16 @@ mod tests {
 
     /// Reads the right rows of every execution of `owed` but those `skip`
     /// picks into a slice.
-    fn read(owed: &[Owed], skip: impl Fn(&Owed) -> bool) -> Slice<'_> {
-        let mut slice = Slice::new(owed);
+    fn read<'a>(
+        cards: &'a Identities,
+        owed: &'a [Owed],
+        skip: impl Fn(&Owed) -> bool,
+    ) -> Slice<'a> {
+        let mut slice = Slice::new(cards, owed);
         for owed in owed.iter().filter(|owed| !skip(owed)) {
             let id = owed.execution.to_string();
-            let verdict = if failing(owed.sequence) {
-                "failed"
-            } else {
-                "passed"
-            };
-            slice.summary(&id, "completed", verdict);
+            let [verifier, subject] = named(cards, owed.op);
+            slice.summary(summary(owed, &id, [&verifier, &subject]));
             slice.history(&id, "input", &input(owed.sequence));
             slice.history(
                 &id,
@@ -522,10 +637,10 @@ mod tests {
     #[test]
     fn one_lost_execution_of_many_is_found() {
         for op in [Op::Assert, Op::Canonical] {
-            let owed = owed(op, 40);
-            let (reconciled, unexpected, problems) = read(&owed, |_| false).close();
+            let (cards, owed) = (cards(), owed(op, 40));
+            let (reconciled, unexpected, problems) = read(&cards, &owed, |_| false).close();
             assert_eq!((reconciled, unexpected), (40, 0), "{problems:?}");
-            let lost = read(&owed, |owed| owed.sequence == 33);
+            let lost = read(&cards, &owed, |owed| owed.sequence == 33);
             assert!(lost.trails(), "a missing row may still be published");
             let (reconciled, _, problems) = lost.close();
             assert_eq!(reconciled, 39);
@@ -534,44 +649,70 @@ mod tests {
     }
 
     /// A row that contradicts its arrival is never reconciled and never
-    /// waited for: another arrival's input, a wrong verdict, an Agent
-    /// without its tool call, a second summary, and an execution nobody was
-    /// acknowledged for.
+    /// waited for: another arrival's input, a wrong verdict, another Verifier
+    /// or subject, an Agent without its tool call, a requirement judged by
+    /// the other kind of check, one missing or named otherwise, a second
+    /// summary, and an execution nobody was acknowledged for.
     ///
     /// # Panics
     ///
     /// Panics when any of them passes.
     #[test]
     fn contradicting_rows_never_reconcile() {
-        let owed = owed(Op::Canonical, 2);
-        let of = |sequence| {
-            owed.iter()
-                .find(|owed| owed.sequence == sequence)
-                .expect("owed")
-                .execution
-                .to_string()
-        };
-        let id = of(0);
-        let judge = |verdict: &str, input: &str, output: &str| {
-            let mut slice = read(&owed, |owed| owed.sequence == 0);
-            slice.summary(&id, "completed", verdict);
+        let (cards, owed) = (cards(), owed(Op::Canonical, 2));
+        let first = *owed.iter().find(|owed| owed.sequence == 0).expect("owed");
+        let id = first.execution.to_string();
+        let [verifier, subject] = named(&cards, Op::Canonical);
+        let right = summary(&first, &id, [&verifier, &subject]);
+        let judge = |summary: [&str; 5], input: &str, output: &Value| {
+            let mut slice = read(&cards, &owed, |owed| owed.sequence == 0);
+            slice.summary(summary);
             slice.history(&id, "input", input);
-            slice.history(&id, "output", output);
+            slice.history(&id, "output", &output.to_string());
             let trails = slice.trails();
             (slice.close().0, trails)
         };
-        let own = output(Op::Canonical, 0, 1).to_string();
-        assert_eq!(judge("passed", &input(0), &own), (2, false));
-        assert_eq!(judge("passed", &input(2), &own), (1, false), "its input");
-        assert_eq!(judge("failed", &input(0), &own), (1, false), "its verdict");
-        let silent = output(Op::Canonical, 0, 0).to_string();
-        assert_eq!(judge("passed", &input(0), &silent), (1, false), "its tools");
+        let own = output(Op::Canonical, 0, 1);
+        assert_eq!(judge(right, &input(0), &own), (2, false));
+        assert_eq!(judge(right, &input(2), &own), (1, false), "its input");
+        for (at, wrong, what) in [
+            (2, "failed".to_owned(), "its verdict"),
+            (3, named(&cards, Op::Assert)[0].clone(), "its Verifier"),
+            (4, uid().to_string(), "its subject"),
+        ] {
+            let mut summary = right;
+            summary[at] = &wrong;
+            assert_eq!(judge(summary, &input(0), &own), (1, false), "{what}");
+        }
 
-        let mut twice = read(&owed, |_| false);
-        twice.summary(&id, "completed", "passed");
+        let silent = output(Op::Canonical, 0, 0);
+        assert_eq!(judge(right, &input(0), &silent), (1, false), "its tools");
+        let checks = [0, 1].map(|at| own["requirements"][at]["check"].clone());
+        let mut asserted = own.clone();
+        asserted["requirements"][1]["check"] = checks[0].clone();
+        let mut judged = own.clone();
+        judged["requirements"][0]["check"] = checks[1].clone();
+        for wrong in [asserted, judged] {
+            assert_eq!(judge(right, &input(0), &wrong), (1, false), "a check kind");
+        }
+        let single = output(Op::Assert, 0, 0);
+        let details = |output: &Value| {
+            serde_json::from_value::<super::Output>(output.clone())
+                .expect("a valid output")
+                .requirements
+        };
+        assert!(Op::Assert.recorded(&details(&single)));
+        let mut renamed = single.clone();
+        renamed["requirements"][0]["id"] = json!("other");
+        assert!(!Op::Assert.recorded(&details(&renamed)), "a requirement id");
+        assert!(!Op::Assert.recorded(&details(&own)), "another Verifier's");
+
+        let mut twice = read(&cards, &owed, |_| false);
+        twice.summary(right);
         assert_eq!(twice.close().0, 1, "a second summary");
-        let mut stray = read(&owed, |_| false);
-        stray.summary(&ExecutionId::new_v7().to_string(), "completed", "passed");
+        let mut stray = read(&cards, &owed, |_| false);
+        let unknown = ExecutionId::new_v7().to_string();
+        stray.summary([&unknown, "completed", "passed", &verifier, &subject]);
         assert_eq!((stray.trails(), stray.close().1), (false, 1));
     }
 }

@@ -4,7 +4,7 @@
 //! with the `bench` feature, so an ordinary build holds no registry, series,
 //! histogram, or snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{
     LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::recorder::{self, IntervalMetric, MAX_METRIC_SERIES, MetricSnapshot};
 use crate::{
     CLOCK, HIGHEST_METRIC, HIGHEST_NS, HIGHEST_SCAN, LOWEST_NS, MAX_SCAN_SERIES, MAX_SERIES,
-    SIGNIFICANT_DIGITS,
+    SIGNIFICANT_DIGITS, SUCCESS, UNLABELLED, enabled,
 };
 
 /// The process's benchmark registry.
@@ -141,6 +141,36 @@ struct Scan {
     out_of_range: u64,
 }
 
+/// The work admitted at one boundary that has not finished there, and the
+/// time all that did spent admitted.
+#[derive(Default)]
+struct Held {
+    /// When each unfinished piece of work was admitted.
+    admitted: HashMap<u128, Instant>,
+    /// Summed admitted time of the work no longer held.
+    ended: Duration,
+}
+
+impl Held {
+    /// Stops holding `work` at `now` and returns how long it was held, or
+    /// `None` when it never was.
+    fn end(&mut self, work: u128, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.admitted.remove(&work)?);
+        self.ended += elapsed;
+        Some(elapsed)
+    }
+
+    /// Nanoseconds of admitted work up to `now`, the unfinished included.
+    fn nanos(&self, now: Instant) -> u64 {
+        let held: Duration = self
+            .admitted
+            .values()
+            .map(|admitted| now.saturating_duration_since(*admitted))
+            .sum();
+        u64::try_from((self.ended + held).as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
 /// The process's cumulative benchmark timings and standard metrics, each
 /// series under its own lock.
 pub(crate) struct Registry {
@@ -148,15 +178,18 @@ pub(crate) struct Registry {
     started: Instant,
     /// This process's identity, fresh on every start.
     process: String,
-    /// Held shared while a request records its timing parts and exclusively
-    /// while a snapshot copies the timing series, so no snapshot divides a
-    /// request's group.
+    /// Held shared while a request records its timing parts or a commit its
+    /// whole batch, and exclusively while a snapshot reads the clock and
+    /// copies the timing series, so no snapshot divides a group.
     pub(crate) groups: RwLock<()>,
+    /// Work admitted at each boundary and not finished there.
+    held: Mutex<BTreeMap<&'static str, Held>>,
     /// Timing series.
     series: RwLock<BTreeMap<Key, Mutex<Series>>>,
     /// Scan series.
     scans: RwLock<BTreeMap<ScanKey, Mutex<Scan>>>,
-    /// Observations refused because their series would exceed a bound.
+    /// Observations refused because their series would exceed a bound, or
+    /// because the work they finish was never admitted.
     pub(crate) dropped: AtomicU64,
     /// Requests that declared an unknown case or phase.
     pub(crate) invalid_labels: AtomicU64,
@@ -171,6 +204,7 @@ impl Registry {
             started: Instant::now(),
             process: ulid::Ulid::new().to_string(),
             groups: RwLock::new(()),
+            held: Mutex::default(),
             series: RwLock::new(BTreeMap::new()),
             scans: RwLock::new(BTreeMap::new()),
             dropped: AtomicU64::new(0),
@@ -197,6 +231,42 @@ impl Registry {
         }
     }
 
+    /// Holds each of `work` at `boundary` from now.
+    fn admit(&self, boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+        let _group = read(&self.groups);
+        let mut held = locked(&self.held);
+        let now = Instant::now();
+        let admitted = &mut held.entry(boundary).or_default().admitted;
+        admitted.extend(work.into_iter().map(|work| (work, now)));
+    }
+
+    /// Stops holding each of `work` at `boundary` without recording it.
+    fn withdraw(&self, boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+        let _group = read(&self.groups);
+        let mut held = locked(&self.held);
+        let now = Instant::now();
+        let held = held.entry(boundary).or_default();
+        for work in work {
+            held.end(work, now);
+        }
+    }
+
+    /// Records each of `work`, finished together now, at `boundary` with the
+    /// time it was held; work never admitted counts as dropped.
+    fn commit(&self, boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+        let _group = read(&self.groups);
+        let mut held = locked(&self.held);
+        let now = Instant::now();
+        let held = held.entry(boundary).or_default();
+        for work in work {
+            if let Some(elapsed) = held.end(work, now) {
+                self.record((boundary, SUCCESS, UNLABELLED, UNLABELLED), elapsed, None);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Records one query's scan facts into scan series `key`.
     pub(crate) fn scan(&self, key: ScanKey, rows: Option<u64>, bytes: Option<u64>) {
         let open = || Scan {
@@ -216,16 +286,22 @@ impl Registry {
 
     /// The cumulative snapshot of everything recorded so far.
     ///
-    /// The timing series are copied while request groups are held out,
-    /// then converted with every producer free; each scan and standard
-    /// metric series is read under its own lock alone.
+    /// The clock is read, and the timing series and held work copied, while
+    /// groups are held out, then converted with every producer free; each
+    /// scan and standard metric series is read under its own lock alone.
     fn snapshot(&self) -> BenchmarkSnapshot {
-        let copied: Vec<(Key, Series)> = {
+        let (taken, dropped, held, copied) = {
             let _cut = write(&self.groups);
-            read(&self.series)
+            let taken = Instant::now();
+            let held = locked(&self.held)
+                .iter()
+                .map(|(boundary, held)| ((*boundary).to_owned(), held.nanos(taken)))
+                .collect();
+            let copied: Vec<(Key, Series)> = read(&self.series)
                 .iter()
                 .map(|(key, series)| (*key, locked(series).clone()))
-                .collect()
+                .collect();
+            (taken, self.dropped.load(Ordering::Relaxed), held, copied)
         };
         let series = copied
             .iter()
@@ -266,12 +342,14 @@ impl Registry {
         BenchmarkSnapshot {
             process: self.process.clone(),
             pid: std::process::id(),
-            taken_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            taken_ns: u64::try_from(taken.saturating_duration_since(self.started).as_nanos())
+                .unwrap_or(u64::MAX),
             method: Method::current(),
             series,
+            held,
             scans,
             metrics,
-            dropped: self.dropped.load(Ordering::Relaxed),
+            dropped,
             invalid_labels: self.invalid_labels.load(Ordering::Relaxed),
         }
     }
@@ -336,6 +414,35 @@ impl Scan {
 #[must_use]
 pub fn snapshot() -> BenchmarkSnapshot {
     REGISTRY.snapshot()
+}
+
+/// Holds each of `work`, by its identity, at `boundary` from now until
+/// [`commit`] or [`withdraw`]. A snapshot counts the time it is held whether
+/// or not it ever finishes. Nothing is held unless the recorder is installed.
+pub fn admit(boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+    if enabled() {
+        REGISTRY.admit(boundary, work);
+    }
+}
+
+/// Stops holding each of `work` at `boundary` and records nothing: its
+/// admission did not stand.
+pub fn withdraw(boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+    if enabled() {
+        REGISTRY.withdraw(boundary, work);
+    }
+}
+
+/// Records each of `work`, finished by one commit, at `boundary` with
+/// [`SUCCESS`] and the time since its [`admit`].
+///
+/// The batch ends at one instant and is recorded as one group, so a snapshot
+/// holds all of it or none. Work that was never admitted has no time and
+/// counts as dropped, which makes the interval it falls in unusable.
+pub fn commit(boundary: &'static str, work: impl IntoIterator<Item = u128>) {
+    if enabled() {
+        REGISTRY.commit(boundary, work);
+    }
 }
 
 /// Timings recorded at `boundary` since the process started, over every
@@ -499,7 +606,12 @@ pub struct BenchmarkSnapshot {
     /// Every standard metric series; empty in a record that predates them.
     #[serde(default)]
     pub metrics: Vec<MetricSnapshot>,
-    /// Observations refused by a series bound.
+    /// Nanoseconds of work held at each boundary that admits any, each piece
+    /// from its admission until it finished or this snapshot.
+    #[serde(default)]
+    pub held: BTreeMap<String, u64>,
+    /// Observations refused by a series bound, or finishing work that was
+    /// never admitted.
     pub dropped: u64,
     /// Requests that declared an unknown case or phase.
     pub invalid_labels: u64,
@@ -791,7 +903,11 @@ pub struct BenchmarkInterval {
     pub scans: Vec<IntervalScan>,
     /// Every standard metric series the later snapshot holds.
     pub metrics: Vec<IntervalMetric>,
-    /// Observations refused by a series bound in the interval.
+    /// Nanoseconds of work held in the interval at each boundary that admits
+    /// any; over [`Self::nanos`], the mean held at once.
+    pub held: BTreeMap<String, u64>,
+    /// Observations refused by a series bound, or finishing work that was
+    /// never admitted, in the interval.
     pub dropped: u64,
     /// Requests that declared an unknown case or phase in the interval.
     pub invalid_labels: u64,
@@ -864,6 +980,14 @@ impl BenchmarkSnapshot {
         if vanished {
             return Err(backwards("a series"));
         }
+        let held = self
+            .held
+            .iter()
+            .map(|(boundary, later)| {
+                let prior = earlier.held.get(boundary).copied().unwrap_or(0);
+                counted(*later, prior, "held work").map(|held| (boundary.clone(), held))
+            })
+            .collect::<Result<_, _>>()?;
         let metrics = IntervalMetric::between_all(&self.metrics, &earlier.metrics)?;
         Ok(BenchmarkInterval {
             process: self.process.clone(),
@@ -871,6 +995,7 @@ impl BenchmarkSnapshot {
             series,
             scans,
             metrics,
+            held,
             dropped,
             invalid_labels,
         })

@@ -64,7 +64,7 @@ pub use recorder::{
 #[cfg(feature = "bench")]
 pub use registry::{
     BenchmarkInterval, BenchmarkSnapshot, Buckets, Distribution, IntervalScan, IntervalSeries,
-    Method, Quantile, ScanSnapshot, SeriesSnapshot, recorded, snapshot,
+    Method, Quantile, ScanSnapshot, SeriesSnapshot, admit, commit, recorded, snapshot, withdraw,
 };
 #[cfg(feature = "bench")]
 use registry::{REGISTRY, read};
@@ -975,6 +975,66 @@ mod recording_tests {
         for boundary in ["bench.group", "bench.group.first", "bench.group.second"] {
             assert_eq!(count(&interval, boundary), THREADS * REQUESTS, "{boundary}");
         }
+    }
+
+    /// A commit's whole batch lands on one side of every snapshot taken while
+    /// others commit. Held work counts its time up to each snapshot, finished
+    /// or not, and only a commit records it; withdrawn work records nothing,
+    /// and work nobody admitted is dropped rather than timed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a snapshot divides a batch, or a count or held time is
+    /// wrong.
+    #[test]
+    fn a_committed_batch_is_never_divided_and_held_work_is_timed() {
+        const BOUNDARY: &str = "bench.committed";
+        const BATCH: u64 = 64;
+        const BATCHES: u64 = 500;
+        timing::install().expect("the only recorder");
+        let opening = timing::snapshot();
+        timing::admit(BOUNDARY, [u128::MAX, u128::MAX - 1]);
+        std::thread::sleep(Duration::from_millis(5));
+        let count = |interval: &timing::BenchmarkInterval| {
+            interval
+                .series
+                .iter()
+                .map(|series| series.count)
+                .sum::<u64>()
+        };
+        let held = timing::snapshot().since(&opening).expect("one process");
+        assert_eq!(count(&held), 0, "held work is not recorded");
+        assert!(held.held[BOUNDARY] >= 10_000_000, "two for 5 ms: {held:?}");
+        assert!(held.held[BOUNDARY] <= 2 * held.nanos);
+        timing::withdraw(BOUNDARY, [u128::MAX, u128::MAX - 1]);
+
+        let recording = std::sync::atomic::AtomicU64::new(2);
+        std::thread::scope(|threads| {
+            for thread in 0..2 {
+                let recording = &recording;
+                threads.spawn(move || {
+                    for batch in 0..BATCHES {
+                        let first = (thread * BATCHES + batch) * BATCH;
+                        let work = || (first..first + BATCH).map(u128::from);
+                        timing::admit(BOUNDARY, work());
+                        timing::commit(BOUNDARY, work());
+                    }
+                    recording.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                });
+            }
+            while recording.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                let interval = timing::snapshot().since(&opening).expect("one process");
+                assert_eq!(count(&interval) % BATCH, 0, "a batch was divided");
+            }
+        });
+        let closing = timing::snapshot();
+        let interval = closing.since(&opening).expect("one process");
+        assert_eq!(count(&interval), 2 * BATCHES * BATCH);
+        assert_eq!(interval.dropped, 0);
+        timing::commit(BOUNDARY, [7]);
+        let unknown = timing::snapshot().since(&closing).expect("one process");
+        assert_eq!((count(&unknown), unknown.dropped), (0, 1));
+        assert_eq!(unknown.held[BOUNDARY], 0, "nothing is held any more");
     }
 }
 

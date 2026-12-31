@@ -150,9 +150,9 @@ By source trace against ab0eaf6386:
 | Provider HTTP requests | 1 per attempt | same |
 | Foreground SQL, warm | 0 | 0 |
 | Foreground Bifrost waits and read waves | 0; records staged | same |
-| Payload serializations per attempt | 1 | same |
+| Payload serializations per attempt | 1 for a JSON request; each translated answer or chunk is serialized once more for the caller | same |
 | Body copies on native forwarding | 0; body borrowed | same |
-| Decodes per stream event | 1 | same |
+| Decodes per stream event | 1 JSON parse; a translated event is then converted from that parsed JSON to its typed form | same |
 | Protocol selection allocations per frame | 0; `match` on a `Copy` enum | same |
 | Locks across awaits | 0 | 0 |
 
@@ -197,12 +197,12 @@ Physical lines, with comments, blanks and tests. `adapter/tests.rs` was 4,963.
 |---|---|---|---|
 | `adapter/tests.rs` | 1,903 | `engine.rs` | 1,600 |
 | `protocols/openai/tests.rs` | 1,126 | `adapter/stream.rs` | 910 |
-| `adapter/tests/capture.rs` | 774 | `adapter/http.rs` | 706 |
+| `adapter/tests/capture.rs` | 774 | `adapter/http.rs` | 742 |
 | `protocols/anthropic/mod.rs` | 659 | `protocols/google/mod.rs` | 653 |
-| `adapter/mod.rs` | 564 | `routing.rs` | 554 |
+| `adapter/mod.rs` | 567 | `routing.rs` | 554 |
 | `protocols/google/tests.rs` | 615 | `protocols/jev/tests.rs` | 500 |
 | `protocols/usage.rs` | 349 | `protocols/openai/chat.rs` | 348 |
-| `protocols/openai/batch.rs` | 336 | `protocols/mod.rs` | 325 |
+| `protocols/openai/batch.rs` | 340 | `protocols/mod.rs` | 325 |
 | `providers/mod.rs` | 314 | `protocols/jev/mod.rs` | 197 |
 | `protocols/openai/stream.rs` | 182 | `protocols/openai/embeddings.rs` | 135 |
 | `protocols/openai/media.rs` | 113 | `protocols/openai/mod.rs` | 101 |
@@ -211,13 +211,14 @@ Physical lines, with comments, blanks and tests. `adapter/tests.rs` was 4,963.
 | `providers/openai.rs` | 71 | `lib.rs` | 61 |
 | `providers/anthropic.rs` | 60 | `providers/jev.rs` | 57 |
 | `protocols/openai/usage.rs` | 54 | `protocols/google/decisions.rs` | 39 |
+| `scripted.rs` | 297 | | |
 
 Every other file in the crate is unchanged and at most 1,221 lines.
 
 ## Execution record
 
-Linux x86_64, base ab0eaf6386. Final code commit
-0609d15079ce380ba618a9e84aa708facd7e9ab0. The commit holding this record changes only this file.
+Linux x86_64, base ab0eaf6386. First-round code commit
+0609d15079ce380ba618a9e84aa708facd7e9ab0; the review repair is recorded below.
 `PG "<cmd>"` means `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
 
 | Id | Commit | Command | Result |
@@ -245,3 +246,30 @@ manifest or feature changed, and dispatch stays a concrete `async fn`.
 
 **Not run.** `test:gateway:journey`, broad Rust lanes and benchmarks, as assigned. Selected CI is
 pending. `wyrd-server-gateway` sources are unchanged.
+
+### Review repair, round 1
+
+R1 to R6 ran at f1e5cd01922393bafda64a03a968296a2e2369cd, the final code commit. The commit
+holding this record changes only this file.
+
+- **REQ-005.** `Scripted` held `repeated: fn() -> Step`. It now holds the closed enum `Repeated`, whose
+  return, park and hang variants are matched exhaustively. `repeating` calls its closure once, when the
+  script is built, so no fixture changed. A repeated step must be a JSON completion without a capture,
+  as all 7 callers are; any other result panics there. Queued steps still take every result.
+- **Rustdoc.** `BatchInput::fmt` errors; the per-event `limit` of `Client::stream`; runtime and
+  cancellation on `Client::stream`, `speak` and `lifecycle`; the owned Jev Chat case on `Target` and
+  `check`.
+- **Cost table.** The serialization and decode rows now state the translated case. Base and candidate
+  still match.
+
+| Id | Command | Result |
+|---|---|---|
+| R1 | the P1 command | 204 passed, 0 skipped |
+| R2 | `PG "cargo nextest run --locked -p wyrd-server-platform -p wyrd-server-verification --lib --no-tests=fail -E 'test(/^pg_gateway_tests::/)'"` | 5 passed; the 279 skipped are outside the filter |
+| R3 | `mise exec -- cargo clippy --locked -p wyrd-gateway -p wyrd-server-gateway -p wyrd-server-platform -p wyrd-server-verification --lib --tests -- -D warnings` | pass |
+| R4 | the P9 command | pass; the same unchanged `request.rs` warning |
+| R5 | `mise run fmt:check`; `mise run lint:workspace:governance` | pass; OK (manifests=74, changed_rs=33, ceiling=2500) |
+| R6 | the P11 command | clean |
+
+P2, P3, P5, P6 and P8 are reused from 8b845cbc08. The repair changes only production rustdoc and
+`scripted.rs`, which compiles only for tests and the `test-support` feature.

@@ -635,7 +635,18 @@ async fn history_pairs_every_call_with_one_result() {
         result("a"),
         result("b"),
     ];
-    sent(&turn(json!(merged))).await;
+    let sent_merged = sent(&turn(json!(merged))).await;
+    let blocks: Vec<_> = ["/1/content", "/2/content"]
+        .iter()
+        .filter_map(|blocks| {
+            sent_merged["messages"]
+                .pointer(blocks)
+                .and_then(Value::as_array)
+        })
+        .flatten()
+        .map(|block| block.get("id").or_else(|| block.get("tool_use_id")))
+        .collect();
+    assert_eq!(json!(blocks), json!(["a", "b", "a", "b"]));
 
     for (messages, field) in [
         (
@@ -661,5 +672,45 @@ async fn history_pairs_every_call_with_one_result() {
         (json!([user, calls(&["a"])]), "messages[1].tool_calls"),
     ] {
         assert_eq!(refused(&turn(messages)).await, field);
+    }
+}
+
+/// Text parts of a tool result join into one, an empty result stays empty, and a
+/// result without text content is refused before dispatch, never sent as empty.
+#[tokio::test]
+async fn tool_results_are_sent_as_written_or_refused() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://x.example/a.png"}});
+    let turn = |result: Value| {
+        let call =
+            json!({"id": "a", "type": "function", "function": {"name": "time", "arguments": "{}"}});
+        tool_turn(&json!({"messages": [
+            {"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [call]}, result,
+        ]}))
+    };
+    let answered =
+        |content: Value| turn(json!({"role": "tool", "tool_call_id": "a", "content": content}));
+    for (content, expected) in [
+        (json!([text(""), text("3 "), text("C")]), "3 C"),
+        (json!(""), ""),
+    ] {
+        let sent = sent(&answered(content)).await;
+        let block = &sent["messages"][2]["content"][0];
+        assert_eq!(
+            (&block["tool_use_id"], &block["content"]),
+            (&json!("a"), &json!(expected))
+        );
+    }
+    let missing = turn(json!({"role": "tool", "tool_call_id": "a"}));
+    for (body, field) in [
+        (missing, "messages[2].content"),
+        (answered(Value::Null), "messages[2].content"),
+        (answered(json!([image])), "messages[2].content[0]"),
+        (
+            answered(json!([text("3 C"), image])),
+            "messages[2].content[1]",
+        ),
+    ] {
+        assert_eq!(refused(&body).await, field);
     }
 }

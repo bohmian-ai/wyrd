@@ -11,9 +11,11 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Formatter};
+use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use skald_spec::wire::borrowed::IgnoredObject;
 use skald_spec::wire::openai_chat::{
@@ -260,38 +262,278 @@ pub(crate) fn data_url(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix("data:")?.split_once(";base64,")
 }
 
-/// The tool history of a Chat body, read apart from its other members so that
-/// one no translated target knows never hides a malformed call.
+/// The history of a Chat body: what makes its messages valid Chat Completions,
+/// whichever provider serves them.
+///
+/// This is the one owner of that question. It reads each message's own members
+/// strictly, valid native-only shapes included, so nothing one message holds can
+/// keep another from being judged. Whether a target can represent a valid
+/// history is that target's own check.
 #[derive(serde::Deserialize)]
-struct ToolHistory<'a> {
+struct History<'a> {
     /// The conversation, in order.
     #[serde(borrow)]
-    messages: Vec<ToolMessage<'a>>,
+    messages: Vec<Object<HistoryMessage<'a>>>,
 }
 
-/// The members of one message that take part in the tool history.
+/// The members of one message that decide whether a history is valid.
 #[derive(serde::Deserialize)]
-struct ToolMessage<'a> {
+struct HistoryMessage<'a> {
     /// Who speaks.
     #[serde(borrow)]
     role: Cow<'a, str>,
+    /// What is said; absent and `null` alike are no content.
+    content: Option<Content>,
     /// The call a tool message answers; no other role may carry one.
-    #[serde(borrow, default)]
-    tool_call_id: Option<Loose<Cow<'a, str>>>,
+    #[serde(borrow)]
+    tool_call_id: Option<Text<'a>>,
     /// The calls an assistant message makes; no other role may carry any.
-    #[serde(borrow, default)]
-    tool_calls: Option<Loose<Vec<ToolCall<'a>>>>,
+    #[serde(borrow)]
+    tool_calls: Option<Vec<Object<ToolCall<'a>>>>,
 }
 
-/// A member of the expected shape, or any other JSON, so that its reader can
-/// name the message a malformed one belongs to.
+/// A `T` written as a JSON object. A derived struct also reads an array of its
+/// members in order, which no provider does.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    /// Reads `T` from an object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other JSON and what `T` returns.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+/// Reads an [`Object`] of `T`.
+struct ObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+    /// The object read.
+    type Value = Object<T>;
+
+    /// Names what was expected in a decode error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's write error.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    /// Reads `T` from the object's members.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `T` returns.
+    fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(members)).map(Object)
+    }
+}
+
+/// A string, borrowed unless it holds escapes.
 #[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum Loose<T> {
-    /// The expected shape.
-    Read(T),
-    /// Any other JSON value.
-    Malformed(IgnoredAny),
+#[serde(transparent)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// A string that is only checked: whether it holds any text.
+struct Written(bool);
+
+impl<'de> Deserialize<'de> for Written {
+    /// Reads a string without keeping it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other JSON.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(WrittenVisitor)
+    }
+}
+
+/// Reads a [`Written`].
+struct WrittenVisitor;
+
+impl Visitor<'_> for WrittenVisitor {
+    /// The string read.
+    type Value = Written;
+
+    /// Names what was expected in a decode error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's write error.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    /// Any string is accepted, so this never fails.
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(Written(!text.is_empty()))
+    }
+}
+
+/// What a message says: a string, or a nonempty list of well-formed parts.
+#[derive(Default)]
+struct Content {
+    /// Whether the string or any text part holds text.
+    text: bool,
+    /// Position of the first image, audio, or file part.
+    media: Option<usize>,
+    /// Position of the first refusal part.
+    refusal: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for Content {
+    /// Reads a string or a list of parts, keeping neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other JSON, an empty list, or a malformed part.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+/// Reads a [`Content`].
+struct ContentVisitor;
+
+impl<'de> Visitor<'de> for ContentVisitor {
+    /// What the content holds.
+    type Value = Content;
+
+    /// Names what was expected in a decode error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's write error.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string or a nonempty list of content parts")
+    }
+
+    /// Any string is content, so this never fails.
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(Content {
+            text: !text.is_empty(),
+            ..Content::default()
+        })
+    }
+
+    /// Reads every part, noting where the first of each kind stands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty list or the first malformed part.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut parts: A) -> Result<Self::Value, A::Error> {
+        let mut content = Content::default();
+        let mut count = 0;
+        while let Some(Object(part)) = parts.next_element::<Object<ContentPart<'_>>>()? {
+            match part {
+                ContentPart {
+                    text: Some(Written(text)),
+                    refusal: None,
+                    image_url: None,
+                    input_audio: None,
+                    file: None,
+                    ref kind,
+                } if kind == "text" => content.text |= text,
+                ContentPart {
+                    text: None,
+                    refusal: Some(_),
+                    image_url: None,
+                    input_audio: None,
+                    file: None,
+                    ref kind,
+                } if kind == "refusal" => content.refusal = content.refusal.or(Some(count)),
+                part if part.is_media() => content.media = content.media.or(Some(count)),
+                _ => return Err(de::Error::custom("a malformed content part")),
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(de::Error::invalid_length(0, &self));
+        }
+        Ok(content)
+    }
+}
+
+/// One content part of any kind Chat Completions defines, with exactly the
+/// member its `type` names when it is well formed.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentPart<'a> {
+    /// The kind of part.
+    #[serde(borrow, rename = "type")]
+    kind: Cow<'a, str>,
+    /// Text of a `text` part.
+    text: Option<Written>,
+    /// Text of a `refusal` part, which only an assistant message holds.
+    refusal: Option<Written>,
+    /// Image of an `image_url` part.
+    image_url: Option<Object<PartImage>>,
+    /// Audio of an `input_audio` part.
+    input_audio: Option<Object<PartAudio>>,
+    /// File of a `file` part.
+    file: Option<Object<PartFile>>,
+}
+
+impl ContentPart<'_> {
+    /// Whether this is a well-formed image, audio, or file part.
+    fn is_media(&self) -> bool {
+        let members = (
+            self.image_url.is_some(),
+            self.input_audio.is_some(),
+            self.file.is_some(),
+        );
+        self.text.is_none()
+            && self.refusal.is_none()
+            && match self.kind.as_ref() {
+                "image_url" => members == (true, false, false),
+                "input_audio" => members == (false, true, false),
+                "file" => members == (false, false, true),
+                _ => false,
+            }
+    }
+}
+
+/// The image of a [`ContentPart`], checked for shape only.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartImage {
+    /// Where the image is.
+    #[serde(rename = "url")]
+    _url: Written,
+    /// How closely to look at it.
+    #[serde(rename = "detail")]
+    _detail: Option<Written>,
+}
+
+/// The audio of a [`ContentPart`], checked for shape only.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartAudio {
+    /// The encoded audio.
+    #[serde(rename = "data")]
+    _data: Written,
+    /// Its format.
+    #[serde(rename = "format")]
+    _format: Written,
+}
+
+/// The file of a [`ContentPart`], checked for shape only.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartFile {
+    /// Identifier of an uploaded file.
+    #[serde(rename = "file_id")]
+    _file_id: Option<Written>,
+    /// The encoded file.
+    #[serde(rename = "file_data")]
+    _file_data: Option<Written>,
+    /// Its name.
+    #[serde(rename = "filename")]
+    _filename: Option<Written>,
 }
 
 /// A tool call of either kind Chat Completions defines.
@@ -305,7 +547,7 @@ enum ToolCall<'a> {
         id: Cow<'a, str>,
         /// The function called.
         #[serde(borrow)]
-        function: CalledFunction<'a>,
+        function: Object<CalledFunction<'a>>,
     },
     /// A custom tool called with free text, which only `OpenAI` represents.
     Custom {
@@ -314,8 +556,27 @@ enum ToolCall<'a> {
         id: Cow<'a, str>,
         /// The tool called.
         #[serde(borrow)]
-        custom: CalledCustom<'a>,
+        custom: Object<CalledCustom<'a>>,
     },
+}
+
+impl ToolCall<'_> {
+    /// Identifier and tool name of this call.
+    fn identity(&self) -> (&str, &str) {
+        match self {
+            Self::Function { id, function } => (id, &function.0.name),
+            Self::Custom { id, custom } => (id, &custom.0.name),
+        }
+    }
+
+    /// Whether a later turn can send this call back: a function's arguments are
+    /// [`replayable`], and a custom tool's input is free text.
+    fn replays(&self) -> bool {
+        match self {
+            Self::Function { function, .. } => replayable(&function.0.arguments),
+            Self::Custom { .. } => true,
+        }
+    }
 }
 
 /// The function of a [`ToolCall`].
@@ -338,138 +599,146 @@ struct CalledCustom<'a> {
     #[serde(borrow)]
     name: Cow<'a, str>,
     /// Its free-text input, required but not read.
-    #[serde(borrow, rename = "input")]
-    _input: Cow<'a, str>,
+    #[serde(rename = "input")]
+    _input: Written,
 }
 
-/// One message as [`pairing`] reads it, with its calls `C` borrowed one by one.
-struct Turn<'a, C> {
-    /// Who speaks.
-    role: &'a str,
-    /// Identifier of the call a tool message answers.
-    answers: Option<&'a str>,
-    /// Identifier and tool name of each call the message makes.
-    calls: C,
-}
-
-impl ToolMessage<'_> {
+impl HistoryMessage<'_> {
     /// Checks this message, at `index` in its conversation, apart from its
     /// place in the history.
     ///
     /// # Errors
     ///
-    /// Returns [`UnsupportedRequest`] naming the message's `tool_call_id` when
-    /// that is not a string or its role is not `tool`, and its `tool_calls` for
-    /// a call that is malformed or has arguments [`replayable`] refuses, and for
-    /// any list, even an empty one, when its role is not `assistant`.
+    /// Returns [`UnsupportedRequest`] naming the message's `role` when Chat
+    /// Completions has no such role, what [`Self::check_content`] returns, its
+    /// `tool_call_id` when its role is not `tool`, and its `tool_calls` for
+    /// arguments [`replayable`] refuses, an empty list beside no text, or any
+    /// list when its role is not `assistant`.
     fn check(&self, index: usize) -> Result<(), UnsupportedRequest> {
-        match &self.tool_call_id {
-            None => {}
-            Some(Loose::Read(_)) if self.role == "tool" => {}
-            Some(_) => {
-                return Err(UnsupportedRequest::new(
-                    format!("messages[{index}].tool_call_id"),
-                    "must be the string identifier a tool message answers",
-                ));
-            }
-        }
-        match &self.tool_calls {
-            None => Ok(()),
-            Some(Loose::Read(calls)) if self.role == "assistant" => {
-                let replays = calls.iter().all(|call| match call {
-                    ToolCall::Function { function, .. } => replayable(&function.arguments),
-                    ToolCall::Custom { .. } => true,
-                });
-                if replays {
-                    Ok(())
-                } else {
-                    Err(not_replayable(&format!("messages[{index}]")))
-                }
-            }
-            Some(_) => Err(UnsupportedRequest::new(
-                format!("messages[{index}].tool_calls"),
-                "must be complete tool calls of an assistant message",
-            )),
-        }
-    }
-
-    /// This message as [`pairing`] reads it, once [`Self::check`] accepted it: a
-    /// malformed member counts as absent.
-    fn turn(&self) -> Turn<'_, impl Iterator<Item = (&str, &str)>> {
-        let calls = match &self.tool_calls {
-            Some(Loose::Read(calls)) => calls.as_slice(),
-            _ => &[],
-        };
-        Turn {
-            role: &self.role,
-            answers: match &self.tool_call_id {
-                Some(Loose::Read(id)) => Some(id),
-                _ => None,
-            },
-            calls: calls.iter().map(|call| match call {
-                ToolCall::Function { id, function } => (id.as_ref(), function.name.as_ref()),
-                ToolCall::Custom { id, custom } => (id.as_ref(), custom.name.as_ref()),
-            }),
-        }
-    }
-}
-
-/// Checks the whole tool history of a Chat `body`: every call is well formed,
-/// has replayable arguments, and pairs with its result, and only the role each
-/// tool member belongs to carries it.
-///
-/// Reads only the tool members, so a request with a member no translated target
-/// knows, or with well-formed custom tool calls, still passes on to a provider
-/// that does know it.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming `messages` when they cannot be read as
-/// messages at all, a message's `tool_calls` when they are an empty list and it
-/// has no text either, and otherwise what [`ToolMessage::check`] and [`pairing`]
-/// return.
-pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-    let history: ToolHistory<'_> = body.view().map_err(|_| {
-        UnsupportedRequest::new(
-            "messages",
-            "must be a list of messages that each have a role",
-        )
-    })?;
-    // Content is read, once, only for the rare message with an empty call list.
-    let mut chat = None;
-    for (index, message) in history.messages.iter().enumerate() {
-        message.check(index)?;
-        if matches!(&message.tool_calls, Some(Loose::Read(calls)) if calls.is_empty())
-            && let Some(chat) = chat.get_or_insert_with(|| view(body).ok())
-            && let Some(message) = chat.messages.get(index)
-            && let Ok(false) = text_only(message.content.as_ref(), "")
-        {
+        self.check_content(index)?;
+        if self.tool_call_id.is_some() && self.role != "tool" {
             return Err(UnsupportedRequest::new(
-                format!("messages[{index}].tool_calls"),
-                "must hold a tool call when the message has no text",
+                format!("messages[{index}].tool_call_id"),
+                "belongs to a tool message only",
             ));
         }
+        let Some(calls) = &self.tool_calls else {
+            return Ok(());
+        };
+        let reason = if self.role != "assistant" {
+            "belong to an assistant message only"
+        } else if calls.is_empty() && !self.content.as_ref().is_some_and(|content| content.text) {
+            "must hold a tool call when the message has no text"
+        } else if calls.iter().all(|Object(call)| call.replays()) {
+            return Ok(());
+        } else {
+            return Err(not_replayable(&format!("messages[{index}]")));
+        };
+        Err(UnsupportedRequest::new(
+            format!("messages[{index}].tool_calls"),
+            reason,
+        ))
     }
-    pairing(history.messages.iter().map(ToolMessage::turn))
+
+    /// Checks that this message, at `index` in its conversation, holds the
+    /// content its role may: media for a user, a refusal for an assistant, and
+    /// text for every role. Only an assistant and the legacy `function` role may
+    /// have none; an empty string is content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedRequest`] naming the message's unknown `role`, its
+    /// missing `content`, or the first part its role may not hold.
+    fn check_content(&self, index: usize) -> Result<(), UnsupportedRequest> {
+        let (required, media, refusal) = match self.role.as_ref() {
+            "user" => (true, true, false),
+            "system" | "developer" | "tool" => (true, false, false),
+            "assistant" => (false, false, true),
+            "function" => (false, false, false),
+            _ => {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].role"),
+                    "is not a chat completion role",
+                ));
+            }
+        };
+        let Some(content) = &self.content else {
+            return if required {
+                Err(UnsupportedRequest::new(
+                    format!("messages[{index}].content"),
+                    "is required for this role",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let misplaced = [
+            content.media.filter(|_| !media),
+            content.refusal.filter(|_| !refusal),
+        ];
+        match misplaced.into_iter().flatten().min() {
+            Some(part) => Err(UnsupportedRequest::new(
+                format!("messages[{index}].content[{part}]"),
+                "is not content this role can hold",
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
-/// Checks that the tool calls of decoded `messages` and their results pair up.
+/// Checks that the history of a Chat `body` is valid Chat Completions: every
+/// message is well formed, holds only what its role may, and its tool calls and
+/// results pair up.
+///
+/// A valid history can still be one a translated target cannot represent, such
+/// as one with custom tool calls or media; that is the target's own check.
 ///
 /// # Errors
 ///
-/// Returns what [`pairing`] returns.
-pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
-    pairing(messages.iter().map(|message| {
-        Turn {
-            role: message.role,
-            answers: message.tool_call_id,
-            calls: message
-                .tool_calls
-                .iter()
-                .flatten()
-                .map(|call| (call.id, call.function.name)),
-        }
-    }))
+/// Returns [`UnsupportedRequest`] naming the first member that is malformed, as
+/// [`malformed`] finds it, or what [`HistoryMessage::check`] and [`pairing`]
+/// return.
+pub(crate) fn history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
+    let Ok(History { messages }) = body.view() else {
+        return Err(malformed(body.tree()));
+    };
+    for (index, Object(message)) in messages.iter().enumerate() {
+        message.check(index)?;
+    }
+    pairing(&messages)
+}
+
+/// The rejection of a `body` whose [`History`] does not decode, naming the first
+/// member that keeps it from decoding.
+///
+/// Decides nothing itself: a member it cannot single out is still refused, under
+/// the closest name above it.
+fn malformed(body: &Value) -> UnsupportedRequest {
+    let messages = body.get("messages").and_then(Value::as_array);
+    let field = messages
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find(|(_, message)| Object::<HistoryMessage<'_>>::deserialize(*message).is_err())
+        .map(|(index, message)| {
+            let present = |name: &str| message.get(name).filter(|value| !value.is_null());
+            let member = if !message.is_object() {
+                ""
+            } else if !message.get("role").is_some_and(Value::is_string) {
+                ".role"
+            } else if present("content").is_some_and(|value| Content::deserialize(value).is_err()) {
+                ".content"
+            } else if present("tool_call_id").is_some_and(|value| !value.is_string()) {
+                ".tool_call_id"
+            } else {
+                ".tool_calls"
+            };
+            format!("messages[{index}]{member}")
+        });
+    UnsupportedRequest::new(
+        field.unwrap_or_else(|| "messages".to_owned()),
+        "is not valid in a chat completion history",
+    )
 }
 
 /// Checks that the tool calls of a conversation and their results pair up.
@@ -481,55 +750,53 @@ pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), Unsu
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming the message whose call has an empty
-/// identifier or name, repeats an identifier, or stays unanswered, or the tool message whose `tool_call_id`
-/// matches no waiting call.
-fn pairing<'a, C: Iterator<Item = (&'a str, &'a str)>>(
-    turns: impl Iterator<Item = Turn<'a, C>>,
-) -> Result<(), UnsupportedRequest> {
-    let unanswered = |index: usize| {
-        UnsupportedRequest::new(
+/// identifier or name, repeats an identifier, or stays unanswered, or the tool
+/// message whose `tool_call_id` matches no waiting call.
+fn pairing(messages: &[Object<HistoryMessage<'_>>]) -> Result<(), UnsupportedRequest> {
+    let refuse = |index: usize, reason: &str| {
+        Err(UnsupportedRequest::new(
             format!("messages[{index}].tool_calls"),
-            "every tool call must be answered by the tool messages right after it",
-        )
+            reason,
+        ))
     };
+    let unanswered = "every tool call must be answered by the tool messages right after it";
     let mut seen = HashSet::new();
     let mut waiting = HashSet::new();
     let mut caller = 0;
     let mut previous = "";
-    for (index, message) in turns.enumerate() {
+    for (index, Object(message)) in messages.iter().enumerate() {
         let same_turn = message.role == "assistant" && previous == "assistant";
         if message.role == "tool" {
-            if !message.answers.is_some_and(|id| waiting.remove(id)) {
+            let answers = message.tool_call_id.as_ref();
+            if !answers.is_some_and(|Text(id)| waiting.remove(id.as_ref())) {
                 return Err(UnsupportedRequest::new(
                     format!("messages[{index}].tool_call_id"),
                     "must match one unanswered tool call of the preceding assistant message",
                 ));
             }
         } else if !waiting.is_empty() && !same_turn {
-            return Err(unanswered(caller));
+            return refuse(caller, unanswered);
         }
-        for (call, name) in message.calls {
-            if call.is_empty() || name.is_empty() {
-                return Err(UnsupportedRequest::new(
-                    format!("messages[{index}].tool_calls"),
-                    "every tool call needs an identifier and a name",
-                ));
+        for Object(call) in message.tool_calls.iter().flatten() {
+            let (id, name) = call.identity();
+            if id.is_empty() || name.is_empty() {
+                return refuse(index, "every tool call needs an identifier and a name");
             }
-            if !seen.insert(call) {
-                return Err(UnsupportedRequest::new(
-                    format!("messages[{index}].tool_calls"),
+            if !seen.insert(id) {
+                return refuse(
+                    index,
                     "repeats a tool call id used earlier in the conversation",
-                ));
+                );
             }
-            waiting.insert(call);
+            waiting.insert(id);
             caller = index;
         }
-        previous = message.role;
+        previous = message.role.as_ref();
     }
     if waiting.is_empty() {
         Ok(())
     } else {
-        Err(unanswered(caller))
+        refuse(caller, unanswered)
     }
 }
 

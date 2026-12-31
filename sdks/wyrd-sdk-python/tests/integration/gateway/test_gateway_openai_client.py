@@ -424,6 +424,17 @@ def test_malformed_tool_history_is_refused_without_dispatch(
     stray_result = {"role": "user", "content": "continue", "tool_call_id": "stray"}
     stray_call = {"role": "user", "content": "continue", "tool_calls": [{**call, "id": "stray"}]}
 
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/oslo.png"}}
+    mixed = {**result, "content": [{"type": "text", "text": "3 C"}, image]}
+    silent = {name: value for name, value in result.items() if name != "content"}
+    pictured = [{**turn, "content": [image]}, result]
+
+    histories: list[tuple[list[dict[str, Any]], str]] = [
+        (pictured, "messages[1].content[0]"),
+        ([turn, mixed], "messages[2].content[1]"),
+        ([turn, silent], "messages[2].content"),
+        ([turn, {**result, "content": None}], "messages[2].content"),
+    ]
     for asked, replies, field in (
         (call, [{**result, "tool_call_id": "toolu_bergen"}], "messages[2].tool_call_id"),
         (call, [result, result], "messages[3].tool_call_id"),
@@ -433,9 +444,10 @@ def test_malformed_tool_history_is_refused_without_dispatch(
         (call, [result, stray_result], "messages[3].tool_call_id"),
         (call, [result, stray_call], "messages[3].tool_calls"),
     ):
-        broken = {**turn, "tool_calls": [asked]}
+        histories.append(([{**turn, "tool_calls": [asked]}, *replies], field))
+    for history, field in histories:
         with pytest.raises(openai.BadRequestError) as refused:
-            stream_tools(client, TOOL_MODEL, [*MESSAGES, broken, *replies])
+            stream_tools(client, TOOL_MODEL, [*MESSAGES, *history])
         assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
         assert refused.value.param == field
     assert upstream.deliveries == []

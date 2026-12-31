@@ -50,13 +50,13 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 ///
 /// `tool_stream` tells whether streamed function tools were verified on the
 /// target model. The verified turn is text only, so its other features stay
-/// refused while tools stream.
+/// refused while tools stream. [`chat::history`] has already judged whether the
+/// messages are valid; this only asks whether Anthropic can say the same.
 ///
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] for streamed tools the model was not verified
-/// on or combined with images or structured output, stream obfuscation, a tool
-/// history [`chat::history`] rejects, `n > 1`, a temperature above 1, a missing
+/// on or combined with images or structured output, stream obfuscation, `n > 1`, a temperature above 1, a missing
 /// output-token maximum (Anthropic requires one), penalties, seeds, log
 /// probabilities, audio or file parts, remote non-HTTP images, custom or strict
 /// tools, allowed-tools choices, `json_object` output, and any other member
@@ -142,7 +142,6 @@ pub(crate) fn check(
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"))?;
     }
-    chat::history(messages)?;
     chat::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
     chat::tool_choice(ADAPTER, tool_choice.as_ref())?;
     match response_format {
@@ -205,15 +204,14 @@ fn streamed_tools(
     Ok(())
 }
 
-/// Checks one conversational message that follows the system prefix.
+/// Checks that Anthropic can represent one conversational message of a valid
+/// history, after the system prefix.
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] for an unsupported member or role, absent
-/// user content, audio or file parts, a detail hint, an image URL that is
-/// neither HTTP(S) nor `data:`, non-text assistant or tool content, invalid
-/// tool calls, an assistant turn with neither text nor calls, or a tool
-/// message without `tool_call_id`.
+/// Returns [`UnsupportedRequest`] for an unsupported member or role, audio or
+/// file parts, a detail hint, an image URL that is neither HTTP(S) nor `data:`,
+/// or an assistant turn with neither text nor calls.
 fn conversation_message(
     message: &OpenAiChatMessageView<'_>,
     field: &str,
@@ -221,11 +219,7 @@ fn conversation_message(
     chat::plain_message(message, field)?;
     match message.role {
         "user" => match &message.content {
-            None => Err(UnsupportedRequest::new(
-                format!("{field}.content"),
-                "is required",
-            )),
-            Some(OpenAiMessageContentView::Text(_)) => Ok(()),
+            None | Some(OpenAiMessageContentView::Text(_)) => Ok(()),
             Some(OpenAiMessageContentView::Parts(parts)) => {
                 for (index, part) in parts.iter().enumerate() {
                     let field = format!("{field}.content[{index}]");
@@ -257,9 +251,6 @@ fn conversation_message(
         "assistant" => {
             let text = chat::text_only(message.content.as_ref(), field)?;
             let calls = message.tool_calls.as_deref().unwrap_or_default();
-            for call in calls {
-                chat::arguments(call, field)?;
-            }
             if !text && calls.is_empty() {
                 return Err(UnsupportedRequest::new(
                     format!("{field}.content"),
@@ -268,15 +259,7 @@ fn conversation_message(
             }
             Ok(())
         }
-        "tool" => {
-            if message.tool_call_id.is_none() {
-                return Err(UnsupportedRequest::new(
-                    format!("{field}.tool_call_id"),
-                    "is required",
-                ));
-            }
-            chat::text_only(message.content.as_ref(), field).map(drop)
-        }
+        "tool" => Ok(()),
         _ => Err(UnsupportedRequest::new(
             format!("{field}.role"),
             "must be user, assistant, or tool",
@@ -357,7 +340,7 @@ fn conversation(
         let (role, blocks) = match message.role.as_str() {
             "user" => ("user", user_blocks(message.content.as_ref())),
             "assistant" => ("assistant", assistant_blocks(message)?),
-            _ => ("user", vec![tool_result(message)]),
+            _ => ("user", vec![tool_result(message)?]),
         };
         match translated.last_mut() {
             Some(last) if last.role == role => last.content.extend(blocks),
@@ -429,15 +412,29 @@ fn assistant_blocks(
 }
 
 /// Translates a checked tool message into a `tool_result` block.
-fn tool_result(message: &OpenAiChatMessage) -> AnthropicContentBlock {
-    AnthropicContentBlock::ToolResult {
-        tool_use_id: message.tool_call_id.clone().unwrap_or_default(),
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] for a message without `tool_call_id` or
+/// `content`, which [`chat::history`] rejects first; neither is ever made up.
+fn tool_result(message: &OpenAiChatMessage) -> Result<AnthropicContentBlock, UnsupportedRequest> {
+    let missing = |member: &str| {
+        UnsupportedRequest::new(
+            format!("messages.{member}"),
+            "is required for a tool message",
+        )
+    };
+    let id = message.tool_call_id.as_ref();
+    let content = message.content.as_ref();
+    Ok(AnthropicContentBlock::ToolResult {
+        tool_use_id: id.ok_or_else(|| missing("tool_call_id"))?.clone(),
         content: AnthropicToolResultContent::Text(
-            chat::text_content(message.content.as_ref()).unwrap_or_default(),
+            chat::text_content(Some(content.ok_or_else(|| missing("content"))?))
+                .unwrap_or_default(),
         ),
         is_error: None,
         cache_control: None,
-    }
+    })
 }
 
 /// Translates checked non-strict function tools.

@@ -24,7 +24,6 @@ use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
 use crate::protocols::IngressDialect;
-use crate::protocols::anthropic;
 use crate::protocols::openai::batch::{BatchAction, BatchInput};
 use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
@@ -1188,101 +1187,213 @@ fn only_arguments_that_replay_unchanged_are_accepted() {
     chat::arguments_value(&unbuildable).expect_err("never replaced by an empty object");
 }
 
-/// The planner's rules for a tool history and those Anthropic translation
-/// applies agree on every shape a message's tool members can take, in every
-/// role, so no malformed history drops Anthropic and moves on to a native
-/// fallback.
+/// The verdict on a history of `messages`: `Ok`, or the member it is refused for.
+/// The compact text and the decoded body must agree.
 ///
 /// # Panics
 ///
-/// Panics when only one of the two refuses a history.
+/// Panics when the two representations are judged differently.
+fn verdict(messages: &Value) -> Result<(), String> {
+    let body = json!({"model": "m", "messages": messages});
+    let text = serde_json::to_vec(&body).expect("serializes");
+    let compact = RequestJson::parse(text.into()).expect("json");
+    assert!(compact.text().is_some(), "compact text is kept");
+    let judge = |body: &RequestJson| chat::history(body).map_err(|error| error.field);
+    let judged = judge(&compact);
+    assert_eq!(judged, judge(&RequestJson::from(body)), "{messages}");
+    judged
+}
+
+/// Asserts that a history of `messages` is refused for `field`, or accepted when
+/// `field` is empty.
+///
+/// # Panics
+///
+/// Panics on any other verdict.
+fn assert_verdict(messages: &Value, field: &str) {
+    let expected = if field.is_empty() {
+        Ok(())
+    } else {
+        Err(field.to_owned())
+    };
+    assert_eq!(verdict(messages), expected, "{messages}");
+}
+
+/// A function call `id` with `arguments`.
+fn function_call(id: &str, arguments: &str) -> Value {
+    json!({"id": id, "type": "function", "function": {"name": "w", "arguments": arguments}})
+}
+
+/// Each role accepts only the content Chat Completions gives it: media for a
+/// user, a refusal for an assistant, text for all. Only an assistant may leave
+/// it out, and an empty string is not an omission.
 #[test]
-fn tool_history_rules_match_anthropic_translation() {
-    let call = |id: &str, name: &str, arguments: &str| json!([{"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]);
-    let mut indexed = call("b", "w", "{}");
-    indexed[0]["index"] = json!(0);
-    let mut unknown = call("b", "w", "{}");
-    unknown[0]["type"] = json!("procedure");
-    let calls = [
-        None,
-        Some(Value::Null),
-        Some(json!([])),
-        Some(json!({})),
-        Some(call("b", "w", "{}")),
-        Some(call("a", "w", "{}")),
-        Some(call("", "w", "{}")),
-        Some(call("b", "", "{}")),
-        Some(call("b", "w", "")),
-        Some(json!([{"id": "b", "type": "function"}])),
-        Some(indexed),
-        Some(unknown),
+fn message_content_is_judged_by_its_role() {
+    let text = json!({"type": "text", "text": "3 \"C\"\n"});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://x.example/a.png"}});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}});
+    let file = json!({"type": "file", "file": {"file_id": "f"}});
+    let refusal = json!({"type": "refusal", "refusal": "no"});
+    let any = ["system", "user", "assistant", "tool"];
+    // Content, and the roles that accept it. Refused content is named as a
+    // whole unless a well-formed part stands where its role cannot hold it.
+    let cases: [(Value, &[&str], &str); 19] = [
+        (json!("a \"quoted\" ☃\n"), &any, ""),
+        (json!(""), &any, ""),
+        (json!([text]), &any, ""),
+        (json!([{"type": "text", "text": ""}, text]), &any, ""),
+        (Value::Null, &["assistant"], ".content"),
+        (json!([image]), &["user"], ".content[0]"),
+        (json!([text, image]), &["user"], ".content[1]"),
+        (json!([text, audio]), &["user"], ".content[1]"),
+        (json!([text, file]), &["user"], ".content[1]"),
+        (json!([text, refusal]), &["assistant"], ".content[1]"),
+        (json!(42), &[], ".content"),
+        (json!(true), &[], ".content"),
+        (json!({"type": "text", "text": "a"}), &[], ".content"),
+        (json!([]), &[], ".content"),
+        (json!(["a"]), &[], ".content"),
+        (json!([["text", "a"]]), &[], ".content"),
+        (json!([{"type": "text"}]), &[], ".content"),
+        (
+            json!([{"type": "image_url", "image_url": ["https://x.example/a.png"]}]),
+            &[],
+            ".content",
+        ),
+        (
+            json!([{"type": "text", "text": "a", "refusal": "b"}]),
+            &[],
+            ".content",
+        ),
     ];
-    let ids = [
-        None,
-        Some(Value::Null),
-        Some(json!("")),
-        Some(json!("a")),
-        Some(json!("b")),
-        Some(json!(1)),
-    ];
-    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "3 C"});
-    let (mut accepted, mut refused) = (0, 0);
-    for role in ["system", "developer", "user", "assistant", "tool"] {
-        for (tool_calls, id) in calls
-            .iter()
-            .flat_map(|calls| ids.iter().map(move |id| (calls, id)))
-        {
-            for (content, answered) in [("x", false), ("x", true), ("", false), ("", true)] {
-                let absent = tool_calls.as_ref().is_none_or(Value::is_null);
-                if role == "assistant" && content.is_empty() && absent {
-                    // An empty turn without tool members is no tool history.
-                    continue;
-                }
-                let mut message = json!({"role": role, "content": content});
-                for (member, value) in [("tool_calls", tool_calls), ("tool_call_id", id)] {
-                    if let Some(value) = value {
-                        message[member] = value.clone();
-                    }
-                }
-                let mut messages = vec![
-                    json!({"role": "user", "content": "hi"}),
-                    json!({"role": "assistant", "content": null, "tool_calls": call("a", "w", "{}")}),
-                    result("a"),
-                ];
-                // Later system messages are refused for their place alone.
-                let place = if matches!(role, "system" | "developer") {
-                    0
-                } else {
-                    3
-                };
-                messages.insert(place, message);
-                if answered {
-                    messages.push(result("b"));
-                }
-                let body =
-                    RequestJson::from(json!({"model": "m", "max_tokens": 8, "messages": messages}));
-                let planned = chat::tool_history(&body).is_ok();
-                let translated =
-                    chat::view(&body).is_ok_and(|view| anthropic::check(&view, true).is_ok());
-                assert_eq!(planned, translated, "{}", body.tree());
-                if planned {
-                    accepted += 1;
-                } else {
-                    refused += 1;
-                }
-            }
+    for role in any {
+        // A tool message needs the call it answers in front of it.
+        let mut said = json!({"role": role});
+        let before = if role == "tool" {
+            said["tool_call_id"] = json!("a");
+            json!({"role": "assistant", "tool_calls": [function_call("a", "{}")]})
+        } else {
+            json!({"role": "user", "content": "hi"})
+        };
+        let omitted = if role == "assistant" {
+            ""
+        } else {
+            "messages[1].content"
+        };
+        assert_verdict(&json!([before, said]), omitted);
+        for (content, roles, member) in &cases {
+            said["content"] = content.clone();
+            let field = if roles.contains(&role) {
+                String::new()
+            } else {
+                format!("messages[1]{member}")
+            };
+            assert_verdict(&json!([before, said]), &field);
         }
     }
-    // Both share this rule, so their agreement alone cannot show it.
-    for (id, name) in [("", "w"), ("a", "")] {
-        let messages =
-            json!([{"role": "assistant", "tool_calls": call(id, name, "{}")}, result(id)]);
-        let body = RequestJson::from(json!({"model": "m", "messages": messages}));
-        let error = chat::tool_history(&body).expect_err("a call needs an identifier and a name");
-        assert_eq!(error.field, "messages[0].tool_calls");
+}
+
+/// Tool members are judged on their own role, shape, arguments and pairing. A
+/// custom call is valid beside them and hides nothing in a later message.
+#[test]
+fn tool_members_are_judged_by_role_shape_and_pairing() {
+    let user = json!({"role": "user", "content": "hi"});
+    let call = function_call("a", "{\"city\":\"Oslo\"}");
+    let custom =
+        json!({"id": "a", "type": "custom", "custom": {"name": "w", "input": "free \"text\""}});
+    let asked = |call: &Value| json!({"role": "assistant", "content": null, "tool_calls": [call]});
+    let result = json!({"role": "tool", "tool_call_id": "a", "content": "3 C"});
+    for valid in [&call, &custom] {
+        assert_verdict(&json!([user, asked(valid), result]), "");
     }
-    assert!(
-        accepted > 0 && refused > 0,
-        "{accepted} accepted, {refused} refused"
-    );
+    let mut named = function_call("a", "{}");
+    named["function"]["name"] = json!("");
+    let mut indexed = call.clone();
+    indexed["index"] = json!(0);
+    for broken in [
+        function_call("", "{}"),
+        named,
+        indexed,
+        function_call("a", ""),
+        function_call("a", "[]"),
+        function_call("a", "{\"city\":"),
+        function_call("a", "{\"n\":1e400}"),
+        json!({"id": "a", "type": "function"}),
+        json!({"id": "a", "type": "function", "function": ["w", "{}"]}),
+        json!({"id": "a", "type": "custom", "custom": ["w", "text"]}),
+        json!({"id": "a", "type": "custom", "custom": {"name": "w"}}),
+        json!({"id": "a", "type": "procedure", "function": {"name": "w", "arguments": "{}"}}),
+        json!({"id": 1, "type": "function", "function": {"name": "w", "arguments": "{}"}}),
+        json!(["function", "a", {"name": "w", "arguments": "{}"}]),
+    ] {
+        assert_verdict(
+            &json!([user, asked(&broken), result]),
+            "messages[1].tool_calls",
+        );
+    }
+    let image = json!([{"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}]);
+    for (messages, field) in [
+        (
+            json!([user, {"role": "assistant", "content": "a", "tool_calls": []}]),
+            "",
+        ),
+        (
+            json!([user, asked(&custom), result, {"role": "assistant", "content": "", "tool_calls": []}]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, asked(&custom), result, {"role": "assistant", "tool_calls": []}]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, {"role": "assistant", "content": image, "tool_calls": []}]),
+            "messages[1].content[0]",
+        ),
+        (
+            json!([user, {"role": "assistant", "content": image, "tool_calls": [call]}, result]),
+            "messages[1].content[0]",
+        ),
+        (json!([user, asked(&call)]), "messages[1].tool_calls"),
+        (
+            json!([user, asked(&call), user, result]),
+            "messages[1].tool_calls",
+        ),
+        (
+            json!([user, asked(&call), result, result]),
+            "messages[3].tool_call_id",
+        ),
+        (
+            json!([user, asked(&call), result, asked(&call), result]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, asked(&call), {"role": "tool", "content": "3 C"}]),
+            "messages[2].tool_call_id",
+        ),
+        (
+            json!([user, asked(&call), {"role": "tool", "tool_call_id": 1, "content": "3 C"}]),
+            "messages[2].tool_call_id",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_call_id": ""}]),
+            "messages[0].tool_call_id",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_calls": []}]),
+            "messages[0].tool_calls",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_call_id": null, "tool_calls": null}]),
+            "",
+        ),
+        (
+            json!([{"role": "narrator", "content": "hi"}]),
+            "messages[0].role",
+        ),
+        (json!([{"content": "hi"}]), "messages[0].role"),
+        (json!([["user", "hi"]]), "messages[0]"),
+        (json!("hi"), "messages"),
+    ] {
+        assert_verdict(&messages, field);
+    }
 }

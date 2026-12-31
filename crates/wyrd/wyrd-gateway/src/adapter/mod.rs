@@ -144,11 +144,39 @@ pub(crate) enum Target<'a> {
     Google,
 }
 
-/// Checks that `deployment` can represent `body` for `model` and selects its
-/// upstream form without building it.
+/// Checks that `body` is valid and that `deployment` can represent it for
+/// `model`, and selects its upstream form without building it.
 ///
-/// Planning runs it for every candidate before admission, and [`prepare`]
-/// runs it again for the dispatched attempt, so both apply one set of rules.
+/// Planning runs it for each candidate before admission, unless it already
+/// judged the history for the whole plan and needs only [`represent`], and
+/// [`prepare`] runs it again for the dispatched attempt, so both apply one set
+/// of rules. [`chat::history`] judges a Chat history before Anthropic translates
+/// it; a native provider judges its own.
+///
+/// # Errors
+///
+/// Returns what [`chat::history`] and [`represent`] return.
+pub(crate) fn check<'a>(
+    ingress: IngressDialect,
+    operation: GatewayOperation,
+    stream: bool,
+    body: &'a RequestJson,
+    deployment: &PreparedDeployment,
+    model: &'a ModelId,
+    media: Option<&MediaRequest>,
+) -> Result<Target<'a>, UnsupportedRequest> {
+    if ingress == IngressDialect::OpenAi
+        && deployment.adapter.serves(operation)
+        && deployment.provider().protocol(operation) == Wire::Anthropic
+    {
+        chat::history(body)?;
+    }
+    represent(ingress, operation, stream, body, deployment, model, media)
+}
+
+/// Checks that `deployment` can represent `body`, whose Chat history is valid,
+/// for `model` and selects its upstream form without building it.
+///
 /// Native bodies are borrowed and translated bodies are checked through their
 /// borrowed projections, without building a target payload. Tools stream
 /// through a translation only for a model the deployment has
@@ -166,7 +194,7 @@ pub(crate) enum Target<'a> {
 /// only to `OpenAI`-protocol adapters, as do Batches lifecycle bodies. Jev
 /// `systemone` bodies reach only Jev deployments; a Chat Completions body
 /// reaches Jev only as the typed Jev request in its last user message.
-pub(crate) fn check<'a>(
+pub(crate) fn represent<'a>(
     ingress: IngressDialect,
     operation: GatewayOperation,
     stream: bool,

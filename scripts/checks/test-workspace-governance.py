@@ -269,6 +269,11 @@ def test_clippy_opt_in_new_crate() -> None:
         assert_fail("autobins-off-declared", run_cli(repo), "crates/fresh/src/bin/auto.rs [working tree] new crate root must enable")
         shutil.rmtree(fresh)
 
+        # A new virtual workspace manifest has no package and so no roots to check.
+        (repo / "examples").mkdir()
+        (repo / "examples/Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        assert_pass("virtual-manifest", run_cli(repo))
+
         # The generated workspace-hack crate is exempt.
         (repo / "crates/shared/workspace-hack/src").mkdir()
         (repo / "crates/shared/workspace-hack/src/lib.rs").write_text("// generated\n")
@@ -343,6 +348,16 @@ def test_clippy_opt_in_changed_file() -> None:
         assert_pass("lib-module", run_cli(repo))
         (repo / "crates/legacy/src/cli.rs").write_text(body)
         assert_fail("bin-module", run_cli(repo), f"crates/legacy/src/cli.rs [working tree] {NOT_OPTED_IN}")
+        (repo / "crates/legacy/src/cli.rs").unlink()
+
+        # A file nested under an inline module of the legacy bin is not covered by the opted-in lib.
+        main_rs.write_text(f"{OPT_IN}mod work {{ mod part; }}\nfn main() {{}}\n")
+        nested = repo / "crates/legacy/src/work/part.rs"
+        nested.parent.mkdir()
+        nested.write_text(body)
+        assert_pass("inline-module-opted-in", run_cli(repo))
+        main_rs.write_text("mod work { mod part; }\nfn main() {}\n")
+        assert_fail("inline-module", run_cli(repo), f"crates/legacy/src/work/part.rs [working tree] {NOT_OPTED_IN}")
 
 
 def test_clippy_opt_in_snapshots_and_exemptions() -> None:

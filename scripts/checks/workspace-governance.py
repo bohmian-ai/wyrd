@@ -261,6 +261,8 @@ class Snapshot:
     def _crate_roots(self, crate: str) -> set[str]:
         """Return the declared and auto-discovered lib and bin roots under the crate's src/."""
         data = self.manifest(crate)
+        if not data:
+            return set()
         declared = [data.get("lib", {}).get("path", "src/lib.rs")]
         for target in data.get("bin", []):
             name = target.get("name")
@@ -277,7 +279,7 @@ class Snapshot:
     def owning_roots(self, crate: str, rel: str) -> list[str]:
         """Return the roots that compile `rel`: itself, or the nearest roots above it that declare its module.
 
-        A `mod name;` declaration outranks an inline `mod name {}`, which only reaches files nested below it.
+        An inline `mod name {}` compiles files nested under `name/`, but never the module's own file.
         When no nearby root names the module (for example `#[path]`), every nearby root is returned so an
         unresolved owner cannot pass unchecked; a file-level opt-in always satisfies the check.
         """
@@ -287,12 +289,11 @@ class Snapshot:
         for parent in PurePosixPath(rel).parents:
             nearby = sorted(root for root in roots if posixpath.dirname(root) == str(parent))
             if nearby:
-                module = PurePosixPath(rel).relative_to(parent).parts[0].removesuffix(".rs")
-                for opener in (";", r"\{"):
-                    declares = re.compile(rf"\bmod\s+(?:r#)?{re.escape(module)}\s*{opener}")
-                    if owners := [root for root in nearby if declares.search(mask_rust(self.read(root)))]:
-                        return owners
-                return nearby
+                parts = PurePosixPath(rel).relative_to(parent).parts
+                module = parts[0].removesuffix(".rs")
+                opener = ";" if parts in ((f"{module}.rs",), (module, "mod.rs")) else "[;{]"
+                declares = re.compile(rf"\bmod\s+(?:r#)?{re.escape(module)}\s*{opener}")
+                return [root for root in nearby if declares.search(mask_rust(self.read(root)))] or nearby
         return []
 
 

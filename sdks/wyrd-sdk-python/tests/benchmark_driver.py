@@ -36,12 +36,6 @@ sampler starts with it. CPU profiles are external: the controller starts the
 interpreter with ``-X perf``, so ``samply`` names Python frames beside native
 ones.
 
-The driver shortens the interpreter's thread switch interval to
-``SWITCH_INTERVAL_SECONDS``. At the default 5 ms, a paced caller that wakes
-while another holds the interpreter can start a whole interval after its slot,
-which is the controller's send-lateness limit, so the driver rather than the
-SDK would decide the window.
-
 Each call's clock starts immediately before ``verify`` and reads twice: when
 it returns, and when its verdict and every requirement's outcome, citations,
 and data are materialized from the result, so the result's lazy conversion is
@@ -75,9 +69,6 @@ from wyrd.state import WyrdState
 from wyrd.verify import VerificationResult
 
 BENCHMARK: Any = getattr(_wyrd, "_benchmark", None)
-
-SWITCH_INTERVAL_SECONDS = 0.0001
-"""How long a waiting thread lets the running one keep the interpreter before asking for it."""
 
 
 def readout() -> Any:
@@ -171,12 +162,22 @@ def timed(
     return result, outcome, returned, clock() - sent
 
 
+def sleep_until(due: int) -> None:
+    """Sleep until ``due`` on the monotonic clock, waking at most about half a millisecond late.
+
+    An operating system may wake a sleeper late by a share of the sleep it asked for: macOS adds up
+    to half, 10 ms on a 21 ms gap. Sleeping two thirds of what remains keeps that slack before
+    ``due``, so only the last sleep, under a millisecond, can pass it.
+    """
+    while (wait := due - time.monotonic_ns()) > 0:
+        time.sleep((wait if wait < 1_000_000 else wait * 2 / 3) / 1e9)
+
+
 class Driver:
     """The benchmark's loaded applications and prestarted worker threads."""
 
     def __init__(self, configuration: dict[str, Any]) -> None:
         """Load every application's pulled state under its own key and start every worker."""
-        sys.setswitchinterval(SWITCH_INTERVAL_SECONDS)
         if BENCHMARK is not None:
             BENCHMARK.install()
         if configuration.get("profile", {}).get("heap", False):
@@ -244,9 +245,7 @@ class Driver:
                     due = opened + (index + k * clients) * 1_000_000_000 // rate
                     if due >= stop:
                         break
-                    wait = due - time.monotonic_ns()
-                    if wait > 0:
-                        time.sleep(wait / 1e9)
+                    sleep_until(due)
                     woke = max(0, time.monotonic_ns() - due)
                 elif time.monotonic_ns() >= stop:
                     break

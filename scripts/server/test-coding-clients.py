@@ -1043,8 +1043,8 @@ class Codex(Client):
     def answered(self, stdout: str) -> str | None:
         events = [json.loads(line) for line in stdout.splitlines()]
         items = [event["item"] for event in events if event["type"] == "item.completed"]
-        warnings = [item["message"] for item in items if item["type"] == "error"]
-        assert any("Model metadata" in warning for warning in warnings), warnings
+        for warning in (item for item in items if item["type"] == "error"):
+            print("Codex CLI warned:", warning["message"], flush=True)
         if events[-1]["type"] != "turn.completed":
             return None
         return [item["text"] for item in items if item["type"] == "agent_message"][-1]

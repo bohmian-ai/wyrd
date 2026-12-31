@@ -53,11 +53,11 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 ///
 /// Returns [`UnsupportedRequest`] for streamed tools the model was not verified
 /// on or combined with images or structured output, stream obfuscation, a tool
-/// history [`history`] rejects, `n > 1`, a temperature above 1, a missing output-token maximum (Anthropic requires
-/// one), penalties,
-/// seeds, log probabilities, audio or file parts, remote non-HTTP images,
-/// custom or strict tools, allowed-tools choices, `json_object` output, and
-/// any other member without an Anthropic equivalent.
+/// history [`history`] rejects, `n > 1`, a temperature above 1, a missing
+/// output-token maximum (Anthropic requires one), penalties, seeds, log
+/// probabilities, audio or file parts, remote non-HTTP images, custom or strict
+/// tools, allowed-tools choices, `json_object` output, and any other member
+/// without an Anthropic equivalent.
 pub(crate) fn check(
     chat: &OpenAiChatRequestView<'_>,
     tool_stream: bool,

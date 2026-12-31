@@ -127,7 +127,7 @@ pub(crate) struct ChatChunks {
     // ponytail: found by linear scan, newest first; index by block if one
     // turn ever carries thousands of calls.
     calls: Vec<StreamedCall>,
-    /// Bytes `calls` keeps.
+    /// Bytes allocated for `calls` and the text in them.
     held: usize,
     /// Finish reason waiting for the provider's terminator.
     stopped: Option<&'static str>,
@@ -211,8 +211,9 @@ impl ChatChunks {
         ))
     }
 
-    /// Bytes of tool-call state kept, for the relay to bound and charge. It
-    /// never shrinks, and one event adds at most its own JSON size.
+    /// Bytes allocated for tool-call state, for the relay to bound and charge.
+    /// It never shrinks, and one event adds at most its own JSON size plus
+    /// what was already held, because argument text at most doubles its buffer.
     pub(crate) const fn held(&self) -> usize {
         self.held
     }
@@ -247,12 +248,15 @@ impl ChatChunks {
             return None;
         }
         let index = u32::try_from(self.calls.len()).ok()?;
+        let kept = id.clone();
         self.held = self
             .held
-            .saturating_add(size_of::<StreamedCall>() + id.len());
+            .saturating_add(size_of::<StreamedCall>() + kept.capacity());
+        // Exact growth keeps `held` true for the calls themselves.
+        self.calls.reserve_exact(1);
         self.calls.push(StreamedCall {
             block,
-            id: id.clone(),
+            id: kept,
             arguments: String::new(),
             closed: false,
         });
@@ -278,8 +282,11 @@ impl ChatChunks {
     ) -> Option<OpenAiChatStreamChunk> {
         let index = self.calls.iter().rposition(|call| call.block == block)?;
         let call = self.calls.get_mut(index).filter(|call| !call.closed)?;
+        let before = call.arguments.capacity();
         call.arguments.push_str(&fragment);
-        self.held = self.held.saturating_add(fragment.len());
+        self.held = self
+            .held
+            .saturating_add(call.arguments.capacity().saturating_sub(before));
         self.call_chunk(arguments(index, fragment)?)
     }
 

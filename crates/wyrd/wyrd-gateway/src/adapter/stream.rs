@@ -483,8 +483,8 @@ pub(crate) fn relay(
 ///
 /// It owns the invariants shared by every step of a relay: each buffered event,
 /// and the tool-call text of one translated stream, stays within `limit`, and
-/// every wait ends at `deadline`, on `cancel`, or when
-/// the caller drops `sender`.
+/// every wait ends at `deadline`, on `cancel`, or when the caller drops
+/// `sender`.
 struct Relay {
     /// Upstream wire protocol, which selects usage parsing and terminators.
     wire: Wire,
@@ -715,9 +715,9 @@ impl Relay {
     /// capture (a native non-JSON event other than a terminator drops it);
     /// their bytes are forwarded by the caller. Translated events add their
     /// usage and push each resulting Chat chunk frame onto `out`, keeping each
-    /// chunk for a selected capture. The event's size is charged before it
-    /// translates, then reduced to the tool-call text kept to judge the
-    /// finished call.
+    /// chunk for a selected capture. The most an event can add to the kept
+    /// tool-call text is charged before it translates, then reduced to what the
+    /// text really occupies.
     ///
     /// # Errors
     ///
@@ -748,13 +748,15 @@ impl Relay {
                 }
             }
             (Frames::Chat(chat), Some(event)) => {
-                if chat.held().saturating_add(data.len()) > self.limit {
+                let growth = chat.held().saturating_add(data.len());
+                if growth > self.limit {
                     return Err(Stop::Upstream);
                 }
-                // Decoded text is never longer than its JSON, so the event's
-                // size covers whatever of it the call state keeps.
+                // Decoded text is never longer than its JSON, and a growing
+                // buffer at most doubles, so this covers what the call state
+                // may allocate for the event.
                 self.calls
-                    .try_grow(u64::try_from(data.len()).unwrap_or(u64::MAX))
+                    .try_grow(u64::try_from(growth).unwrap_or(u64::MAX))
                     .map_err(|_| Stop::Memory)?;
                 merge_usage(wire, &event, merged);
                 for chunk in wire.chat_chunks(chat, event).ok_or(Stop::Upstream)? {

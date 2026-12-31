@@ -5,6 +5,7 @@
 //! provider-native wire structs.
 
 #![deny(missing_docs)]
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 /// Provider-shaped Prompt constructors.
 pub mod builder;
@@ -41,6 +42,11 @@ pub use response_format::{ResponseFormat, ResponseFormatKind};
 pub use settings::{
     PyAnthropicSettings, PyGoogleGenerateSettings, PyOpenAiChatSettings, PyOpenAiResponsesSettings,
 };
+/// The native provider wire types this crate's requests and responses hold.
+pub mod wire {
+    pub use skald_spec::wire::openai_responses;
+    pub use skald_spec::{ProviderRequest, ProviderResponse};
+}
 #[cfg(feature = "python")]
 pub use settings::{apply_model_settings, model_settings_py, prompt_py};
 

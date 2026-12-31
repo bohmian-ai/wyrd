@@ -3,6 +3,8 @@
 //! Keeps exchange-boundary invariants and candidate construction isolated from
 //! async provider dispatch in [`crate::loop_runtime`].
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::Write as _;
 
 use skald_spec::wire::openai_chat::OpenAiMessageContent;
@@ -270,44 +272,7 @@ fn format_message_num(out: &mut String, message: &MessageNum) {
             }
         }
         MessageNum::OpenAiResponses(items) => {
-            for item in items {
-                match item {
-                    OpenAiResponseItem::Message { content, .. } => {
-                        for part in content {
-                            match part {
-                                OpenAiResponseContentPart::InputText { text }
-                                | OpenAiResponseContentPart::OutputText { text } => {
-                                    out.push_str(text);
-                                }
-                                _ => out.push_str("[non-text part]"),
-                            }
-                        }
-                    }
-                    OpenAiResponseItem::FunctionCall {
-                        call_id,
-                        name,
-                        arguments,
-                    } => {
-                        let _ = write!(
-                            out,
-                            " [function_call call_id={call_id} name={name} args={arguments}]"
-                        );
-                    }
-                    OpenAiResponseItem::FunctionCallOutput { call_id, output } => {
-                        let _ = write!(
-                            out,
-                            " [function_call_output call_id={call_id} output={}]",
-                            output.text()
-                        );
-                    }
-                    OpenAiResponseItem::Compaction { id, .. } => {
-                        let _ = write!(out, " [compaction id={}]", id.as_deref().unwrap_or(""));
-                    }
-                    OpenAiResponseItem::Reasoning { .. } => out.push_str(" [reasoning]"),
-                    OpenAiResponseItem::InputFile { .. } => out.push_str(" [input_file]"),
-                    OpenAiResponseItem::InputImage { .. } => out.push_str(" [input_image]"),
-                }
-            }
+            format_responses_items(out, items);
         }
         MessageNum::Anthropic(msg) => {
             for block in &msg.content {
@@ -360,6 +325,51 @@ fn format_message_num(out: &mut String, message: &MessageNum) {
             }
         }
         _ => out.push_str("[opaque message]"),
+    }
+}
+
+/// Formats Responses output `items` into plain-text summary input. A namespaced
+/// call states its namespace beside its name.
+fn format_responses_items(out: &mut String, items: &[OpenAiResponseItem]) {
+    for item in items {
+        match item {
+            OpenAiResponseItem::Message { content, .. } => {
+                for part in content {
+                    match part {
+                        OpenAiResponseContentPart::InputText { text }
+                        | OpenAiResponseContentPart::OutputText { text } => {
+                            out.push_str(text);
+                        }
+                        _ => out.push_str("[non-text part]"),
+                    }
+                }
+            }
+            OpenAiResponseItem::FunctionCall {
+                call_id,
+                name,
+                namespace,
+                arguments,
+            } => {
+                let _ = write!(out, " [function_call call_id={call_id}");
+                if let Some(namespace) = namespace {
+                    let _ = write!(out, " namespace={namespace}");
+                }
+                let _ = write!(out, " name={name} args={arguments}]");
+            }
+            OpenAiResponseItem::FunctionCallOutput { call_id, output } => {
+                let _ = write!(
+                    out,
+                    " [function_call_output call_id={call_id} output={}]",
+                    output.text()
+                );
+            }
+            OpenAiResponseItem::Compaction { id, .. } => {
+                let _ = write!(out, " [compaction id={}]", id.as_deref().unwrap_or(""));
+            }
+            OpenAiResponseItem::Reasoning { .. } => out.push_str(" [reasoning]"),
+            OpenAiResponseItem::InputFile { .. } => out.push_str(" [input_file]"),
+            OpenAiResponseItem::InputImage { .. } => out.push_str(" [input_image]"),
+        }
     }
 }
 

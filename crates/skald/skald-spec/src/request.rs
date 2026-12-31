@@ -1,3 +1,5 @@
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -13,7 +15,7 @@ use crate::wire::openai_chat::OpenAiChatRequest;
 use crate::wire::openai_chat::{OpenAiFunction, OpenAiTool};
 use crate::wire::openai_embeddings::OpenAiEmbeddingsRequest;
 use crate::wire::openai_responses::OpenAiResponsesRequest;
-use crate::wire::openai_responses::OpenAiResponsesTool;
+use crate::wire::openai_responses::{OpenAiResponsesFunctionTool, OpenAiResponsesTool};
 use crate::wire::vertex_predict::VertexPredictRequest;
 
 /// One native LLM request, tagged with the provider dialect its body speaks.
@@ -294,13 +296,14 @@ fn openai_chat_tool(tool: &ToolDescriptor) -> OpenAiTool {
     }
 }
 
+/// The Responses function declaration of `tool`.
 fn openai_responses_tool(tool: &ToolDescriptor) -> OpenAiResponsesTool {
-    OpenAiResponsesTool::Function {
+    OpenAiResponsesTool::Function(OpenAiResponsesFunctionTool {
         name: tool.name.clone(),
         description: Some(tool.description.clone()),
         parameters: schema_object(&tool.parameters),
         strict: None,
-    }
+    })
 }
 
 fn anthropic_tool(tool: &ToolDescriptor) -> AnthropicTool {

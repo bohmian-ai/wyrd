@@ -319,6 +319,12 @@ impl PyProviderRequest {
         &self.inner
     }
 
+    /// Share the wrapped request with a view that must outlive this wrapper.
+    #[must_use]
+    pub fn shared(&self) -> Arc<ProviderRequest> {
+        Arc::clone(&self.inner)
+    }
+
     /// Consume the wrapper and return the native provider request.
     pub fn into_native(self) -> ProviderRequest {
         Arc::try_unwrap(self.inner).unwrap_or_else(|arc| (*arc).clone())
@@ -1227,21 +1233,6 @@ impl PyProviderRequest {
                 Ok(python::PyOpenAiChatRequest::new(Arc::clone(&self.inner)))
             }
             other => Err(wrong_provider("openai", other.provider()).into()),
-        }
-    }
-
-    /// Return a typed `OpenAI` Responses API request accessor.
-    /// Raises `WyrdError` when the provider is not openai responses.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PromptBuilderError::WrongProvider`] for another request format.
-    pub fn openai_responses(&self) -> WyrdPyResult<python::PyOpenAiResponsesRequest> {
-        match self.inner.as_ref() {
-            skald_spec::ProviderRequest::OpenAiResponses(_) => Ok(
-                python::PyOpenAiResponsesRequest::new(Arc::clone(&self.inner)),
-            ),
-            other => Err(wrong_provider("openai_responses", other.provider()).into()),
         }
     }
 

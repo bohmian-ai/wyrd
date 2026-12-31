@@ -468,44 +468,44 @@ fn chat_text(text: &str, prompt_tokens: u64, completion_tokens: u64) -> Provider
     })
 }
 
-/// Build an OpenAI Responses tool-call response.
-fn responses_tool_calls(calls: &[(&str, &str, Value)]) -> ProviderResponse {
+/// Build a completed OpenAI Responses response carrying `output`.
+fn responses_answer(id: &str, output: Vec<OpenAiResponseItem>) -> ProviderResponse {
     ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
-        id: "resp_tc".to_owned(),
+        id: id.to_owned(),
         object: "response".to_owned(),
         model: "gpt-test".to_owned(),
         status: "completed".to_owned(),
         created_at: 0,
-        output: calls
-            .iter()
-            .map(|(id, name, args)| OpenAiResponseItem::FunctionCall {
-                call_id: (*id).to_owned(),
-                name: (*name).to_owned(),
-                arguments: args.to_string(),
-            })
-            .collect(),
+        output,
         usage: None,
         previous_response_id: None,
     })
 }
 
+/// Build an OpenAI Responses tool-call response.
+fn responses_tool_calls(calls: &[(&str, &str, Value)]) -> ProviderResponse {
+    let output = calls
+        .iter()
+        .map(|(id, name, args)| OpenAiResponseItem::FunctionCall {
+            call_id: (*id).to_owned(),
+            name: (*name).to_owned(),
+            namespace: None,
+            arguments: args.to_string(),
+        })
+        .collect();
+    responses_answer("resp_tc", output)
+}
+
 /// Build an OpenAI Responses assistant text response.
 fn responses_text(text: &str) -> ProviderResponse {
-    ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
-        id: "resp_txt".to_owned(),
-        object: "response".to_owned(),
-        model: "gpt-test".to_owned(),
-        status: "completed".to_owned(),
-        created_at: 0,
-        output: vec![OpenAiResponseItem::Message {
-            role: "assistant".to_owned(),
-            content: vec![OpenAiResponseContentPart::OutputText {
-                text: text.to_owned(),
-            }],
-        }],
-        usage: None,
-        previous_response_id: None,
-    })
+    let content = vec![OpenAiResponseContentPart::OutputText {
+        text: text.to_owned(),
+    }];
+    let role = "assistant".to_owned();
+    responses_answer(
+        "resp_txt",
+        vec![OpenAiResponseItem::Message { role, content }],
+    )
 }
 
 /// Extract all JSON tool results carried in a Chat or Responses request.

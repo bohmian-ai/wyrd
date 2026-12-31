@@ -11,7 +11,6 @@ use wyrd_utils::py::WyrdPyResult;
 use super::anthropic::PyAnthropicMessagesResponse;
 use super::google::PyGeminiResponse;
 use super::openai_chat_response::PyOpenAiChatResponse;
-use super::openai_responses::PyOpenAiResponsesResponse;
 use crate::prompt::wrong_provider;
 
 /// Python `ProviderResponse`: a provider-native response with typed per-provider views.
@@ -20,6 +19,14 @@ use crate::prompt::wrong_provider;
 #[pyclass(module = "wyrd.prompt", name = "ProviderResponse")]
 pub struct PyProviderResponse {
     pub(crate) inner: Arc<ProviderResponse>,
+}
+
+impl PyProviderResponse {
+    /// Share the wrapped response with a view that must outlive this wrapper.
+    #[must_use]
+    pub fn shared(&self) -> Arc<ProviderResponse> {
+        Arc::clone(&self.inner)
+    }
 }
 
 #[pymethods]
@@ -41,19 +48,6 @@ impl PyProviderResponse {
                 Ok(PyOpenAiChatResponse::new(Arc::clone(&self.inner)))
             }
             other => Err(wrong_provider("openai", other.provider()).into()),
-        }
-    }
-
-    /// Return the typed `OpenAI` Responses view, sharing this response.
-    ///
-    /// # Errors
-    /// Returns `WYRD_PROMPT_400_PROVIDER_MISMATCH` when the response is from another API.
-    pub fn openai_responses(&self) -> WyrdPyResult<PyOpenAiResponsesResponse> {
-        match self.inner.as_ref() {
-            ProviderResponse::OpenAiResponses(_) => {
-                Ok(PyOpenAiResponsesResponse::new(Arc::clone(&self.inner)))
-            }
-            other => Err(wrong_provider("openai_responses", other.provider()).into()),
         }
     }
 

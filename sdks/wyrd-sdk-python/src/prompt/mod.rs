@@ -1,6 +1,11 @@
-//! `wyrd.prompt` registration: the shared Skald Prompt classes, plus the
+//! `wyrd.prompt` registration: the shared Skald Prompt classes, the `OpenAI`
+//! Responses views in [`openai_responses`], plus the
 //! Verdict and code review factories this SDK adds to their `ResponseFormat`
 //! and the decision-provider constructors it adds to `Prompt`.
+
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
+mod openai_responses;
 
 use std::collections::BTreeMap;
 
@@ -125,7 +130,7 @@ fn code_review() -> ResponseFormat {
     ResponseFormat::code_review()
 }
 
-/// Register the shared Prompt classes on `module`, add `verdict` and
+/// Register the shared Prompt classes and the Responses views on `module`, add `verdict` and
 /// `code_review` to its `ResponseFormat` and `jev` and `gemini_decisions` to
 /// its `Prompt` as static
 /// methods, so they and each class's other constructors share one class
@@ -135,6 +140,7 @@ fn code_review() -> ResponseFormat {
 /// Propagates the Python error from registration or attribute assignment.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     skald_prompt::register_prompt(module)?;
+    openai_responses::register(module)?;
     let py = module.py();
     let staticmethod = py.import("builtins")?.getattr("staticmethod")?;
     let format = module.getattr("ResponseFormat")?;

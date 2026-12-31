@@ -157,14 +157,16 @@ fn path(nodes: &[Node<'_>], mut at: usize, keyword: Option<&str>) -> String {
     }
     let mut path = ROOT.to_owned();
     for place in steps.into_iter().rev() {
-        path += &match place {
-            Place::Keyword(keyword) => format!(".{keyword}"),
-            Place::Named(keyword, name) => format!(".{keyword}.{name}"),
-            Place::Item(keyword, index) => format!(".{keyword}[{index}]"),
-        };
+        match place {
+            Place::Keyword(keyword) => path.extend([".", keyword]),
+            Place::Named(keyword, name) => path.extend([".", keyword, ".", name]),
+            Place::Item(keyword, index) => {
+                path.extend([".", keyword, "[", &index.to_string(), "]"]);
+            }
+        }
     }
     if let Some(keyword) = keyword {
-        path = format!("{path}.{keyword}");
+        path.extend([".", keyword]);
     }
     path
 }

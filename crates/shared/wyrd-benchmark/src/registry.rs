@@ -338,6 +338,17 @@ pub fn snapshot() -> BenchmarkSnapshot {
     REGISTRY.snapshot()
 }
 
+/// Timings recorded at `boundary` since the process started, over every
+/// outcome and classification: one count, without copying a histogram.
+#[must_use]
+pub fn recorded(boundary: &str) -> u64 {
+    read(&REGISTRY.series)
+        .iter()
+        .filter(|(key, _)| key.0 == boundary)
+        .map(|(_, series)| locked(series).count)
+        .sum()
+}
+
 /// The histogram parameters every series of a snapshot shares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Method {

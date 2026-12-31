@@ -778,6 +778,7 @@ impl Workload for Overhead {
     /// server started.
     async fn outstanding(
         &mut self,
+        _left: Duration,
     ) -> std::result::Result<Option<serde_json::Value>, ExperimentError> {
         match &self.server {
             Some(server) => server

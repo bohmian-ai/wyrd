@@ -949,17 +949,18 @@ description = "Compare a candidate ClickBench result.json against a frozen contr
 run = "cargo run --locked -p wyrd-capacity --bin capacity -- compare"
 
 [tasks."test:bench:journeys"]
-description = "Run benchmark-feature Scribe, Gateway, and platform benchmark-control journeys under one Postgres lifecycle"
+description = "Run benchmark-feature Scribe, Gateway, durable-completion credit, and platform benchmark-control journeys under one Postgres lifecycle"
 depends = ["ui:build:spa"]
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bench:journeys:inner'"
 
 [tasks."test:bench:journeys:inner"]
 hide = true
-description = "Run benchmark-feature Scribe, Gateway, and platform benchmark-control journeys with Postgres already provisioned"
+description = "Run benchmark-feature Scribe, Gateway, durable-completion credit, and platform benchmark-control journeys with Postgres already provisioned"
 env = { WYRD_REQUIRE_SPA = "1" }
 run = [
   "cargo nextest run --locked -p wyrd-testing --features bench --test scribe_bench --test gateway_bench -P journey --run-ignored=all",
   "cargo nextest run --locked -p wyrd-testing --features bench --test server_platform -E 'test(=platform_admin_e2e::the_benchmark_control_exists_only_in_a_bench_build)'",
+  "cargo nextest run --locked -p wyrd-testing --features bench --test server_verification -P journey --no-tests=fail -E 'test(=pg_durable_verifier_work::selected_progress::settlement::a_benchmark_credits_each_committed_win_once)'",
 ]
 
 [tasks."test:benchmark:l1"]

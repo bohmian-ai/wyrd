@@ -29,6 +29,7 @@ use wyrd_server_foundation::metrics::{
     VERIFICATION_RUN_FAILURES_TOTAL, VERIFICATION_SUBMIT_SECONDS, VERIFICATION_VERIFIER_SECONDS,
 };
 use wyrd_server_http::middleware::metrics::RequestArrival;
+use wyrd_sql::queries::verifier_executions::Settlement;
 
 /// One measured `[start, end)` interval on the process-monotonic clock.
 type Interval = (Instant, Instant);
@@ -515,6 +516,33 @@ pub fn record_submission(arrival: Option<RequestArrival>, outcome: &'static str)
     }
 }
 
+/// The benchmark timing boundary of one durably completed queued execution,
+/// from its admission until its winning completion committed.
+#[cfg(feature = "bench")]
+const COMPLETION_BOUNDARY: &str = "verification.queued.committed";
+
+/// Credit one queued execution `admitted` then, whose completion was just
+/// committed as `settlement`, to a benchmark.
+///
+/// Called once a transaction commits and before anyone is answered, so a
+/// lost reply keeps its credit. Only a win is credited: the replay that
+/// follows one, and a stale lease, add nothing. Without `bench` it does
+/// nothing.
+pub(crate) fn record_commit(admitted: Instant, settlement: Settlement) {
+    #[cfg(not(feature = "bench"))]
+    let _ = (admitted, settlement);
+    #[cfg(feature = "bench")]
+    if settlement == Settlement::Applied && wyrd_benchmark::enabled() {
+        wyrd_benchmark::record_timing(
+            &tracing::Span::none(),
+            COMPLETION_BOUNDARY,
+            wyrd_benchmark::SUCCESS,
+            admitted.elapsed(),
+            None,
+        );
+    }
+}
+
 /// Total length of the union of `intervals`.
 fn union(intervals: &[Interval]) -> Duration {
     let mut sorted: Vec<Interval> = intervals
@@ -735,6 +763,45 @@ mod tests {
         assert!(within("verification.direct.outside.between", 15, 15));
         assert!(within("verification.direct.outside.after", 40, 50));
         assert!(within("verification.direct.outside", 75, 85));
+    }
+
+    /// Of one committed batch, only the wins are credited: its replays and
+    /// stale leases add nothing. Each credit is timed from its admission.
+    ///
+    /// # Panics
+    /// Panics when anything but a win is credited or a credit is mistimed.
+    #[cfg(feature = "bench")]
+    #[test]
+    fn only_the_wins_of_a_batch_are_credited() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let before = wyrd_benchmark::snapshot();
+        let admitted = Instant::now()
+            .checked_sub(Duration::from_millis(20))
+            .expect("invariant: the monotonic clock is past 20 ms");
+        for settlement in [
+            Settlement::Applied,
+            Settlement::Replayed,
+            Settlement::StaleLease,
+            Settlement::Applied,
+        ] {
+            record_commit(admitted, settlement);
+        }
+        let interval = wyrd_benchmark::snapshot()
+            .since(&before)
+            .expect("one process");
+        let [series] = &interval.series[..] else {
+            panic!("one series: {:?}", interval.series);
+        };
+        assert_eq!(
+            (series.boundary.as_ref(), series.count),
+            (COMPLETION_BOUNDARY, 2)
+        );
+        assert!(
+            series
+                .elapsed
+                .maximum()
+                .is_some_and(|bucket| bucket.highest >= 20_000_000)
+        );
     }
 
     /// A direct execution's nested Agent envelopes (workspace setup, each

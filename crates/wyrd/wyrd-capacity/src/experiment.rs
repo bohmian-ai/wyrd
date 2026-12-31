@@ -2074,13 +2074,14 @@ pub trait Workload: Send {
     /// The outstanding publication and maintenance work the server still
     /// holds, read after the last window drained and before
     /// [`Self::finish`]; the runner keeps it in an L1 case's [`Lifecycle`].
-    /// `None`, the default, when the workload reads none.
+    /// `None`, the default, when the workload reads none. `left` is what
+    /// remains of the drain allowance, after which the read is dropped.
     ///
     /// # Errors
     ///
     /// Returns a workload error when the read failed; the case is then
     /// INVALID, since its required evidence is missing.
-    async fn outstanding(&mut self) -> Result<Option<Value>, ExperimentError> {
+    async fn outstanding(&mut self, _left: Duration) -> Result<Option<Value>, ExperimentError> {
         Ok(None)
     }
 }
@@ -2760,7 +2761,7 @@ where
         if let Some(ledger) = &mut lifecycle {
             let reading = Instant::now();
             let left = ledger.drain_left();
-            match tokio::time::timeout(left, workload.outstanding()).await {
+            match tokio::time::timeout(left, workload.outstanding(left)).await {
                 Ok(Ok(outstanding)) => ledger.outstanding = outstanding,
                 Ok(Err(error)) => validity.push(Reason::new(
                     "evidence.missing",
@@ -7472,7 +7473,7 @@ Overloaded: do not compare languages here.
             Ok(())
         }
 
-        async fn outstanding(&mut self) -> Result<Option<Value>, ExperimentError> {
+        async fn outstanding(&mut self, _: Duration) -> Result<Option<Value>, ExperimentError> {
             Ok(Some(json!({ "staged_members": 0 })))
         }
     }

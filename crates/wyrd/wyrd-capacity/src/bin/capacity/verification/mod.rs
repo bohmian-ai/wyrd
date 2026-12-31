@@ -33,6 +33,7 @@
 //!   progress in the same window.
 
 mod driver;
+mod reconcile;
 pub(crate) mod run;
 
 use driver::Language;
@@ -74,6 +75,18 @@ pub const PACED_CLIENTS: u64 = 64;
 
 /// The prefix of the diagnostic model step ids, one per [`CLIENTS`] count.
 pub const MODEL_STEP: &str = "direct-verify-model-c";
+
+/// The prefix of the single-Assert direct step ids, before any language and
+/// the rate.
+const ASSERT_STEP: &str = "direct-verify-assert";
+
+/// Single-Assert arrivals per second each SDK can be offered from
+/// [`PACED_CLIENTS`] clients: the target rate with one below and one above.
+pub const ASSERT_RATES: [u64; 3] = [2_000, 3_000, 4_000];
+
+/// The version of the single-Assert workload each record carries, so its
+/// results are never compared with Agent work.
+pub const ASSERT_VERSION: &str = "assert-1";
 
 /// The version of the L1 canonical workload each record carries, so an
 /// Assert-only record is never read as a comparable canonical baseline.
@@ -260,16 +273,22 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
     context.known(valued, &[])?;
     let declaration = declare(context.level, context.arguments, base)?;
     let logs = context.output(Engine::Verification, &declaration.experiment);
-    let model = declaration
-        .steps
-        .iter()
-        .any(|step| step.id.starts_with(MODEL_STEP));
+    let checked = |check| {
+        declaration
+            .steps
+            .iter()
+            .any(|step| step.text("check") == Some(check))
+    };
+    let bound = workload::Bound {
+        judge: checked("model"),
+        single: checked("assert"),
+    };
     Ok(Plan {
         declaration,
         workload: Box::new(run::Bench::new(
             context.level,
             logs,
-            model,
+            bound,
             crate::levels::profile(context.arguments)?,
         )),
     })
@@ -287,7 +306,12 @@ pub fn declare(
     base: Declaration,
 ) -> std::result::Result<Declaration, String> {
     let mut declaration = match level {
-        Level::One => direct(base, models(arguments)?, &sweeps(arguments)?),
+        Level::One => direct(
+            base,
+            models(arguments)?,
+            &sweeps(arguments)?,
+            asserts(arguments)?,
+        ),
         Level::Two => competing(base, arguments)?,
     };
     let fixture = match level {
@@ -450,10 +474,37 @@ fn sweeps(arguments: &[String]) -> std::result::Result<Vec<u64>, String> {
         .collect())
 }
 
+/// The single-Assert steps `--steps` names, of every SDK at each of
+/// [`ASSERT_RATES`].
+///
+/// # Errors
+///
+/// Returns the `--steps` value refusal.
+fn asserts(arguments: &[String]) -> std::result::Result<Vec<Step>, String> {
+    let named = crate::flags::value(arguments, "--steps")?.unwrap_or_default();
+    Ok(Language::ALL
+        .into_iter()
+        .flat_map(|language| {
+            let prefix = match language {
+                Language::Rust => ASSERT_STEP.to_owned(),
+                other => format!("{ASSERT_STEP}-{}", other.name()),
+            };
+            ASSERT_RATES.map(|rate| {
+                Step::measured(
+                    &format!("{prefix}-r{rate}"),
+                    json!({ "clients": PACED_CLIENTS, "op": "verify", "check": "assert", "language": language.name(), "rate": rate }),
+                )
+            })
+        })
+        .filter(|step| named.split(',').any(|name| name.trim() == step.id))
+        .collect())
+}
+
 /// The L1 declaration: closed-loop direct `verify` at each of [`CLIENTS`],
-/// with `model` the diagnostic model steps at the same counts, and the Rust
-/// diagnostic closed-loop steps at each of `sweep` in client order.
-fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
+/// with `model` the diagnostic model steps at the same counts, the Rust
+/// diagnostic closed-loop steps at each of `sweep` in client order, and the
+/// named single-Assert steps `asserts`.
+fn direct(mut base: Declaration, model: bool, sweep: &[u64], asserts: Vec<Step>) -> Declaration {
     let populations: Vec<(Language, u64, Option<u64>, String)> = Language::ALL
         .iter()
         .flat_map(|language| {
@@ -548,6 +599,16 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
             json!(format!("diagnostic model steps: `{}` has one Agent check routed through local Gateway deployment `{}` for one iteration; the deployment calls a loopback plaintext HTTP/1.1 OpenAI-compatible provider in the driver process that answers every call at once with a passing Verdict citing slot `{}` and fixed usage (11 prompt, 4 completion tokens); unexercised: TLS, provider authentication, retries, fallbacks, streaming, tool calls, and remote provider latency, none of which is measured or zero", workload::JUDGE_VERIFIER, workload::JUDGE_DEPLOYMENT, workload::JUDGE_SLOT)),
         );
     }
+    if !asserts.is_empty() {
+        correct.extend(asserts.iter().map(|step| step.id.clone()));
+        base.steps.extend(asserts);
+        base.controls
+            .insert("workload_version".to_owned(), json!(ASSERT_VERSION));
+        base.controls.insert(
+            "assert".to_owned(),
+            json!(format!("single-Assert steps: `{}` has one `equals` check of one 2 KiB `context` slot, passing on even arrivals and failing on odd ones; it calls no provider and runs no code", workload::SINGLE_VERIFIER)),
+        );
+    }
     base.metrics = work_metrics();
     base.metrics.extend(latency_metrics(
         "every acknowledged call",
@@ -588,7 +649,7 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
         Metric::raw(
             "unreconciled",
             "problems",
-            "canonical steps: acknowledged calls without exactly one `code.run` turn and one own-output final turn per Agent in the provider ledger, mismatched final turns, conversations nobody acknowledged in an error-free window, a ledger overflow, and sampled executions whose details do not record one clean model-recipient `code.run` per Agent check; inapplicable elsewhere",
+            "canonical steps: acknowledged calls without exactly one `code.run` turn and one own-output final turn per Agent in the provider ledger, mismatched final turns, conversations nobody acknowledged in an error-free window, and a ledger overflow; inapplicable elsewhere. Every acknowledged execution's retained verdict, input, and detail is read back after the last window, and a shortfall makes the case INVALID",
         ),
         Metric::raw(
             "lost_writes",
@@ -1206,6 +1267,55 @@ mod tests {
         assert_eq!(c16.number("clients"), Some(16));
         assert_eq!(c16.text("language"), Some("rust"));
         assert_eq!(c16.number("rate"), None);
+    }
+
+    /// Every SDK can be offered single-Assert arrivals below, at, and above
+    /// the target rate; each named step paces its window at the rate it
+    /// names, its correctness is judged, and its record carries the Assert
+    /// workload's version. None is declared by default.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a rate leaks into the routine run, does not reach its
+    /// step, or leaves the workload's identity unchanged.
+    #[test]
+    fn assert_rates_are_selectable_for_every_sdk() {
+        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        assert_eq!(
+            routine.controls["workload_version"],
+            super::CANONICAL_VERSION
+        );
+        for (language, prefix) in [
+            ("rust", "direct-verify-assert"),
+            ("python", "direct-verify-assert-python"),
+            ("typescript", "direct-verify-assert-typescript"),
+        ] {
+            for rate in [2_000, 3_000, 4_000] {
+                let id = format!("{prefix}-r{rate}");
+                assert!(routine.steps.iter().all(|step| step.id != id));
+                let declaration = declare(Level::One, &line(&["--steps", &id]), base(Level::One))
+                    .expect("a named rate is declared");
+                let step = declaration.steps.last().expect("it is declared last");
+                assert_eq!(step.id, id);
+                assert_eq!(declaration.steps.len(), STEPS.len() + 1);
+                assert_eq!(step.number("rate"), Some(rate));
+                assert_eq!(step.number("clients"), Some(64));
+                assert_eq!(step.text("language"), Some(language));
+                assert_eq!(step.text("check"), Some("assert"));
+                assert_eq!(
+                    declaration.controls["workload_version"],
+                    super::ASSERT_VERSION
+                );
+                for id in ["no-errors", "correct-verdicts", "no-lost-evidence"] {
+                    let criterion = declaration
+                        .criteria
+                        .iter()
+                        .find(|criterion| criterion.id == id)
+                        .expect("correctness is declared");
+                    assert!(criterion.steps.contains(&step.id), "{id}");
+                }
+            }
+        }
     }
 
     /// The model steps exist only when `--steps` names one: the default L1

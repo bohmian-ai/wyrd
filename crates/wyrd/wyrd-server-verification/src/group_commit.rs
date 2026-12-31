@@ -24,6 +24,7 @@
 //! version pending or cleared; the next sweep finds which.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 use wyrd_spec::DataTenantId;
@@ -33,6 +34,8 @@ use wyrd_sql::queries::verifier_executions::{
     VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
+
+use crate::telemetry::record_commit;
 
 /// Flush tasks in the process, and so the most app-pool connections
 /// group commit holds at once.
@@ -84,6 +87,11 @@ pub(super) trait Grouped: Sized + Send + Sync + 'static {
         conn: &mut TenantConn<'_>,
         writes: &[Self],
     ) -> impl Future<Output = Result<Vec<Self::Answer>, sqlx::Error>> + Send;
+
+    /// How `answer` settled an execution; `None` for a kind that settles none.
+    fn settlement(_answer: &Self::Answer) -> Option<Settlement> {
+        None
+    }
 }
 
 impl Grouped for Completion {
@@ -106,6 +114,11 @@ impl Grouped for Completion {
         writes: &[Self],
     ) -> Result<Vec<Settlement>, sqlx::Error> {
         Self::settle_many(conn, writes).await
+    }
+
+    /// The answer itself.
+    fn settlement(answer: &Settlement) -> Option<Settlement> {
+        Some(*answer)
     }
 }
 
@@ -182,6 +195,9 @@ impl Grouped for PublishedLifecycle {
 pub(super) struct Waiting<T: Grouped> {
     /// The write.
     write: T,
+    /// When the execution the write completes was admitted; other kinds
+    /// carry none.
+    admitted: Option<Instant>,
     /// Receives the answer once the flush commits, or the failure of the
     /// flush that held the write.
     reply: oneshot::Sender<Result<Answered<T::Answer>, Arc<SqlError>>>,
@@ -287,7 +303,8 @@ impl GroupCommit {
     }
 
     /// Complete one run of `tenant` in a group commit with the other
-    /// completing runs.
+    /// completing runs. `admitted` is when the run was submitted, which a
+    /// benchmark times its committed win from.
     ///
     /// The shared statement is recorded on the caller's span as a
     /// `complete_many` child carrying its duration and batch size, as the
@@ -305,8 +322,9 @@ impl GroupCommit {
         &self,
         tenant: DataTenantId,
         completion: Completion,
+        admitted: Instant,
     ) -> Result<Option<Settlement>, CommitError> {
-        let settled = match self.submit(tenant, completion).await {
+        let settled = match self.submit(tenant, completion, Some(admitted)).await {
             Ok(Some(settled)) => settled,
             Ok(None) | Err(CommitError::Unanswered) => return Ok(None),
             Err(error) => return Err(error),
@@ -333,7 +351,7 @@ impl GroupCommit {
         tenant: DataTenantId,
         write: T,
     ) -> Result<T::Answer, CommitError> {
-        if let Some(answered) = self.submit(tenant, write).await? {
+        if let Some(answered) = self.submit(tenant, write, None).await? {
             return Ok(answered.answer);
         }
         let (mut answers, _) = self.writer.commit(tenant, &[write]).await?;
@@ -352,9 +370,14 @@ impl GroupCommit {
         &self,
         tenant: DataTenantId,
         write: T,
+        admitted: Option<Instant>,
     ) -> Result<Option<Answered<T::Answer>>, CommitError> {
         let (reply, answered) = oneshot::channel();
-        let write = T::queue(Waiting { write, reply });
+        let write = T::queue(Waiting {
+            write,
+            admitted,
+            reply,
+        });
         if self.queue.send((tenant, write)).is_err() {
             return Ok(None);
         }
@@ -420,13 +443,18 @@ impl Flusher {
         if group.is_empty() {
             return;
         }
-        let (writes, replies): (Vec<_>, Vec<_>) = group
+        let (writes, (admitted, replies)): (Vec<_>, (Vec<_>, Vec<_>)) = group
             .into_iter()
-            .map(|waiting| (waiting.write, waiting.reply))
+            .map(|waiting| (waiting.write, (waiting.admitted, waiting.reply)))
             .unzip();
         let batch = writes.len();
         match self.writer.commit(tenant, &writes).await {
             Ok((answers, statement_us)) => {
+                for (admitted, answer) in admitted.into_iter().zip(&answers) {
+                    if let (Some(admitted), Some(settlement)) = (admitted, T::settlement(answer)) {
+                        record_commit(admitted, settlement);
+                    }
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(crash) = self.crash.get()
                     && ((T::OPERATION == ProgressAdvance::OPERATION
@@ -467,7 +495,7 @@ impl Writer {
         writes: &[T],
     ) -> Result<(Vec<T::Answer>, u64), SqlError> {
         let mut conn = self.postgres.tenant_conn(tenant).await?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let answers = T::apply(&self.queue, &mut conn, writes).await?;
         let statement_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         conn.commit().await?;

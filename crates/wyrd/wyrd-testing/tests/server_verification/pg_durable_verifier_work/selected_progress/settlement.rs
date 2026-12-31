@@ -404,3 +404,95 @@ async fn a_completion_whose_reply_is_lost_settles_once() {
     assert_eq!(site.row(execution).await.result_id, done.result_id);
     site.server.shutdown().await.expect("the server stops");
 }
+
+/// Completions the server credited to a benchmark since `opened`.
+///
+/// # Panics
+/// Panics when the two snapshots are not of one process.
+#[cfg(feature = "bench")]
+fn credited(opened: &wyrd_benchmark::BenchmarkSnapshot) -> u64 {
+    wyrd_benchmark::snapshot()
+        .since(opened)
+        .expect("one process")
+        .series
+        .iter()
+        .filter(|series| series.boundary == "verification.queued.committed")
+        .map(|series| series.count)
+        .sum()
+}
+
+/// A benchmark credits a queued execution once, when its win commits. One
+/// accepted and held at its commit past the end of a window earns that window
+/// nothing and is credited when released, before its history is published. A
+/// rolled-back commit and a completion that lost to a cancellation earn
+/// nothing. A win whose reply is lost keeps its one credit when the claim
+/// settles it again, and a win committed alone, without the group commit, is
+/// credited too.
+///
+/// # Panics
+/// Panics when any of these is credited early, twice, or not at all.
+#[cfg(feature = "bench")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_benchmark_credits_each_committed_win_once() {
+    wyrd_server::app::metrics::MetricsBackend::install(true)
+        .expect("the benchmark backend installs first");
+    let capture = StatementCapture::installed(&["verification.settle"]);
+    let site = Site::start(agent_turn).await;
+    let completed = async |execution| site.until(execution, |row| row.status == "completed").await;
+    let opened = wyrd_benchmark::snapshot();
+
+    let execution = site.submit_to(&site.assertion).await;
+    let gate = site.hold().await;
+    let worker = site.worker();
+    let backend = site.held().await;
+    assert_eq!(credited(&opened), 0, "accepted and judged, not committed");
+    sqlx::query("SELECT pg_terminate_backend($1, 5000)")
+        .bind(backend)
+        .execute(&site.pool)
+        .await
+        .expect("the batch rolls back");
+    site.held().await;
+    assert_eq!(credited(&opened), 0, "a rollback earns nothing");
+    worker.fault.interrupt();
+    gate.rollback().await.expect("the retry commits");
+    completed(execution).await;
+    assert_eq!(credited(&opened), 1, "credited before it is published");
+    worker.fault.resume();
+    site.cleared(execution).await;
+
+    let execution = site.submit_to(&site.assertion).await;
+    let gate = site.hold().await;
+    site.held().await;
+    site.cancel(execution).await;
+    gate.rollback().await.expect("the late success proceeds");
+    worker.stop().await;
+    assert_eq!(credited(&opened), 1, "a lost race earns nothing");
+
+    let worker = site.worker();
+    worker.crash.lose_next_completion_reply();
+    let _ = capture.take_touching(&["complete_verifier_executions"]);
+    let execution = site.submit_to(&site.assertion).await;
+    completed(execution).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while capture
+        .take_touching(&["complete_verifier_executions"])
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lost reply is never settled again"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!worker.crash.awaits_completion_reply(), "a reply was lost");
+    worker.stop().await;
+    assert_eq!(credited(&opened), 2, "the replay adds nothing");
+
+    let worker = site.worker();
+    worker.crash.crash_next_completion_flush();
+    let execution = site.submit_to(&site.assertion).await;
+    completed(execution).await;
+    worker.stop().await;
+    assert_eq!(credited(&opened), 3, "a win committed alone counts");
+    site.server.shutdown().await.expect("the server stops");
+}

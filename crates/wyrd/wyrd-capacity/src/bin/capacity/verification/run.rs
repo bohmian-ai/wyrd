@@ -41,23 +41,23 @@ use wyrd_capacity::experiment::{
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing, Reply};
 use wyrd_capacity::profile::{ProfileMode, ProfileNote};
 use wyrd_capacity::release_server::{LocalServer, Metrics, PeakSampler, SERVER_URL};
-use wyrd_client::WyrdClient;
+use wyrd_client::Bifrost;
 use wyrd_client::state::WyrdState;
 use wyrd_client::transport::trace::with_benchmark_labels;
-use wyrd_client::verify::Execution;
 use wyrd_spec::card::agent::BuiltinTool;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{
-    RequirementOutcome, ToolRecipient, VerificationDetails, VerificationOutcome, VerificationResult,
+    RequirementDetails, RequirementOutcome, ToolRecipient, VerificationOutcome, VerificationResult,
 };
 
 use crate::gateway::run::{PHASE_SECONDS, WAIT_SECONDS, WAITS};
 use crate::verification::driver::{Call, ForeignDriver, Language, unsequenced};
+use crate::verification::reconcile::{Owed, reconcile};
 use crate::verification::workload::{
-    AGENTS, ASSERT_VERIFIER, Application, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
-    JUDGE_VERIFIER, Tenant, canonical_context, context, failing,
+    AGENTS, ASSERT_VERIFIER, Application, Bound, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
+    JUDGE_VERIFIER, SINGLE_VERIFIER, Tenant, canonical_context, connect, context, failing,
 };
 use crate::verification::{
     ADMISSION_REFUSAL, APPLICATIONS, BACKLOG_LIMIT_SECONDS, CLIENTS, OVERHEAD_LIMIT_MS,
@@ -213,12 +213,9 @@ const NOT_CANONICAL: &str = "only the canonical workload's Agents run code";
 /// a stable error code nor an execution and outcome.
 const INCOMPLETE_REPORT: &str = "incomplete-driver-report";
 
-/// Acknowledged canonical executions per repetition whose details are read
-/// back after the window to prove their tool records.
-const DETAILS_SAMPLE: usize = 8;
-
-/// The refusal of a details read before the execution's records are visible.
-const NOT_VISIBLE: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
+/// How long before the drain allowance ends the readback stops, so what it
+/// found is still recorded.
+const READBACK_MARGIN: Duration = Duration::from_secs(3);
 
 /// The server's nested Agent envelopes of a direct execution: each
 /// diagnostic observation, its `verification.direct` part, and whether the
@@ -261,7 +258,9 @@ const COMPONENT_ROWS: usize = 15;
 
 /// Which public call an arrival makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
+    /// The single-Assert Verifier: one `equals` check of a 2 KiB input.
+    Assert,
     /// `observe.verify` of the assertion Verifier: direct execution, judged
     /// before it answers.
     Verify,
@@ -280,17 +279,18 @@ impl Op {
     /// The benchmark case the call declares.
     const fn case(self) -> &'static str {
         match self {
-            Self::Verify | Self::Canonical => DIRECT_CASE,
+            Self::Assert | Self::Verify | Self::Canonical => DIRECT_CASE,
             Self::Judge => MODEL_CASE,
             Self::Submit => QUEUED_CASE,
         }
     }
 
-    /// The direct call `step` declares: [`Self::Judge`] for a `model`
-    /// check, [`Self::Canonical`] for a `canonical` one, else
-    /// [`Self::Verify`].
+    /// The Verifier `step` declares: [`Self::Assert`] for an `assert`
+    /// check, [`Self::Judge`] for a `model` one, [`Self::Canonical`] for a
+    /// `canonical` one, else [`Self::Verify`].
     fn direct(step: &Step) -> Self {
         match step.text("check") {
+            Some("assert") => Self::Assert,
             Some("model") => Self::Judge,
             Some("canonical") => Self::Canonical,
             _ => Self::Verify,
@@ -300,7 +300,7 @@ impl Op {
     /// Governed provider exchanges one acknowledged call makes.
     const fn exchanges(self) -> u64 {
         match self {
-            Self::Verify | Self::Submit => 0,
+            Self::Assert | Self::Verify | Self::Submit => 0,
             Self::Judge => 1,
             Self::Canonical => 4,
         }
@@ -312,20 +312,47 @@ impl Op {
         match self {
             Self::Verify | Self::Submit => (ASSERT_VERIFIER, context(sequence)),
             Self::Judge => (JUDGE_VERIFIER, context(sequence)),
+            Self::Assert => (SINGLE_VERIFIER, canonical_context(sequence)),
             Self::Canonical => (CANONICAL_VERIFIER, canonical_context(sequence)),
+        }
+    }
+
+    /// Whether `inputs`, as retained for arrival `sequence`, are exactly
+    /// what that arrival sent.
+    pub(super) fn retained(self, sequence: u64, inputs: &serde_json::Value) -> bool {
+        let slot = if self == Self::Judge {
+            JUDGE_SLOT
+        } else {
+            "context"
+        };
+        inputs[slot] == self.arrival(sequence).1
+    }
+
+    /// Whether the retained `requirements` hold the tool calls their
+    /// Verifier must make: one clean `code.run` per canonical Agent, and
+    /// none anywhere else.
+    pub(super) fn recorded(self, requirements: &[RequirementDetails]) -> bool {
+        let calls: usize = requirements
+            .iter()
+            .map(|requirement| requirement.tool_calls.len())
+            .sum();
+        if self == Self::Canonical {
+            calls == AGENTS.len() && unrecorded(requirements).next().is_none()
+        } else {
+            calls == 0
         }
     }
 
     /// Whether `outcome` is what arrival `sequence` expects: the assertion's
     /// verdict, a judge's pass citing [`JUDGE_SLOT`], or
     /// [`canonical_expected`].
-    fn expected(self, sequence: u64, outcome: &VerificationOutcome) -> bool {
-        let verdict = if failing(sequence) {
-            VerificationVerdict::Failed
-        } else {
-            VerificationVerdict::Passed
-        };
+    pub(super) fn expected(self, sequence: u64, outcome: &VerificationOutcome) -> bool {
+        let (verdict, asserted) = asserted(sequence);
         match self {
+            Self::Assert => {
+                outcome.verdict == verdict
+                    && matches!(&outcome.requirements[..], [only] if only.outcome == asserted)
+            }
             Self::Verify | Self::Submit => outcome.verdict == verdict,
             Self::Judge => {
                 let cited = outcome.requirements.iter().any(|requirement| {
@@ -341,16 +368,21 @@ impl Op {
     }
 }
 
+/// The verdict and the Assert outcome arrival `sequence`'s `d` earns.
+const fn asserted(sequence: u64) -> (VerificationVerdict, RequirementOutcome) {
+    if failing(sequence) {
+        (VerificationVerdict::Failed, RequirementOutcome::Failed)
+    } else {
+        (VerificationVerdict::Passed, RequirementOutcome::Passed)
+    }
+}
+
 /// Whether canonical arrival `sequence` judged exactly its three
 /// requirements: the Assert by the arrival's `d`, and each Agent passed,
 /// citing slot `context`, with its own name and the arrival's sequence as
 /// data; the verdict follows the Assert.
 fn canonical_expected(sequence: u64, outcome: &VerificationOutcome) -> bool {
-    let (verdict, asserted) = if failing(sequence) {
-        (VerificationVerdict::Failed, RequirementOutcome::Failed)
-    } else {
-        (VerificationVerdict::Passed, RequirementOutcome::Passed)
-    };
+    let (verdict, asserted) = asserted(sequence);
     let requirements = &outcome.requirements;
     let requirement = |id: &str| {
         requirements
@@ -441,11 +473,9 @@ struct Measured {
     /// Acknowledged calls that answered at or after the window end, outside
     /// the measured CPU; still in `latencies_us`.
     late: u64,
-    /// The sequence of every acknowledged canonical call, for the
-    /// provider ledger's reconciliation.
-    sequences: Vec<u64>,
-    /// The first [`DETAILS_SAMPLE`] acknowledged canonical executions.
-    sampled: Vec<ExecutionId>,
+    /// Every acknowledged call's execution and arrival, for the provider
+    /// ledger's reconciliation and the complete readback.
+    executions: Vec<Owed>,
     /// In a paced window, each sent call's due slot after the window
     /// opened and its start behind that slot, microseconds.
     lateness_us: Vec<(u64, u64)>,
@@ -475,9 +505,7 @@ impl Measured {
 
     /// Records direct arrival `sequence` of `op` answered after `sample`
     /// with `returned`, judged against [`Op::expected`] after the timer
-    /// stopped; an acknowledgement keeps both samples, and a canonical one
-    /// also keeps its sequence and, while the sample has room, its
-    /// execution.
+    /// stopped; an acknowledgement keeps both samples and its execution.
     fn judged(
         &mut self,
         op: Op,
@@ -509,12 +537,11 @@ impl Measured {
         late: bool,
     ) {
         self.ready_us.push(sample.ready_us);
-        if op == Op::Canonical {
-            self.sequences.push(sequence);
-            if self.sampled.len() < DETAILS_SAMPLE {
-                self.sampled.push(execution);
-            }
-        }
+        self.executions.push(Owed {
+            execution,
+            sequence,
+            op,
+        });
         self.record(sample.returned_us, Ok(op.expected(sequence, outcome)), late);
     }
 
@@ -547,11 +574,9 @@ impl Measured {
     fn merge(&mut self, other: Self) {
         self.latencies_us.extend(other.latencies_us);
         self.ready_us.extend(other.ready_us);
-        self.sequences.extend(other.sequences);
+        self.executions.extend(other.executions);
         self.lateness_us.extend(other.lateness_us);
         self.woke_us.extend(other.woke_us);
-        let room = DETAILS_SAMPLE.saturating_sub(self.sampled.len());
-        self.sampled.extend(other.sampled.into_iter().take(room));
         self.wrong += other.wrong;
         self.late += other.late;
         for (code, count) in other.errors {
@@ -615,8 +640,11 @@ pub struct Bench {
     server: Option<LocalServer>,
     /// One application per client or rotation slot.
     states: Vec<WyrdState>,
-    /// Whether the run has model steps, so it binds the judge Verifier.
-    model: bool,
+    /// The Verifiers the run's selected steps name beside the level's own.
+    bound: Bound,
+    /// Every execution acknowledged so far, warmup included, which
+    /// [`Workload::outstanding`] reads back.
+    owed: Vec<Owed>,
     /// The local provider L1's Gateway deployment calls, while prepared.
     provider: Option<Provider>,
     /// The provider's conversations and their per-arrival ledger.
@@ -626,6 +654,8 @@ pub struct Bench {
     /// The Python and TypeScript drivers started so far, each before its
     /// language's first window and kept until `finish`.
     drivers: BTreeMap<Language, ForeignDriver>,
+    /// The Verifier the started language drivers call.
+    driven: Op,
     /// The run's `--profile` mode, which starts every language driver in
     /// `prepare`, profiled, so each step's captures include it.
     profile: Option<ProfileMode>,
@@ -692,19 +722,26 @@ impl Drop for Provider {
 
 impl Bench {
     /// A workload at `level` keeping its files under `logs`, binding the
-    /// judge Verifier when `model`, its language drivers profiled under
-    /// `profile`; nothing starts until [`Workload::prepare`].
-    pub fn new(level: Level, logs: PathBuf, model: bool, profile: Option<ProfileMode>) -> Self {
+    /// `bound` Verifiers, its language drivers profiled under `profile`;
+    /// nothing starts until [`Workload::prepare`]. Language drivers call the
+    /// single-Assert Verifier when it is bound, else the canonical one.
+    pub fn new(level: Level, logs: PathBuf, bound: Bound, profile: Option<ProfileMode>) -> Self {
         Self {
             level,
             logs,
             server: None,
             states: Vec::new(),
-            model,
+            bound,
+            owed: Vec::new(),
             provider: None,
             conversations: Arc::default(),
             applications: Vec::new(),
             drivers: BTreeMap::new(),
+            driven: if bound.single {
+                Op::Assert
+            } else {
+                Op::Canonical
+            },
             profile,
         }
     }
@@ -764,7 +801,7 @@ impl Bench {
                 .as_ref()
                 .map(|provider| provider.upstream.uri())
                 .as_deref(),
-            self.model,
+            self.bound,
         ))
         .await
         .map_err(ExperimentError::workload)?;
@@ -780,23 +817,28 @@ impl Bench {
     ///
     /// # Errors
     ///
-    /// Returns a workload error for a language driver asked for a check
-    /// other than the canonical one, or a driver that does not start.
+    /// Returns a workload error for a check other than the one this run's
+    /// drivers call, or a driver that does not start.
     async fn foreign(&mut self, language: Language, op: Op) -> Result<(), ExperimentError> {
-        if language == Language::Rust || self.drivers.contains_key(&language) {
+        if language == Language::Rust {
             return Ok(());
         }
-        if op != Op::Canonical {
+        if op != self.driven {
             return Err(ExperimentError::workload(format!(
-                "the {} driver runs only the canonical check",
-                language.name()
+                "this run's {} driver calls the {:?} Verifier, not {op:?}; run the cases apart",
+                language.name(),
+                self.driven
             )));
         }
+        if self.drivers.contains_key(&language) {
+            return Ok(());
+        }
+        let (verifier, even) = op.arrival(0);
         let driver = ForeignDriver::start(
             language,
             SERVER_URL,
-            CANONICAL_VERIFIER,
-            [canonical_context(0), canonical_context(1)],
+            verifier,
+            [even, op.arrival(1).1],
             &self.applications,
             self.profile,
             &self.logs,
@@ -812,8 +854,9 @@ impl Bench {
     /// exact server timing. A step whose Agents call the provider also owes
     /// [`Op::exchanges`] local provider answers per acknowledged call when
     /// none was refused, and a canonical step reconciles the provider's
-    /// per-arrival ledger and a sample of execution details as
-    /// `unreconciled`. Work, seconds, and CPU stop at the window's end;
+    /// per-arrival ledger as `unreconciled`. Every acknowledged execution,
+    /// warmup included, is kept for the complete readback in
+    /// [`Workload::outstanding`]. Work, seconds, and CPU stop at the window's end;
     /// calls then in flight drain into the cohort and count late.
     ///
     /// # Errors
@@ -1007,7 +1050,7 @@ impl Bench {
                 measured.errors.is_empty().then_some(acknowledged),
             );
         }
-        if op == Op::Verify {
+        if op.exchanges() == 0 {
             for (root, _, components) in FIXTURE_ROOTS {
                 let root = format!("driver.{root}");
                 repetition.inapplicable(&root, NO_PROVIDER);
@@ -1018,11 +1061,12 @@ impl Bench {
         }
         set_gateway(&mut repetition, &population, op, clean);
         if op == Op::Canonical {
-            let (mut unreconciled, mut problems) = ledger.unreconciled(&measured.sequences, clean);
-            let client = self.states[0].client().map_err(ExperimentError::workload)?;
-            let (unrecorded, missing) = recorded(client, &measured.sampled).await;
-            unreconciled += unrecorded;
-            problems.extend(missing);
+            let sequences: Vec<u64> = measured
+                .executions
+                .iter()
+                .map(|owed| owed.sequence)
+                .collect();
+            let (unreconciled, problems) = ledger.unreconciled(&sequences, clean);
             repetition.set("unreconciled", Reading::count(unreconciled));
             if !problems.is_empty() {
                 repetition
@@ -1115,6 +1159,7 @@ impl Bench {
                 .observations
                 .push(format!("refusals by code: {:?}", measured.errors));
         }
+        self.owed.extend(measured.executions);
         Ok(repetition)
     }
 
@@ -1364,25 +1409,54 @@ impl Workload for Bench {
         self.start().await?;
         if self.level == Level::One && self.profile.is_some() {
             for language in [Language::Python, Language::TypeScript] {
-                self.foreign(language, Op::Canonical).await?;
+                self.foreign(language, self.driven).await?;
             }
         }
         Ok(())
     }
-    /// Reads the server's outstanding publication and maintenance work
-    /// ([`LocalServer::outstanding`]) before teardown; none before the
+    /// Drains the queue and outboxes, reads back every execution L1 was
+    /// acknowledged for ([`reconcile`]) within `left`, and adds what it
+    /// found as `reconciliation` to the server's outstanding publication and
+    /// maintenance work ([`LocalServer::outstanding`]); none before the
     /// server started.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error naming the counts when any execution was
+    /// not retained exactly once and right, one nobody was acknowledged for
+    /// was, or time ran out first; and a failed drain or metrics read.
     async fn outstanding(
         &mut self,
+        left: Duration,
     ) -> std::result::Result<Option<serde_json::Value>, ExperimentError> {
-        match &self.server {
-            Some(server) => server
-                .outstanding()
-                .await
-                .map(Some)
-                .map_err(ExperimentError::workload),
-            None => Ok(None),
+        let deadline = Instant::now() + left.saturating_sub(READBACK_MARGIN);
+        let Some(server) = &self.server else {
+            return Ok(None);
+        };
+        let mut found = None;
+        if !self.owed.is_empty() {
+            let [setup] = server.tenants() else {
+                return Err(ExperimentError::workload("setup provisioned one tenant"));
+            };
+            let client = connect(&setup.api_key).map_err(ExperimentError::workload)?;
+            let drained = Instant::now();
+            let _ = tokio::time::timeout_at(deadline, drain(server, drained)).await;
+            let owed = std::mem::take(&mut self.owed);
+            found = Some(reconcile(Bifrost::query_only(&client), owed, deadline).await);
         }
+        let mut outstanding = server
+            .outstanding()
+            .await
+            .map_err(ExperimentError::workload)?;
+        if let Some(found) = found {
+            outstanding["reconciliation"] = json!(found);
+            if !found.holds() {
+                return Err(ExperimentError::workload(format!(
+                    "the readback does not hold: {outstanding}"
+                )));
+            }
+        }
+        Ok(Some(outstanding))
     }
 
     /// The server's PID, once it runs.
@@ -1679,7 +1753,7 @@ where
     let [_, _, recovery] = schedule.stages();
     for (index, stage) in schedule.stages().into_iter().enumerate() {
         let rate = match op {
-            Op::Verify | Op::Judge | Op::Canonical => stage.direct_rate,
+            Op::Assert | Op::Verify | Op::Judge | Op::Canonical => stage.direct_rate,
             Op::Submit => stage.submit_rate,
         };
         for arrival in 0u32.. {
@@ -1913,47 +1987,17 @@ async fn call(state: &WyrdState, op: Op, sequence: u64) -> Result<bool, WyrdErro
     let (verifier, inputs) = op.arrival(sequence);
     match op {
         Op::Submit => observe.submit(verifier, inputs).await.map(|_| true),
-        Op::Verify | Op::Judge | Op::Canonical => {
+        Op::Assert | Op::Verify | Op::Judge | Op::Canonical => {
             Ok(op.expected(sequence, &observe.verify(verifier, inputs).await?.outcome))
         }
     }
 }
 
-/// Reads the details of each `sampled` canonical execution through
-/// `client` once its records are visible, waiting up to [`DRAIN_WAIT`],
-/// and counts each that is unreadable or whose Agent checks do not each
-/// record exactly one error-free model-recipient `code.run` with output,
-/// with the first problems named.
-async fn recorded(client: &WyrdClient, sampled: &[ExecutionId]) -> (u64, Vec<String>) {
-    let mut problems = Vec::new();
-    for id in sampled {
-        let deadline = Instant::now() + DRAIN_WAIT;
-        let details = async {
-            let execution = Execution::connect_with(*id, client).await?;
-            loop {
-                match execution.details().await {
-                    Err(error) if error.code() == NOT_VISIBLE && Instant::now() < deadline => {
-                        tokio::time::sleep(DRAIN_POLL).await;
-                    }
-                    read => return read,
-                }
-            }
-        };
-        match details.await {
-            Ok(details) => problems.extend(unrecorded(&details).map(|agent| {
-                format!("execution {id}: Agent `{agent}` lacks one clean `code.run` record")
-            })),
-            Err(error) => problems.push(format!("execution {id}: details unreadable: {error}")),
-        }
-    }
-    (problems.len() as u64, problems)
-}
-
-/// The canonical Agents whose requirement in `details` does not record
+/// The canonical Agents whose requirement in `requirements` does not record
 /// exactly one error-free `code.run` the model received, with output.
-fn unrecorded(details: &VerificationDetails) -> impl Iterator<Item = &'static str> + '_ {
+fn unrecorded(requirements: &[RequirementDetails]) -> impl Iterator<Item = &'static str> + '_ {
     AGENTS.into_iter().filter(|agent| {
-        !details.outcome.requirements.iter().any(|requirement| {
+        !requirements.iter().any(|requirement| {
             requirement.result.id.as_str() == *agent
                 && matches!(&requirement.tool_calls[..], [record]
                     if record.tool == BuiltinTool::CodeRun
@@ -2291,7 +2335,7 @@ fn set_gateway(repetition: &mut Repetition, population: &Population, op: Op, cle
             )
         }));
     for (observation, family, label) in observations {
-        if op == Op::Verify {
+        if op.exchanges() == 0 {
             repetition.inapplicable(&observation, NO_PROVIDER);
         } else {
             repetition.diagnose(&observation, population.histogram(family, &[label]), clean);
@@ -2818,7 +2862,7 @@ mod tests {
         let mut bench = Bench::new(
             Level::One,
             directory.path().join("logs"),
-            false,
+            crate::verification::workload::Bound::default(),
             Some(ProfileMode::Both),
         );
         let mut start = async |language: Language, native| {
@@ -2954,7 +2998,12 @@ mod tests {
             "whole microseconds, rounded down"
         );
         assert_eq!(measured.ready_us, [6_000, 12_000, 8_000]);
-        assert_eq!(measured.sequences, [0, 1, 2]);
+        let sequences: Vec<u64> = measured
+            .executions
+            .iter()
+            .map(|owed| owed.sequence)
+            .collect();
+        assert_eq!(sequences, [0, 1, 2]);
         assert_eq!(
             measured.wrong, 1,
             "an Agent missing from the outcome is wrong"
@@ -3738,7 +3787,12 @@ mod tests {
                 setup_spent: Duration::ZERO,
             };
             let mut workload = Calibration {
-                bench: Bench::new(Level::One, directory.path().join("logs"), false, None),
+                bench: Bench::new(
+                    Level::One,
+                    directory.path().join("logs"),
+                    crate::verification::workload::Bound::default(),
+                    None,
+                ),
             };
             let record = run(
                 declaration.seal(),

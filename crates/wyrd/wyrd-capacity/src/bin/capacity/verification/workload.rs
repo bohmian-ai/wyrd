@@ -17,7 +17,9 @@
 //! tenant Role granting `tool:invoke` on `code.run`, which no built-in Role
 //! grants, is seeded for the runtime accounts as an administrator would. A
 //! run that selects a model step also binds a judge Verifier whose one Agent
-//! check makes one model call through the same deployment. No external
+//! check makes one model call through the same deployment, and one that
+//! selects an Assert step binds a Verifier of a single Assert
+//! ([`SINGLE_VERIFIER`]). No external
 //! model or credential is involved; L2 keeps the assertion Verifier alone.
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,10 @@ pub const ASSERT_VERIFIER: &str = "bench-assert";
 /// The canonical L1 Verifier's `metadata.name`, which every L1 arrival names.
 pub const CANONICAL_VERIFIER: &str = "bench-canonical";
 
+/// The single-Assert Verifier's `metadata.name`, which every Assert step's
+/// arrival names.
+pub const SINGLE_VERIFIER: &str = "bench-single-assert";
+
 /// The judge Verifier's `metadata.name`, which every model arrival names.
 pub const JUDGE_VERIFIER: &str = "bench-judge";
 
@@ -61,6 +67,10 @@ const PADDING: usize = 1_980;
 
 /// The assertion Verifier: four `equals "yes"` checks over one `json` slot.
 const ASSERT: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: bench-assert\n  version: 1.0.0\nspec:\n  inputs:\n    context: {type: json}\n  requirements:\n    - id: a\n      statement: a is yes.\n      check: {kind: assert, path: inputs.context.a, operator: equals, expected: \"yes\"}\n    - id: b\n      statement: b is yes.\n      check: {kind: assert, path: inputs.context.b, operator: equals, expected: \"yes\"}\n    - id: c\n      statement: c is yes.\n      check: {kind: assert, path: inputs.context.c, operator: equals, expected: \"yes\"}\n    - id: d\n      statement: d is yes.\n      check: {kind: assert, path: inputs.context.d, operator: equals, expected: \"yes\"}\n";
+
+/// The single-Assert Verifier: one `equals "yes"` check of one 2 KiB `json`
+/// slot.
+const SINGLE: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: bench-single-assert\n  version: 1.0.0\nspec:\n  inputs:\n    context: {type: json}\n  requirements:\n    - id: asserted\n      statement: d is yes.\n      check: {kind: assert, path: inputs.context.d, operator: equals, expected: \"yes\"}\n";
 
 /// The judge Verifier: one Agent check over one `json` slot, routed through
 /// [`JUDGE_DEPLOYMENT`] for one iteration, answering a plain cited Verdict.
@@ -92,6 +102,10 @@ const CANONICAL_BINDING: &str = "        - verifier: ./canonical.yaml\n";
 /// The judge's binding, appended to [`SERVICE`] when the run has model steps.
 const JUDGE_BINDING: &str = "        - verifier: ./judge.yaml\n";
 
+/// The single-Assert Verifier's binding, appended to [`SERVICE`] when the run
+/// has Assert steps.
+const SINGLE_BINDING: &str = "        - verifier: ./single.yaml\n";
+
 /// The tenant Role every L1 runtime account holds beside `workload`.
 const CODE_ROLE: &str = "bench_code";
 
@@ -107,15 +121,27 @@ const LEDGER_BOUND: usize = 1 << 21;
 /// Problems [`Ledger::unreconciled`] names before it only counts.
 const NAMED_PROBLEMS: usize = 8;
 
+/// The Verifiers a run's selected steps need beside the level's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The judge ([`JUDGE_VERIFIER`]), for model steps.
+    pub judge: bool,
+    /// The single Assert ([`SINGLE_VERIFIER`]), for Assert steps.
+    pub single: bool,
+}
+
 /// The Service every application renames: [`SERVICE`], binding the
-/// canonical Verifier when `canonical` and the judge when `judge`.
-fn service(canonical: bool, judge: bool) -> String {
+/// canonical Verifier when `canonical` and those `bound` names.
+fn service(canonical: bool, bound: Bound) -> String {
     let mut service = SERVICE.to_owned();
     if canonical {
         service.push_str(CANONICAL_BINDING);
     }
-    if judge {
+    if bound.judge {
         service.push_str(JUDGE_BINDING);
+    }
+    if bound.single {
+        service.push_str(SINGLE_BINDING);
     }
     service
 }
@@ -380,8 +406,8 @@ impl Tenant {
     /// Model alone first, with `applications` Services, then provisions each application through
     /// [`Self::application`]. With a `provider` base URL (L1) it first
     /// points [`JUDGE_DEPLOYMENT`] at that provider, seeds [`CODE_ROLE`],
-    /// and binds the canonical Verifier in every Service, and the judge too
-    /// when `judge`.
+    /// and binds the canonical Verifier in every Service. Every Service also
+    /// binds the `bound` Verifiers.
     ///
     /// # Errors
     ///
@@ -393,7 +419,7 @@ impl Tenant {
         root: &Path,
         applications: usize,
         provider: Option<&str>,
-        judge: bool,
+        bound: Bound,
     ) -> Result<Self> {
         let directory = root.join(&setup.slug);
         std::fs::create_dir_all(&directory)?;
@@ -402,6 +428,7 @@ impl Tenant {
             ("model.yaml", MODEL),
             ("canonical.yaml", CANONICAL),
             ("judge.yaml", JUDGE),
+            ("single.yaml", SINGLE),
             ("model.bin", MODEL_ARTIFACT),
         ] {
             std::fs::write(directory.join(name), body)?;
@@ -426,7 +453,7 @@ impl Tenant {
                 scope: serde_json::from_value(json!({ "tool": "code.run" }))?,
             });
         }
-        let service = service(provider.is_some(), provider.is_some() && judge);
+        let service = service(provider.is_some(), bound);
         let cards = Cards::connect_with(&admin).await?;
         // An artifact-bearing Card is declared alone; every Service then
         // references it by its exact identity.
@@ -518,7 +545,7 @@ async fn seed_code_role(server: &LocalServer, tenant: DataTenantId) -> Result<()
 /// # Errors
 ///
 /// Returns the client configuration failure.
-fn connect(credential: &SecretString) -> Result<WyrdClient> {
+pub(super) fn connect(credential: &SecretString) -> Result<WyrdClient> {
     Ok(WyrdClient::with_config(ClientConfig {
         credential: Some(SecretString::from(credential.expose_secret().to_owned())),
         ..ClientConfig::from_global_with_overrides(&GlobalConfig::default(), Some(SERVER_URL), None)
@@ -529,7 +556,10 @@ fn connect(credential: &SecretString) -> Result<WyrdClient> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{ASSERT, JUDGE, JUDGE_DEPLOYMENT, JUDGE_SLOT, JUDGE_VERIFIER, failing, service};
+    use super::{
+        ASSERT, Bound, JUDGE, JUDGE_DEPLOYMENT, JUDGE_SLOT, JUDGE_VERIFIER, SINGLE, failing,
+        service,
+    };
 
     /// The JSON form of the Card YAML `card`.
     ///
@@ -544,7 +574,7 @@ mod tests {
     /// The judge Verifier is one Agent check over its one slot, routed
     /// through the local deployment for one iteration and answering a plain
     /// Verdict; only a model run binds it beside the unchanged assertion
-    /// Verifier.
+    /// Verifier, and only a run with Assert steps the single Assert.
     ///
     /// # Panics
     ///
@@ -579,18 +609,29 @@ mod tests {
                 .map(Vec::len),
             Some(4)
         );
-        let verifiers = |canonical: bool, judge: bool| {
-            card(&service(canonical, judge))["spec"]["components"][0]["verified_by"]
+        let single = card(SINGLE);
+        assert_eq!(single["metadata"]["name"], super::SINGLE_VERIFIER);
+        assert_eq!(
+            single["spec"]["requirements"].as_array().map(Vec::len),
+            Some(1),
+            "one Assert"
+        );
+        let verifiers = |canonical: bool, judge: bool, single: bool| {
+            card(&service(canonical, Bound { judge, single }))["spec"]["components"][0]["verified_by"]
                 .as_array()
                 .expect("bindings")
                 .iter()
                 .map(|binding| binding["verifier"].as_str().unwrap_or_default().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(verifiers(false, false), ["./assert.yaml"]);
+        assert_eq!(verifiers(false, false, false), ["./assert.yaml"]);
         assert_eq!(
-            verifiers(true, true),
+            verifiers(true, true, false),
             ["./assert.yaml", "./canonical.yaml", "./judge.yaml"]
+        );
+        assert_eq!(
+            verifiers(true, false, true),
+            ["./assert.yaml", "./canonical.yaml", "./single.yaml"]
         );
     }
 

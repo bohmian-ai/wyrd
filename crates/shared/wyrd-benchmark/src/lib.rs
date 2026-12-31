@@ -64,7 +64,7 @@ pub use recorder::{
 #[cfg(feature = "bench")]
 pub use registry::{
     BenchmarkInterval, BenchmarkSnapshot, Buckets, Distribution, IntervalScan, IntervalSeries,
-    Method, Quantile, ScanSnapshot, SeriesSnapshot, snapshot,
+    Method, Quantile, ScanSnapshot, SeriesSnapshot, recorded, snapshot,
 };
 #[cfg(feature = "bench")]
 use registry::{REGISTRY, read};

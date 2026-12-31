@@ -79,7 +79,7 @@ use super::inputs::InputResolver;
 use super::leases::LeaseRenewal;
 use super::state::HostedRunState;
 use super::submissions::SubmissionQueue;
-use super::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
+use super::telemetry::{ExecutionMode, ExecutionTelemetry, Phase, record_commit};
 use crate::domain_state::VerificationState;
 use crate::github_delivery::GithubDeliveries;
 use wyrd_server_auth::Caller;
@@ -119,6 +119,15 @@ pub struct AttemptClaim {
     span: tracing::Span,
 }
 
+impl AttemptClaim {
+    /// When the run was admitted, on this process's clock: its age before
+    /// the claim transaction began, so never later than it was.
+    fn admitted(&self) -> Instant {
+        let claimed = self.loaded.0;
+        claimed.checked_sub(self.run.age).unwrap_or(claimed)
+    }
+}
+
 /// A claimed execution whose target cannot run.
 pub struct Refused {
     /// The error the execution ends with.
@@ -142,6 +151,8 @@ pub(crate) struct HostedLease {
     /// The claimed execution, shared with the claim that reads it while this
     /// lease settles.
     run: Arc<ClaimedExecution>,
+    /// When the run was admitted; see [`AttemptClaim::admitted`].
+    admitted: Instant,
     /// The attempt's root span, which records the error it settles with.
     attempt: tracing::Span,
     /// Set when the claim first offers its settlement.
@@ -185,7 +196,7 @@ impl HostedLease {
             }
         });
         self.runner
-            .settle(self.tenant, &self.run, settlement)
+            .settle(self.tenant, &self.run, self.admitted, settlement)
             .instrument(settling.span.clone())
             .await
     }
@@ -199,6 +210,8 @@ pub(crate) struct LateRelease<'a> {
     tenant: DataTenantId,
     /// The claimed execution, whose lease token fences the release.
     run: &'a ClaimedExecution,
+    /// When the run was admitted; see [`AttemptClaim::admitted`].
+    admitted: Instant,
 }
 
 impl LateRelease<'_> {
@@ -212,7 +225,12 @@ impl LateRelease<'_> {
     /// As [`VerifierRunner::settle`].
     pub(crate) async fn settle(self) -> Result<Settled, CommitError> {
         self.runner
-            .settle(self.tenant, self.run, &ClaimSettlement::Release)
+            .settle(
+                self.tenant,
+                self.run,
+                self.admitted,
+                &ClaimSettlement::Release,
+            )
             .instrument(tracing::info_span!("verification.settle"))
             .await
     }
@@ -707,6 +725,8 @@ impl VerifierRunner {
     /// its lease token, and report what was committed.
     ///
     /// The queue marks the committed change for [`Self::run_publication`].
+    /// `admitted` is when `run` was submitted, which a benchmark times a
+    /// committed win from.
     ///
     /// A completion first joins the group commit through [`GroupCommit`],
     /// which settles it in one transaction with the tenant's other completing
@@ -724,14 +744,18 @@ impl VerifierRunner {
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
+        admitted: Instant,
         settlement: &ClaimSettlement<Completion>,
     ) -> Result<Settled, CommitError> {
         if let ClaimSettlement::Complete(completion) = settlement
-            && let Some(settled) = self.commits.complete(tenant, completion.clone()).await?
+            && let Some(settled) = self
+                .commits
+                .complete(tenant, completion.clone(), admitted)
+                .await?
         {
             return Ok(applied(settled, Settled::Completed));
         }
-        Ok(self.settle_alone(tenant, run, settlement).await?)
+        Ok(self.settle_alone(tenant, run, admitted, settlement).await?)
     }
 
     /// Apply `settlement` to claimed `run` in its own tenant transaction,
@@ -746,13 +770,17 @@ impl VerifierRunner {
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
+        admitted: Instant,
         settlement: &ClaimSettlement<Completion>,
     ) -> Result<Settled, SqlError> {
         let lease = run.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let mut completed = None;
         let outcome = match settlement {
             ClaimSettlement::Complete(completion) => {
-                applied(completion.settle(&mut conn).await?, Settled::Completed)
+                let settlement = completion.settle(&mut conn).await?;
+                completed = Some(settlement);
+                applied(settlement, Settled::Completed)
             }
             ClaimSettlement::Requeue(Requeue::Retry(error)) => {
                 tracing::warn!(
@@ -804,6 +832,9 @@ impl VerifierRunner {
             }
         };
         conn.commit().await?;
+        if let Some(settlement) = completed {
+            record_commit(admitted, settlement);
+        }
         Ok(outcome)
     }
 
@@ -941,6 +972,7 @@ impl LeasedWork for VerifierRunner {
         abandon: CancellationToken,
         spawned_at: Instant,
     ) -> bool {
+        let admitted = claim.admitted();
         let AttemptClaim {
             run,
             verifier,
@@ -955,6 +987,7 @@ impl LeasedWork for VerifierRunner {
             runner: self,
             tenant,
             run: Arc::new(run),
+            admitted,
             attempt: span.clone(),
             settling: None,
         };
@@ -978,6 +1011,7 @@ impl LeasedWork for VerifierRunner {
             runner: self,
             tenant,
             run,
+            admitted: claim.admitted(),
         };
         match SubmissionQueue::release(late)
             .instrument(claim.span.clone())

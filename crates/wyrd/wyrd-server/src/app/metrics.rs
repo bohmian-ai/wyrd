@@ -310,6 +310,26 @@ pub(crate) fn test_prometheus_handle() -> PrometheusHandle {
 /// The benchmark metrics listener's read-only snapshot route.
 pub const BENCHMARK_SNAPSHOT_PATH: &str = "/benchmark/snapshot";
 
+/// The benchmark metrics listener's bounded wait for more timings of one
+/// boundary.
+#[cfg(feature = "bench")]
+pub const BENCHMARK_RECORDED_PATH: &str = "/benchmark/recorded";
+
+/// Longest [`BENCHMARK_RECORDED_PATH`] holds a request whose count has not
+/// moved.
+#[cfg(feature = "bench")]
+const RECORDED_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a [`BENCHMARK_RECORDED_PATH`] caller waits for.
+#[cfg(feature = "bench")]
+#[derive(serde::Deserialize)]
+struct Awaited {
+    /// The timing boundary counted.
+    boundary: String,
+    /// The count the caller already saw.
+    after: u64,
+}
+
 /// Build the metrics router for the installed `backend`.
 ///
 /// The Prometheus backend serves `GET /metrics`, the rendered exposition.
@@ -319,7 +339,12 @@ pub const BENCHMARK_SNAPSHOT_PATH: &str = "/benchmark/snapshot";
 /// aggregate timings, counters, gauges, and histograms only, with no
 /// request identity, tenant, payload, query, or reset.
 ///
-/// A benchmark `bench` build also serves [`wyrd_benchmark::heap::PATH`]:
+/// A benchmark `bench` build also serves `GET /benchmark/recorded`, the
+/// count of timings recorded at one `boundary`, answered once it exceeds
+/// `after` or a second passed, so a load driver learns of completed work
+/// without polling for it.
+///
+/// It serves [`wyrd_benchmark::heap::PATH`]:
 /// `POST` starts heap sampling and `GET` returns the sampled allocations,
 /// allocated and still live, as a gzipped pprof profile of sizes and code
 /// locations only.
@@ -338,7 +363,22 @@ pub fn metrics_router(backend: MetricsBackend) -> Router {
     }
 }
 
-/// The benchmark backend's snapshot, heap, and exact-allocation router.
+/// Answers with the count of timings recorded at the awaited boundary once it
+/// exceeds what the caller saw, or as it stands after [`RECORDED_WAIT`].
+#[cfg(feature = "bench")]
+async fn recorded(axum::extract::Query(awaited): axum::extract::Query<Awaited>) -> String {
+    let deadline = tokio::time::Instant::now() + RECORDED_WAIT;
+    loop {
+        let count = wyrd_benchmark::recorded(&awaited.boundary);
+        if count > awaited.after || tokio::time::Instant::now() >= deadline {
+            return count.to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// The benchmark backend's snapshot, recorded-count, heap, and
+/// exact-allocation router.
 #[cfg(feature = "bench")]
 fn benchmark_router() -> Router {
     Router::new()
@@ -349,6 +389,7 @@ fn benchmark_router() -> Router {
                 ready(axum::Json(wyrd_benchmark::snapshot()))
             }),
         )
+        .route(BENCHMARK_RECORDED_PATH, get(recorded))
         .route(
             wyrd_benchmark::heap::PATH,
             get(heap_profile).post(|| {
@@ -625,6 +666,40 @@ mod tests {
             status,
             String::from_utf8(body.to_vec()).expect("UTF-8 body"),
         )
+    }
+
+    /// The recorded-count route answers at once with a count above the one the
+    /// caller saw, holds a caller that is up to date until another timing is
+    /// recorded, and counts one boundary only.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a count is wrong or a caller is answered before it moved.
+    #[cfg(feature = "bench")]
+    #[tokio::test]
+    async fn a_recorded_count_is_answered_when_it_moves() {
+        let router = benchmark();
+        let record = |boundary| {
+            wyrd_benchmark::record_timing(
+                &tracing::Span::none(),
+                boundary,
+                "success",
+                std::time::Duration::from_micros(1),
+                None,
+            );
+        };
+        let count = async |after: u64| {
+            let path = format!("{BENCHMARK_RECORDED_PATH}?boundary=test.awaited&after={after}");
+            fetch(&router, "GET", &path).await
+        };
+        record("test.awaited");
+        assert_eq!(count(0).await, (StatusCode::OK, "1".to_owned()));
+        let (held, ()) = tokio::join!(count(1), async {
+            record("test.other");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            record("test.awaited");
+        });
+        assert_eq!(held, (StatusCode::OK, "2".to_owned()));
     }
 
     /// The snapshot route of a benchmark router, parsed.

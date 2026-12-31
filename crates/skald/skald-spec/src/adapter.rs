@@ -23,13 +23,18 @@ pub struct ResponseAdapter<'a> {
 }
 
 /// Provider tool/function call view.
+///
+/// `namespace` and `name` together identify the called function. An ordinary
+/// function's name may be any text, dots included, so a caller that dispatches
+/// must compare both fields and never a joined string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallView<'a> {
     /// Provider call identifier.
     pub id: Cow<'a, str>,
-    /// Provider tool or function name. A namespaced function reads as
-    /// `<namespace>.<name>`, which no ordinary function can be named, so it
-    /// never matches one that shares its bare name.
+    /// Namespace declaring the called function, as the provider sent it, or
+    /// `None` for an ordinary function.
+    pub namespace: Option<Cow<'a, str>>,
+    /// Provider tool or function name, without its namespace.
     pub name: Cow<'a, str>,
     /// Provider-emitted arguments as JSON text when available.
     pub arguments: Cow<'a, str>,
@@ -84,9 +89,8 @@ impl<'a> ResponseAdapter<'a> {
                         arguments,
                     } => Some(ToolCallView {
                         id: Cow::Borrowed(call_id),
-                        name: namespace.as_ref().map_or(Cow::Borrowed(name), |namespace| {
-                            Cow::Owned(format!("{namespace}.{name}"))
-                        }),
+                        namespace: namespace.as_deref().map(Cow::Borrowed),
+                        name: Cow::Borrowed(name),
                         arguments: Cow::Borrowed(arguments),
                     }),
                     _ => None,
@@ -98,6 +102,7 @@ impl<'a> ResponseAdapter<'a> {
                 .filter_map(|block| match block {
                     AnthropicContentBlock::ToolUse { id, name, input } => Some(ToolCallView {
                         id: Cow::Borrowed(id),
+                        namespace: None,
                         name: Cow::Borrowed(name),
                         // Anthropic stores tool input as JSON, not a raw
                         // string. Serialize here so callers get the same
@@ -123,6 +128,7 @@ impl<'a> ResponseAdapter<'a> {
                                         .as_deref()
                                         .unwrap_or(function_call.name.as_str()),
                                 ),
+                                namespace: None,
                                 name: Cow::Borrowed(&function_call.name),
                                 // Gemini stores args as JSON; preserve provider `id` when present,
                                 // falling back to the function name for older responses without `id`.
@@ -249,6 +255,7 @@ fn openai_tool_call_view(call: &OpenAiToolCall) -> ToolCallView<'_> {
     // can borrow without allocation.
     ToolCallView {
         id: Cow::Borrowed(&call.id),
+        namespace: None,
         name: Cow::Borrowed(&call.function.name),
         arguments: Cow::Borrowed(&call.function.arguments),
     }
@@ -499,22 +506,33 @@ mod adapter_tests {
         assert_eq!(adapter.finish_reason(), FinishReason::ToolCalls);
     }
 
-    /// Two functions sharing a bare name stay distinct, so a namespaced call is
-    /// never dispatched to the ordinary function.
+    /// A namespaced call stays distinct from ordinary functions named after its
+    /// bare name and after its dotted form.
     #[test]
-    fn openai_responses_adapter_qualifies_namespaced_calls() {
+    fn openai_responses_adapter_keeps_namespace_and_name_apart() {
         let mut response = common::openai_responses_response();
         response.output = serde_json::from_value(json!([
             {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
-            {"type": "function_call", "call_id": "c2", "name": "lookup", "namespace": "crm", "arguments": "{}"}
+            {"type": "function_call", "call_id": "c2", "name": "crm.lookup", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c3", "name": "lookup", "namespace": "crm", "arguments": "{}"}
         ]))
         .unwrap();
         let response = ProviderResponse::OpenAiResponses(response);
 
         let calls = response.adapter().tool_calls();
 
-        let identities: Vec<_> = calls.iter().map(|call| (&*call.id, &*call.name)).collect();
-        assert_eq!(identities, [("c1", "lookup"), ("c2", "crm.lookup")]);
+        let identities: Vec<_> = calls
+            .iter()
+            .map(|call| (&*call.id, call.namespace.as_deref(), &*call.name))
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("c1", None, "lookup"),
+                ("c2", None, "crm.lookup"),
+                ("c3", Some("crm"), "lookup"),
+            ]
+        );
     }
 
     #[test]

@@ -329,7 +329,7 @@ fn format_message_num(out: &mut String, message: &MessageNum) {
 }
 
 /// Formats Responses output `items` into plain-text summary input. A namespaced
-/// call reads as `<namespace>.<name>`.
+/// call states its namespace beside its name.
 fn format_responses_items(out: &mut String, items: &[OpenAiResponseItem]) {
     for item in items {
         match item {
@@ -350,11 +350,11 @@ fn format_responses_items(out: &mut String, items: &[OpenAiResponseItem]) {
                 namespace,
                 arguments,
             } => {
-                let _ = write!(out, " [function_call call_id={call_id} name=");
+                let _ = write!(out, " [function_call call_id={call_id}");
                 if let Some(namespace) = namespace {
-                    let _ = write!(out, "{namespace}.");
+                    let _ = write!(out, " namespace={namespace}");
                 }
-                let _ = write!(out, "{name} args={arguments}]");
+                let _ = write!(out, " name={name} args={arguments}]");
             }
             OpenAiResponseItem::FunctionCallOutput { call_id, output } => {
                 let _ = write!(

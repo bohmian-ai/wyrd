@@ -1,5 +1,6 @@
 //! OpenAI Responses requests drive the Agent tool loop in their native shape.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -176,6 +177,107 @@ async fn agent_run_executes_openai_responses_tool_loop() {
         turn,
         ConversationTurn::Assistant { message } if !matches!(message, MessageNum::OpenAiResponses(_))
     )));
+}
+
+/// Ordinary tool with a configurable name that counts its invocations.
+struct CountedTool {
+    /// The name the Agent attaches it under.
+    name: &'static str,
+    /// How often it ran.
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for CountedTool {
+    /// The configured name.
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    /// Fixed description.
+    fn description(&self) -> &'static str {
+        "counts its invocations"
+    }
+
+    /// Accepts any object.
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    /// Any output.
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+
+    /// Counts the invocation.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({}))
+    }
+}
+
+/// A call to `lookup` in namespace `crm` is refused before any tool runs, even
+/// with ordinary tools attached under both spellings it could be mistaken for.
+/// An ordinary call to the dotted name still runs that tool.
+///
+/// # Panics
+/// Panics when a namespaced call runs a tool or ends otherwise than refused.
+#[tokio::test]
+async fn namespaced_call_never_runs_an_ordinary_tool() {
+    let call = |id: &str, namespace: Option<&str>, name: &str| OpenAiResponseItem::FunctionCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        namespace: namespace.map(str::to_owned),
+        arguments: "{}".to_owned(),
+    };
+    let runs = Arc::new(AtomicUsize::new(0));
+    let run = async |output: Vec<OpenAiResponseItem>| {
+        let mock = MockProvider::new(ProviderName::OpenAi);
+        mock.push_response(responses_answer(output));
+        mock.push_response(responses_answer(vec![message(
+            "assistant",
+            OpenAiResponseContentPart::OutputText {
+                text: "done".to_owned(),
+            },
+        )]));
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(mock));
+        let prompt = Prompt::from_native(
+            SpecPrompt::new(responses_request(Vec::new(), false), "gpt-4o")
+                .expect("Responses prompt builds"),
+        );
+        let agent = ["crm.lookup", "lookup"].into_iter().fold(
+            Agent::new(prompt).with_id("r"),
+            |agent, name| {
+                agent.add_tool(Arc::new(CountedTool {
+                    name,
+                    runs: Arc::clone(&runs),
+                }))
+            },
+        );
+        agent.run_with(&providers, None, "hello").await
+    };
+
+    // The ordinary sibling call must not run either: the answer is refused whole.
+    let refused = run(vec![
+        call("c1", None, "crm.lookup"),
+        call("c2", Some("crm"), "lookup"),
+    ])
+    .await
+    .expect_err("a namespaced call has no attached tool");
+
+    assert_eq!(refused.code(), "SKALD_AGENT_404_TOOL_NOT_IN_AGENT");
+    assert_eq!(
+        refused.to_string(),
+        "tool 'lookup (namespace crm)' is not attached to this agent"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    let answered = run(vec![call("c1", None, "crm.lookup")])
+        .await
+        .expect("an ordinary dotted name runs");
+    assert_eq!(answered.output, "done");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
 /// Session memory replaying one prior assistant turn.

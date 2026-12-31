@@ -98,6 +98,11 @@ impl<'a> From<Option<&'a Url>> for Destination<'a> {
 ///
 /// Built after the endpoint policy admitted the destination and dropped once
 /// the client exists, so a credential never outlives its attempt here.
+///
+/// No network client is built from it: a binding only pairs the attempt's
+/// credential with a handle to the pooled transport composed at startup. The
+/// pair is not reused, because an authenticated client must never serve
+/// another tenant or outlive a rotated credential.
 pub(crate) struct Connection<'a> {
     /// Screened base URL without a trailing slash; `None` uses the provider's
     /// public endpoint.

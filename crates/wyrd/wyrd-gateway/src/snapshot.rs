@@ -68,8 +68,8 @@ impl GatewayTenantSnapshot {
 /// One deployment bound to its supplier, with the endpoint configuration every
 /// attempt on it reuses.
 ///
-/// Decoding a tenant snapshot prepares each deployment once: its [`Provider`]
-/// is selected, a compatible base URL parsed, and a custom key header name
+/// Decoding a tenant snapshot prepares each deployment once: its supplier is
+/// selected, a compatible base URL parsed, and a custom key header name
 /// checked there, not per attempt. Clones share that one preparation, so a
 /// call keeps the destination it was admitted with after a newer snapshot
 /// replaces it.

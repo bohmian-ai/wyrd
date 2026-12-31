@@ -27,6 +27,7 @@ use wyrd_server_http::WyrdErrorResponse;
 #[utoipa::path(
     post,
     path = "/v1/images/generations",
+    description = "Media calls never retry after dispatch. See [`openai_call`] for errors and\nbuffering.",
     request_body(content = GatewayImageGenerationRequest, description = "OpenAI-compatible image generation request whose `model` is an exact `<provider>/<model>` projection; `stream` is not accepted"),
     responses(
         (status = 200, description = "Generated images as the provider's JSON, with base64 data or URLs", body = GatewayImages),
@@ -48,6 +49,13 @@ use wyrd_server_http::WyrdErrorResponse;
 ///
 /// Media calls never retry after dispatch. See [`openai_call`] for errors and
 /// buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -72,6 +80,7 @@ pub async fn image_generations(
 #[utoipa::path(
     post,
     path = "/v1/images/edits",
+    description = "See [`openai_call`] for errors and buffering.",
     request_body(content = GatewayImageEditForm, content_type = "multipart/form-data", description = "OpenAI-compatible image edit form: a `model` field with an exact `<provider>/<model>` projection, one to sixteen `image` or `image[]` files, and an optional `mask` file"),
     responses(
         (status = 200, description = "Edited images as the provider's JSON", body = GatewayImages),
@@ -92,6 +101,13 @@ pub async fn image_generations(
 /// `POST /v1/images/edits`: one governed image edit from a bounded form.
 ///
 /// See [`openai_call`] for errors and buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -126,6 +142,7 @@ pub async fn image_edits(
 #[utoipa::path(
     post,
     path = "/v1/images/variations",
+    description = "See [`openai_call`] for errors and buffering.",
     request_body(content = GatewayImageVariationForm, content_type = "multipart/form-data", description = "OpenAI-compatible image variation form: a `model` field with an exact `<provider>/<model>` projection and exactly one `image` file"),
     responses(
         (status = 200, description = "Image variations as the provider's JSON", body = GatewayImages),
@@ -147,6 +164,13 @@ pub async fn image_edits(
 /// form.
 ///
 /// See [`openai_call`] for errors and buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -181,6 +205,7 @@ pub async fn image_variations(
 #[utoipa::path(
     post,
     path = "/v1/audio/speech",
+    description = "See [`openai_call`] for errors and buffering.",
     request_body(content = GatewaySpeechRequest, description = "OpenAI-compatible speech request whose `model` is an exact `<provider>/<model>` projection; `stream` is not accepted"),
     responses(
         (status = 200, description = "Audio bytes in the provider's content type, such as audio/mpeg", content(
@@ -203,6 +228,13 @@ pub async fn image_variations(
 /// audio returns with the provider's content type.
 ///
 /// See [`openai_call`] for errors and buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -227,6 +259,7 @@ pub async fn audio_speech(
 #[utoipa::path(
     post,
     path = "/v1/audio/transcriptions",
+    description = "See [`audio_form`] for streaming and [`openai_call`] for errors.",
     request_body(content = GatewayTranscriptionForm, content_type = "multipart/form-data", description = "OpenAI-compatible transcription form: a `model` field with an exact `<provider>/<model>` projection and exactly one `file`"),
     responses(
         (status = 200, description = "Transcript as JSON, or text in the provider's content type for text formats", content(
@@ -251,6 +284,13 @@ pub async fn audio_speech(
 /// upload bounded by `limits.audio_upload_bytes`.
 ///
 /// See [`audio_form`] for streaming and [`openai_call`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`audio_form`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`audio_form`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -277,6 +317,7 @@ pub async fn audio_transcriptions(
 #[utoipa::path(
     post,
     path = "/v1/audio/translations",
+    description = "See [`audio_form`] for streaming and [`openai_call`] for errors.",
     request_body(content = GatewayTranslationForm, content_type = "multipart/form-data", description = "OpenAI-compatible translation form: a `model` field with an exact `<provider>/<model>` projection and exactly one `file`"),
     responses(
         (status = 200, description = "English translation as JSON, or text in the provider's content type for text formats", content(
@@ -301,6 +342,13 @@ pub async fn audio_transcriptions(
 /// upload bounded by `limits.audio_upload_bytes`.
 ///
 /// See [`audio_form`] for streaming and [`openai_call`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`audio_form`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`audio_form`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -334,6 +382,15 @@ pub async fn audio_translations(
 /// provider.
 ///
 /// See [`openai_call`] for errors.
+///
+/// # Cancellation
+/// Dropping this future while the form arrives drops the body and its spool
+/// files, and nothing dispatches. After that it cancels the call as
+/// [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which
+/// spooling the upload and [`openai_call`] need.
 async fn audio_form(
     state: &GatewayState,
     caller: Result<wyrd_server_http::HttpCaller, WyrdErrorResponse>,
@@ -366,6 +423,13 @@ async fn audio_form(
 /// as the route's shared request contract.
 ///
 /// See [`openai_call`] for errors and buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 async fn json_media(
     state: &GatewayState,
     caller: Result<wyrd_server_http::HttpCaller, WyrdErrorResponse>,
@@ -405,6 +469,13 @@ async fn json_media(
 /// Returns `GatewayInvalidRequest` naming `body` when the body cannot be read
 /// or is not a well-formed form, or naming a text field that is not UTF-8,
 /// and `PayloadTooLarge` when the body exceeds `limit`.
+///
+/// # Cancellation
+/// Dropping this future drops the body and every spool file written so far.
+///
+/// # Panics
+/// Panics outside a Tokio runtime when `sink` spools a file, which runs on
+/// Tokio's blocking pool.
 pub(super) async fn form_body(
     route: OpenAiMediaRoute,
     headers: &HeaderMap,

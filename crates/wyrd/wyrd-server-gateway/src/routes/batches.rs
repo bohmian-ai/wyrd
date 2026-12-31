@@ -23,6 +23,7 @@ use wyrd_server_http::WyrdErrorResponse;
 #[utoipa::path(
     post,
     path = "/v1/files",
+    description = "See [`GatewayBatches::upload`] for errors; failures render as the `OpenAI`\nerror envelope.",
     params(
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
         ("wyrd-card-uid" = Option<String>, Header, description = CARD_UID_HEADER_DOC)
@@ -45,6 +46,15 @@ use wyrd_server_http::WyrdErrorResponse;
 ///
 /// See [`GatewayBatches::upload`] for errors; failures render as the `OpenAI`
 /// error envelope.
+///
+/// # Cancellation
+/// Dropping this future cancels the governed call, which still settles as
+/// [`crate::invocation::GatewayInvocation::invoke`] describes. A file the provider already
+/// accepted may then be left there with no stored row.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// governed call's deadline and tracked task need.
 #[tracing::instrument(skip_all, fields(operation = "gateway.files.upload"))]
 pub async fn upload_file(
     State(state): State<GatewayState>,
@@ -107,6 +117,7 @@ pub async fn get_file(
 #[utoipa::path(
     get,
     path = "/v1/files/{file_id}/content",
+    description = "See [`GatewayBatches::file_content`] for errors.",
     params(
         ("file_id" = String, Path, description = "Wyrd id of an uploaded file, or of a batch output or error file"),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -129,6 +140,14 @@ pub async fn get_file(
 /// the deployment holding it.
 ///
 /// See [`GatewayBatches::file_content`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the governed call, which still settles as
+/// [`crate::invocation::GatewayInvocation::invoke`] describes. Nothing is stored either way.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// governed call's deadline and tracked task need.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -154,6 +173,7 @@ pub async fn file_content(
 #[utoipa::path(
     delete,
     path = "/v1/files/{file_id}",
+    description = "See [`GatewayBatches::delete_file`] for errors.",
     params(
         ("file_id" = String, Path, description = "Wyrd id of an uploaded batch input file"),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -173,6 +193,15 @@ pub async fn file_content(
 /// deployment and the tenant.
 ///
 /// See [`GatewayBatches::delete_file`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the governed call, which still settles as
+/// [`crate::invocation::GatewayInvocation::invoke`] describes. The stored row may then
+/// outlive a file the provider already deleted.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// governed call's deadline and tracked task need.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -198,6 +227,7 @@ pub async fn delete_file(
 #[utoipa::path(
     post,
     path = "/v1/batches",
+    description = "See [`GatewayBatches::create`] for errors.",
     params(
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
         ("wyrd-card-uid" = Option<String>, Header, description = CARD_UID_HEADER_DOC)
@@ -222,6 +252,14 @@ pub async fn delete_file(
 /// `POST /v1/batches`: creates a batch at most once per canonical request.
 ///
 /// See [`GatewayBatches::create`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the creation, and the tracked work still
+/// settles its claim, as [`GatewayBatches::create`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// tracked creation work and the governed call's deadline need.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -290,6 +328,7 @@ pub async fn list_batches(
 #[utoipa::path(
     get,
     path = "/v1/batches/{batch_id}",
+    description = "See [`GatewayBatches::retrieve`] for errors.",
     params(
         ("batch_id" = String, Path, description = "Wyrd batch id"),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -308,6 +347,15 @@ pub async fn list_batches(
 /// `GET /v1/batches/{batch_id}`: reads a batch from its deployment.
 ///
 /// See [`GatewayBatches::retrieve`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the governed call, which still settles as
+/// [`crate::invocation::GatewayInvocation::invoke`] describes. The stored status may stay
+/// as last observed until a later read refreshes it.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// governed call's deadline and tracked task need.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -333,6 +381,7 @@ pub async fn get_batch(
 #[utoipa::path(
     post,
     path = "/v1/batches/{batch_id}/cancel",
+    description = "See [`GatewayBatches::cancel`] for errors.",
     params(
         ("batch_id" = String, Path, description = "Wyrd batch id"),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -351,6 +400,15 @@ pub async fn get_batch(
 /// `POST /v1/batches/{batch_id}/cancel`: cancels a batch on its deployment.
 ///
 /// See [`GatewayBatches::cancel`] for errors.
+///
+/// # Cancellation
+/// Dropping this future cancels the governed call, which still settles as
+/// [`crate::invocation::GatewayInvocation::invoke`] describes. The provider may already
+/// have cancelled the batch, which a later read then stores.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, which the
+/// governed call's deadline and tracked task need.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,

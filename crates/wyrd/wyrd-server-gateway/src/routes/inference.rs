@@ -35,6 +35,7 @@ pub(crate) const PUBLIC_CALL_TIMEOUT: Duration = Duration::from_mins(5);
 #[utoipa::path(
     post,
     path = "/v1/chat/completions",
+    description = "Tenant and principal come only from the verified caller; the body names the\nmodel and reaches the provider unchanged or through faithful translation.\nSee [`openai_call`] for errors, buffering, and streaming.",
     params(
         ("wyrd-gateway-fallback" = Option<String>, Header, description = FALLBACK_HEADER_DOC),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -65,6 +66,13 @@ pub(crate) const PUBLIC_CALL_TIMEOUT: Duration = Duration::from_mins(5);
 /// Tenant and principal come only from the verified caller; the body names the
 /// model and reaches the provider unchanged or through faithful translation.
 /// See [`openai_call`] for errors, buffering, and streaming.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -91,6 +99,7 @@ pub async fn chat_completions(
 #[utoipa::path(
     post,
     path = "/v1/responses",
+    description = "See [`openai_call`] for errors, buffering, and streaming.",
     params(
         ("wyrd-gateway-fallback" = Option<String>, Header, description = FALLBACK_HEADER_DOC),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
@@ -120,6 +129,13 @@ pub async fn chat_completions(
 /// deployments that speak the `OpenAI` Responses protocol.
 ///
 /// See [`openai_call`] for errors, buffering, and streaming.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -146,6 +162,7 @@ pub async fn responses(
 #[utoipa::path(
     post,
     path = "/v1/embeddings",
+    description = "See [`openai_call`] for errors and buffering.",
     request_body(content = GatewayEmbeddingsRequest, description = "OpenAI-compatible embeddings request whose `model` is an exact `<provider>/<model>` projection"),
     responses(
         (status = 200, description = "Embeddings in input order with usage, as JSON", body = GatewayEmbeddings),
@@ -167,6 +184,13 @@ pub async fn responses(
 /// unchanged; other adapters reject embeddings before dispatch.
 ///
 /// See [`openai_call`] for errors and buffering.
+///
+/// # Cancellation
+/// Dropping this future cancels the call as [`openai_call`] describes.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`openai_call`] does.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -207,6 +231,16 @@ pub async fn embeddings(
 /// attribution, and the `wyrd-prompt-provider` Agent binding; routes that do
 /// not pass `None`, keeping tenant fallback policy and recording an
 /// uncorrelated direct call.
+///
+/// # Cancellation
+/// Dropping this future cancels the call. Once admission has charged it, a
+/// tracked task still settles its charges, as [`GatewayInvocation::invoke`]
+/// describes. Dropping a streamed answer's body aborts its upstream request,
+/// and the same task settles that call.
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled, as
+/// [`invoke_openai`] does.
 pub(super) async fn openai_call(
     state: &GatewayState,
     caller: Result<wyrd_server_http::HttpCaller, WyrdErrorResponse>,
@@ -246,6 +280,15 @@ pub(super) async fn openai_call(
 /// [`requested_prompt_provider`] for `headers`, and every
 /// error of
 /// [`GatewayInvocation::invoke`].
+///
+/// # Cancellation
+/// Dropping this future cancels the call and leaves its settlement to the
+/// tracked task of [`GatewayInvocation::invoke`].
+///
+/// # Panics
+/// Panics when polled outside a Tokio runtime with time enabled:
+/// [`GatewayInvocation::invoke`] bounds preparation and admission with Tokio
+/// timers and spawns the call on the gateway task tracker.
 async fn invoke_openai(
     state: &GatewayState,
     caller: &Caller,

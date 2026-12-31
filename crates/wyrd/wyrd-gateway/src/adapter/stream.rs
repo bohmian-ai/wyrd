@@ -748,15 +748,11 @@ impl Relay {
                 }
             }
             (Frames::Chat(chat), Some(event)) => {
-                let growth = chat.held().saturating_add(data.len());
-                if growth > self.limit {
+                if chat.held().saturating_add(data.len()) > self.limit {
                     return Err(Stop::Upstream);
                 }
-                // Decoded text is never longer than its JSON, and a growing
-                // buffer at most doubles, so this covers what the call state
-                // may allocate for the event.
                 self.calls
-                    .try_grow(u64::try_from(growth).unwrap_or(u64::MAX))
+                    .try_grow(u64::try_from(chat.growth(data.len())).unwrap_or(u64::MAX))
                     .map_err(|_| Stop::Memory)?;
                 merge_usage(wire, &event, merged);
                 for chunk in wire.chat_chunks(chat, event).ok_or(Stop::Upstream)? {

@@ -212,10 +212,20 @@ impl ChatChunks {
     }
 
     /// Bytes allocated for tool-call state, for the relay to bound and charge.
-    /// It never shrinks, and one event adds at most its own JSON size plus
-    /// what was already held, because argument text at most doubles its buffer.
+    /// It never shrinks.
     pub(crate) const fn held(&self) -> usize {
         self.held
+    }
+
+    /// Most bytes one event of `size` JSON bytes can add to [`Self::held`].
+    ///
+    /// An event grows the call list or one argument buffer. That at most
+    /// doubles it, or gives the list the four slots a new one starts with; the
+    /// text an event carries is never longer than its JSON.
+    pub(crate) const fn growth(&self, size: usize) -> usize {
+        self.held
+            .saturating_add(size)
+            .saturating_add(4 * size_of::<StreamedCall>())
     }
 
     /// Whether the provider already gave its finish reason, after which it may
@@ -248,18 +258,18 @@ impl ChatChunks {
             return None;
         }
         let index = u32::try_from(self.calls.len()).ok()?;
-        let kept = id.clone();
-        self.held = self
-            .held
-            .saturating_add(size_of::<StreamedCall>() + kept.capacity());
-        // Exact growth keeps `held` true for the calls themselves.
-        self.calls.reserve_exact(1);
+        let before = self.calls.capacity();
         self.calls.push(StreamedCall {
             block,
-            id: kept,
+            id: id.clone(),
             arguments: String::new(),
             closed: false,
         });
+        let slots = self.calls.capacity().saturating_sub(before);
+        self.held = self
+            .held
+            .saturating_add(slots.saturating_mul(size_of::<StreamedCall>()))
+            .saturating_add(id.len());
         self.call_chunk(OpenAiToolCallDelta {
             index,
             id: Some(id),

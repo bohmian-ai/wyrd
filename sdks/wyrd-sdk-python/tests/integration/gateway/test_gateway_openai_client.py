@@ -1128,19 +1128,24 @@ def test_provider_held_response_state_never_moves_to_another_target(
     tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
+    # A second account that could serve the call, had it not referred to the first's state.
+    deploy(server, "openai", name="spare", models=["gpt-4o"], secret=PAYERS["openai"])
     Gateway(client_of(server)).put_fallback_policy(
         {
             "rules": [
                 {
                     "scope": "global",
-                    "candidates": [{"deployment": "anthropic", "model": "claude-sonnet-4-6"}],
+                    "candidates": [
+                        {"deployment": "spare", "model": "gpt-4o"},
+                        {"deployment": "anthropic", "model": "claude-sonnet-4-6"},
+                    ],
                 }
             ]
         }
     )
     token = server.access_token()
     client = openai_client(server, token)
-    upstream.script("/v1/responses", THROTTLED, THROTTLED)
+    upstream.script("/v1/responses", THROTTLED, THROTTLED, THROTTLED)
     turn: dict[str, Any] = {**STATELESS, "model": "openai/gpt-4o", "input": "hi"}
 
     with pytest.raises(openai.RateLimitError):
@@ -1151,6 +1156,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
     # The same turn holding its whole conversation does move.
     assert client.responses.create(**turn).output_text == "hi"
     assert [delivery.path for delivery in upstream.deliveries[1:]] == [
+        "/v1/responses",
         "/v1/responses",
         "/v1/messages",
     ]

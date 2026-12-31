@@ -468,6 +468,8 @@ fn openai_tool_call_response(calls: Vec<OpenAiToolCall>) -> ProviderResponse {
     })
 }
 
+/// One OpenAI function tool call `id` to `name` with JSON `args`, for scripted
+/// model answers.
 fn tool_call(id: impl Into<String>, name: impl Into<String>, args: Value) -> OpenAiToolCall {
     OpenAiToolCall::function(id, name, args.to_string())
 }

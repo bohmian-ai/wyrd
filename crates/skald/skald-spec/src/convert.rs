@@ -96,7 +96,16 @@ impl ProviderMessageConversion<GoogleContent> for OpenAiChatMessage {
     }
 }
 
+/// Rewrites one Anthropic turn as the single Chat message that says the same,
+/// for callers moving a native history between providers.
 impl ProviderMessageConversion<OpenAiChatMessage> for AnthropicMessage {
+    /// Returns a `tool` message for the first `tool_result` block when there is
+    /// one, dropping the turn's other blocks, and otherwise the content with
+    /// each `tool_use` block as a tool call of the same identifier.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the trait lets other conversions refuse a message.
     fn convert(&self) -> SkaldResult<OpenAiChatMessage> {
         // Pull Anthropic tool_use blocks up to OpenAI's assistant-level
         // `tool_calls` array. Text/image blocks remain in message content.
@@ -179,10 +188,24 @@ impl ProviderMessageConversion<GoogleContent> for AnthropicMessage {
     }
 }
 
+/// Rewrites one Google turn as the single Chat message that says the same, for
+/// callers moving a native history between providers.
 impl ProviderMessageConversion<OpenAiChatMessage> for GoogleContent {
+    /// Returns a `tool` message for the first `function_response` part when
+    /// there is one, dropping the turn's other parts, and otherwise the content
+    /// with each `function_call` part as a tool call.
+    ///
+    /// Calls and results are linked by function name, so two calls of one
+    /// function share an identifier. Google's call identifiers and thought
+    /// signatures are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the trait lets other conversions refuse a message.
     fn convert(&self) -> SkaldResult<OpenAiChatMessage> {
-        // Gemini function_call parts become OpenAI assistant tool calls. Gemini
-        // does not have a separate call id, so the function name is reused.
+        // Gemini function_call parts become OpenAI assistant tool calls. Gemini's
+        // call id is optional, so the function name, which every call and
+        // response carries, links the two instead.
         let tool_calls = self
             .parts
             .iter()

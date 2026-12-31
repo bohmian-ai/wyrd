@@ -796,8 +796,20 @@ async fn broken_call_streams_never_finish() {
         .push(repeated);
     let mut elsewhere = stop(json!([first()]));
     elsewhere["candidates"][0]["index"] = json!(1);
+    let finished = |member: &str, reason: Value| {
+        let mut event = event(&json!([first()]), None);
+        event["candidates"][0][member] = reason;
+        event
+    };
     for (name, sent) in [
         ("no finish", vec![event(&json!([first()]), None)]),
+        ("null finish", vec![finished("finishReason", Value::Null)]),
+        ("null alias", vec![finished("finish_reason", Value::Null)]),
+        ("numeric finish", vec![finished("finishReason", json!(1))]),
+        (
+            "null finish before a stop",
+            vec![finished("finishReason", Value::Null), stop(json!([]))],
+        ),
         (
             "repeated id",
             vec![event(&json!([first()]), None), stop(json!([first()]))],
@@ -835,6 +847,38 @@ async fn broken_call_streams_never_finish() {
             (GatewayCallOutcome::Failed, AttemptUsage::default()),
             "{name}"
         );
+    }
+}
+
+/// A native stream whose last event names no finish reason in text is cut short
+/// and aborted, not finished.
+///
+/// # Panics
+///
+/// Panics when such a stream settles as a success.
+#[tokio::test]
+async fn a_native_stream_ends_only_with_a_textual_finish_reason() {
+    for (reason, outcome) in [
+        (json!("STOP"), GatewayCallOutcome::Succeeded),
+        (Value::Null, GatewayCallOutcome::Failed),
+        (json!(1), GatewayCallOutcome::Failed),
+    ] {
+        let mut last = event(&json!([{"text": "hi"}]), Some("STOP"));
+        last["candidates"][0]["finishReason"] = reason;
+        let server = MockServer::start().await;
+        events(&server, STREAM, &format!("data: {last}\r\n\r\n")).await;
+        let result = attempt_mode(
+            &dispatch(&server),
+            IngressDialect::GeminiGenerateContent,
+            &verified(),
+            Some("key"),
+            &json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            true,
+        )
+        .await;
+        let (_, aborted, end) = collect(result).await;
+        let failed = outcome == GatewayCallOutcome::Failed;
+        assert_eq!((end.outcome, aborted), (outcome, failed), "{last}");
     }
 }
 
@@ -925,6 +969,52 @@ async fn replayed_calls_return_with_their_own_signature_and_result() {
                     {"text": "And?"},
                 ]},
             ])
+        );
+    }
+}
+
+/// An identifier of Google's survives a whole turn whatever its text, even that
+/// of an identifier the gateway assigned or escaped, and stays apart from the
+/// one assigned to a call beside it. That call still returns without one.
+///
+/// # Panics
+///
+/// Panics when an identifier is lost, changed or invented on call or result.
+#[tokio::test]
+async fn supplier_identifiers_in_the_reserved_form_round_trip() {
+    // What the gateway assigns to the unidentified call at position 1.
+    let assigned = "wyrd_00000000000000000000000000000abc_1";
+    for id in [assigned, "wyrd_id_", "wyrd_id_wyrd_x", "wyrd_google"] {
+        let none = json!({});
+        let (chunks, end) = turn(&[event(
+            &json!([call(Some(id), "Oslo", &none), call(None, "Bergen", &none)]),
+            Some("STOP"),
+        )])
+        .await;
+        assert_eq!(end.outcome, GatewayCallOutcome::Succeeded, "{id}");
+        let calls = &chunks[0]["choices"][0]["delta"]["tool_calls"];
+        assert_eq!(calls[1]["id"], assigned, "{id}");
+        let result = |index: usize, content: &str| json!({"role": "tool", "tool_call_id": calls[index]["id"], "content": content});
+        let body = tool_turn(&json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": calls},
+            result(1, "7 C"),
+            result(0, "3 C"),
+        ]}));
+        assert_eq!(
+            sent(&body).await.expect("representable")["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [
+                    {"function_call": {"id": id, "name": "weather", "args": {"city": "Oslo"}}},
+                    {"function_call": {"name": "weather", "args": {"city": "Bergen"}}},
+                ]},
+                {"role": "user", "parts": [
+                    {"function_response": {"id": id, "name": "weather", "response": {"content": "3 C"}}},
+                    {"function_response": {"name": "weather", "response": {"content": "7 C"}}},
+                ]},
+            ]),
+            "{id}"
         );
     }
 }

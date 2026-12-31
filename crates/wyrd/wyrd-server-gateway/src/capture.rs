@@ -48,10 +48,12 @@ use wyrd_server_outbox::GatewayCallContext;
 /// Value substituted for a redacted secret.
 const REDACTED: &str = "[REDACTED]";
 
-/// Normalized key fragments whose values are always credentials.
+/// Normalized key fragments whose values are never captured: credentials, and
+/// the opaque signatures Google attaches to calls and thoughts.
 ///
 /// Keys are lowercased and stripped to ASCII alphanumerics first, so
-/// `x-goog-api-key`, `apiKey`, and `api_key` all match `apikey`.
+/// `x-goog-api-key`, `apiKey`, and `api_key` all match `apikey`, and
+/// `thought_signature` and `thoughtSignature` both match `thoughtsignature`.
 const SECRET_KEY_FRAGMENTS: &[&str] = &[
     "authorization",
     "apikey",
@@ -66,6 +68,7 @@ const SECRET_KEY_FRAGMENTS: &[&str] = &[
     "refreshtoken",
     "idtoken",
     "sessiontoken",
+    "thoughtsignature",
 ];
 
 /// Terminal facts of one admitted call, owned so capture can outlive it.
@@ -418,7 +421,8 @@ fn redacted_payload(
         .ok_or(CaptureDrop::Payload)
 }
 
-/// Replaces credentials and inline binary content throughout `value`.
+/// Replaces credentials, opaque signatures and inline binary content throughout
+/// `value`.
 ///
 /// A member whose normalized key contains a [`SECRET_KEY_FRAGMENTS`] entry,
 /// or is exactly `token`, is replaced by [`REDACTED`]. Base64 data URLs,
@@ -489,7 +493,7 @@ fn redact_object(
     Ok(())
 }
 
-/// Whether `key` names a credential: lowercased and stripped to ASCII
+/// Whether `key` names a credential or an opaque signature: lowercased and stripped to ASCII
 /// alphanumerics, it is exactly `token` or contains a
 /// [`SECRET_KEY_FRAGMENTS`] entry.
 ///
@@ -1060,6 +1064,33 @@ pub mod tests {
             "no storage path or backend locator reaches the row: {request}"
         );
         assert_eq!(capture.response, None);
+    }
+
+    /// Proves a request and a response selected for capture both keep their tool
+    /// calls and lose the opaque signatures on them, in the spelling of either
+    /// dialect.
+    #[test]
+    fn payload_capture_redacts_opaque_signatures_in_both_directions() {
+        let signed = |signature: &str| {
+            json!({
+                "tool_calls": [{"id": "g1", "extra_content": {"google": {"thought_signature": signature}}}],
+                "parts": [{"functionCall": {"name": "weather"}, "thoughtSignature": signature}],
+            })
+        };
+        let mut facts = facts(policy(
+            GatewayCaptureMode::Payload,
+            &[GatewayPayloadField::Request, GatewayPayloadField::Response],
+        ));
+        facts.request = Some(signed(CANARY));
+        facts.response = Ok(Some(signed(CANARY)));
+        let capture = call_capture_from_facts(facts).expect("payload projects");
+        for payload in [&capture.request, &capture.response] {
+            let payload = payload.as_ref().expect("selected");
+            assert_eq!(
+                variant_cell_to_json(payload.as_ref(), 0).expect("the payload renders"),
+                signed(REDACTED)
+            );
+        }
     }
 
     /// Proves a selected upload becomes the typed reference shape while its

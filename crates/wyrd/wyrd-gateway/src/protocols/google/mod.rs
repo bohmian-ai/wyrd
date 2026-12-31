@@ -35,9 +35,15 @@ pub(crate) use stream::GoogleStream;
 /// Adapter name used in rejections.
 const ADAPTER: &str = "google";
 
-/// Prefix of the Chat identifiers given to calls Google sent without one.
-/// [`is_assigned`] recognizes the whole form in a replayed history.
+/// Start of every Chat call identifier this module writes itself. Google's own
+/// identifiers never appear in Chat with it, because [`tool_call`] puts
+/// [`ESCAPED`] before those that would.
 const ASSIGNED: &str = "wyrd_";
+
+/// Prefix put before an identifier of Google's that starts with [`ASSIGNED`], so
+/// it can never be taken for one the gateway assigned. [`provider_id`] removes
+/// it on replay.
+const ESCAPED: &str = "wyrd_id_";
 
 /// Members a buffered answer may carry its usage object in, in precedence
 /// order.
@@ -388,14 +394,20 @@ fn result_part(call: &OpenAiToolCall, result: &OpenAiChatMessage) -> GooglePart 
 
 /// Identifier of `call` to send to Google, or `None` for one [`tool_call`]
 /// assigned because Google sent none.
+///
+/// The text alone tells which it is: [`tool_call`] writes an assigned
+/// identifier as [`is_assigned`] reads it and every identifier of Google's that
+/// starts alike with [`ESCAPED`], which that form never has.
 fn provider_id(call: &OpenAiToolCall) -> Option<String> {
+    let escaped = call.id.strip_prefix(ESCAPED);
+    if let Some(id) = escaped.filter(|id| id.starts_with(ASSIGNED)) {
+        return Some(id.to_owned());
+    }
     (!is_assigned(&call.id)).then(|| call.id.clone())
 }
 
-/// Whether [`tool_call`] assigned `id`: the prefix, the 32 hexadecimal digits of
-/// a gateway call and a position. An identifier of Google's that merely starts
-/// with the prefix is not assigned, and one of this whole form would have to
-/// repeat a random gateway call identifier.
+/// Whether `id` has the form [`tool_call`] assigns: [`ASSIGNED`], the 32
+/// hexadecimal digits of a gateway call and a position.
 fn is_assigned(id: &str) -> bool {
     id.strip_prefix(ASSIGNED)
         .and_then(|rest| rest.split_once('_'))
@@ -410,9 +422,10 @@ fn is_assigned(id: &str) -> bool {
 /// The Chat form of one function call of the answer named `completion`, whose
 /// earlier calls number `ordinal`.
 ///
-/// The call keeps Google's identifier. Without one it gets an identifier unique
-/// to this answer and position, so later turns never repeat it. A `signature`
-/// travels with exactly this call.
+/// The call keeps Google's identifier, behind [`ESCAPED`] when it starts with
+/// [`ASSIGNED`]. Without one it gets an identifier unique to this answer and
+/// position, so later turns never repeat it. [`provider_id`] undoes both. A
+/// `signature` travels with exactly this call.
 ///
 /// Returns `None` for a call without a name or whose arguments could not be sent
 /// back, as [`chat::replayable`] judges.
@@ -426,11 +439,15 @@ fn tool_call(
     if call.name.is_empty() || !chat::replayable(&arguments) {
         return None;
     }
-    let id = call.id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
-        // OpenAI refuses identifiers past 40 characters, so the prefix goes.
-        let answer = completion.trim_start_matches("chatcmpl-");
-        format!("{ASSIGNED}{answer}_{ordinal}")
-    });
+    let id = match call.id.filter(|id| !id.is_empty()) {
+        Some(id) if id.starts_with(ASSIGNED) => format!("{ESCAPED}{id}"),
+        Some(id) => id,
+        None => {
+            // OpenAI refuses identifiers past 40 characters, so the prefix goes.
+            let answer = completion.trim_start_matches("chatcmpl-");
+            format!("{ASSIGNED}{answer}_{ordinal}")
+        }
+    };
     Some(OpenAiToolCall {
         extra_content: signature.map(|thought_signature| OpenAiToolCallExtraContent {
             google: OpenAiGoogleExtraContent { thought_signature },
@@ -648,14 +665,31 @@ pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     })
 }
 
+/// Finish reason member of a stream `candidate`, whatever its type.
+fn finish_reason(candidate: &Value) -> Option<&Value> {
+    candidate
+        .get("finishReason")
+        .or_else(|| candidate.get("finish_reason"))
+}
+
+/// Whether a candidate of stream `event` carries a finish reason that is not
+/// text. `null` is one: it names no reason, so it neither ends an answer nor
+/// belongs in an event that continues one.
+fn garbled_finish(event: &Value) -> bool {
+    items(event.get("candidates"))
+        .iter()
+        .filter_map(finish_reason)
+        .any(|reason| !reason.is_string())
+}
+
 /// Success when stream `event` has candidates and every one carries a finish
-/// reason, which is how a `GenerateContent` stream ends.
+/// reason in text, which is how a `GenerateContent` stream ends.
 pub(crate) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
     let candidates = items(event.get("candidates"));
     (!candidates.is_empty()
-        && candidates.iter().all(|candidate| {
-            candidate.get("finishReason").is_some() || candidate.get("finish_reason").is_some()
-        }))
+        && candidates
+            .iter()
+            .all(|candidate| finish_reason(candidate).is_some_and(Value::is_string)))
     .then_some(GatewayCallOutcome::Succeeded)
 }
 

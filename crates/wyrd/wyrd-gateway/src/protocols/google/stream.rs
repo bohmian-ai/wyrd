@@ -8,7 +8,7 @@ use skald_spec::wire::openai_chat::{
     OpenAiToolFunctionCallDelta,
 };
 
-use super::{choice_index, finish, tool_call};
+use super::{choice_index, finish, garbled_finish, tool_call};
 use crate::protocols::openai::ChatChunks;
 use crate::protocols::{Retained, Untranslated};
 
@@ -50,8 +50,8 @@ impl GoogleStream {
     ///
     /// Returns [`Untranslated::Event`] for an event that is not a
     /// `GenerateContent` answer, a candidate beyond the choices the caller asked
-    /// for or repeated in the event, parts or finish reasons a chat completion
-    /// cannot represent, what [`Self::call`] refuses, and state past the
+    /// for or repeated in the event, a finish reason that is not text, `null`
+    /// included, parts or finish reasons a chat completion cannot represent, what [`Self::call`] refuses, and state past the
     /// stream's bound. Returns [`Untranslated::Memory`] when process memory
     /// cannot hold that state.
     pub(crate) fn event(
@@ -59,6 +59,9 @@ impl GoogleStream {
         event: Value,
         kept: &mut Retained,
     ) -> Result<Vec<OpenAiChatStreamChunk>, Untranslated> {
+        if garbled_finish(&event) {
+            return Err(Untranslated::Event);
+        }
         let native: GoogleGenerateContentResponse =
             serde_json::from_value(event).map_err(|_| Untranslated::Event)?;
         let mut answered = Vec::with_capacity(native.candidates.len());

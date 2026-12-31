@@ -591,15 +591,36 @@ def google_answer(parts: list[dict[str, Any]], *, final: bool) -> dict[str, Any]
     }
 
 
-@pytest.mark.parametrize("identified", [True, False], ids=["supplier_ids", "no_ids"])
-@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
-@pytest.mark.parametrize(
+def deploy_google(
+    server: WyrdTestServer, provider: Literal["gemini", "vertex"], models: list[str]
+) -> None:
+    """Deploy ``models`` on one Google channel and capture each call with both payloads."""
+    deploy(
+        server,
+        provider,
+        adapter={"vertex": {"project": "acme", "location": "us-central1"}}
+        if provider == "vertex"
+        else None,
+        models=models,
+    )
+    Gateway(client_of(server)).put_capture_policy(
+        {"mode": "payload", "payload_fields": ["request", "response"]}
+    )
+
+
+on_each_google_channel = pytest.mark.parametrize(
     ("provider", "path", "header"),
     [
         ("gemini", GEMINI_35, ("x-goog-api-key", PROVIDER_KEY)),
         ("vertex", VERTEX_35, ("authorization", f"Bearer {PROVIDER_KEY}")),
     ],
 )
+"""Runs a case on Gemini and on Vertex, with each channel's path and credential header."""
+
+
+@pytest.mark.parametrize("identified", [True, False], ids=["supplier_ids", "no_ids"])
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
+@on_each_google_channel
 def test_openai_client_replays_a_signed_google_tool_turn(
     gateway_server: tuple[WyrdTestServer, Receiver],
     provider: Literal["gemini", "vertex"],
@@ -609,15 +630,7 @@ def test_openai_client_replays_a_signed_google_tool_turn(
     identified: bool,
 ) -> None:
     server, upstream = gateway_server
-    deploy(
-        server,
-        provider,
-        adapter={"vertex": {"project": "acme", "location": "us-central1"}}
-        if provider == "vertex"
-        else None,
-        models=["gemini-2.5-flash", "gemini-3.5-flash"],
-    )
-    Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+    deploy_google(server, provider, ["gemini-2.5-flash", "gemini-3.5-flash"])
     token = server.access_token()
     written: list[dict[str, Any]] = []
     recorder = httpx2.Client(
@@ -738,8 +751,14 @@ def test_openai_client_replays_a_signed_google_tool_turn(
     rows = calls(
         server,
         "ingress_dialect = 'openai_chat_completions'",
-        "resolved_model, usage, streaming, outcome, attempt_count",
+        "resolved_model, usage, streaming, outcome, attempt_count, "
+        "to_json(request_payload) AS request, to_json(response_payload) AS response",
     )
+    # The signed call is answered in the first turn and asked again in the second.
+    for payload in (rows[0]["response"], rows[1]["request"]):
+        assert "Oslo" in payload
+        assert SIGNATURE not in payload
+        assert '"[REDACTED]"' in payload
     assert [usage([row]) for row in rows] == [
         {("input_tokens", "10"), ("output_tokens", "12"), ("reasoning_output_tokens", "3")},
         {("input_tokens", "7"), ("output_tokens", "2")},
@@ -751,6 +770,43 @@ def test_openai_client_replays_a_signed_google_tool_turn(
             "succeeded",
             1,
         )
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
+@on_each_google_channel
+def test_google_refusal_reaches_the_openai_client_once(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+    provider: Literal["gemini", "vertex"],
+    path: str,
+    header: tuple[str, str],
+    streamed: bool,
+) -> None:
+    server, upstream = gateway_server
+    deploy_google(server, provider, ["gemini-3.5-flash"])
+    token = server.access_token()
+    client = openai_client(server, token)
+    refusal = {"code": 400, "message": "too many tokens", "status": "INVALID_ARGUMENT"}
+    upstream.refusal = (400, {"error": refusal})
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        client.chat.completions.create(
+            model=f"{provider}/gemini-3.5-flash",
+            messages=MESSAGES,
+            max_completion_tokens=64,
+            tools=[WEATHER_TOOL],
+            stream=streamed,
+        )
+
+    assert (refused.value.status_code, refused.value.type) == (400, "invalid_request_error")
+    assert "too many tokens" in refused.value.message
+    assert PROVIDER_KEY not in refused.value.response.text
+    method = "streamGenerateContent?alt=sse" if streamed else "generateContent"
+    assert [delivery.path for delivery in upstream.deliveries] == [f"{path}:{method}"]
+    assert_upstream_credentials(upstream, *header, token)
+    [row] = calls(server, "TRUE", "resolved_model, usage, streaming, outcome, attempt_count")
+    assert row["outcome"] == "failed"
+    assert (row["resolved_model"], row["usage"] or []) == (None, [])
+    assert (row["streaming"], row["attempt_count"]) == (streamed, 1)
 
 
 def test_malformed_tool_history_is_refused_without_dispatch(

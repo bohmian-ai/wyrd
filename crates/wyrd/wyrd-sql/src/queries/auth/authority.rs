@@ -5,6 +5,8 @@
 //! change, never on a warm request, so the whole load is one statement.
 // raw-query grep allowlist: auth tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::types::{Json, Uuid};
@@ -142,5 +144,126 @@ mod tests {
         assert!(AUTHORITY_STATE_SQL.contains("principal_kind <> 'system'"));
         assert!(AUTHORITY_STATE_SQL.contains("status = 'active'"));
         assert!(AUTHORITY_STATE_SQL.contains("wyrd.auth_authorization_revisions"));
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{AUTHORITY_STATE_SQL, authority_state};
+    use crate::TenantConn;
+
+    /// One insert per table the load reads, over `owners(t, g)`: row `g` of
+    /// tenant `t`.
+    const SEED: [&str; 7] = [
+        "INSERT INTO wyrd.auth_users (id, data_tenant_id, email, auth_type, status)
+         SELECT gen_random_uuid(), t, 'u' || g || '@plan.test', 'oidc', 'active' FROM owners",
+        "INSERT INTO wyrd.auth_service_accounts
+             (id, data_tenant_id, principal_kind, name, status, sub_principal_id, act_principal_id)
+         SELECT gen_random_uuid(), t, 'service', 's' || g, 'active', gen_random_uuid(), gen_random_uuid()
+           FROM owners",
+        "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+         SELECT md5(t::text || g)::uuid, t, 'role-' || g, '[]' FROM owners",
+        "INSERT INTO wyrd.auth_role_bindings
+             (data_tenant_id, id, role_id, service_account_id, scope, source)
+         SELECT t, gen_random_uuid(), md5(t::text || g)::uuid, gen_random_uuid(), '\"all\"', 'direct'
+           FROM owners",
+        "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+         SELECT t, gen_random_uuid(), gen_random_uuid() FROM owners",
+        "INSERT INTO wyrd.auth_api_keys
+             (id, data_tenant_id, principal_id, service_account_id, prefix, key_hash,
+              sub_principal_id, act_principal_id)
+         SELECT gen_random_uuid(), t, a, a, 'p' || g, 'h', a, a
+           FROM owners, gen_random_uuid() AS a",
+        "INSERT INTO wyrd.auth_authorization_revisions (data_tenant_id, revision)
+         SELECT DISTINCT t, 1 FROM owners ON CONFLICT DO NOTHING",
+    ];
+
+    /// The cold authority load finds the rows of each of its tables through an
+    /// index, never by a full scan or with a sort, however many rows other
+    /// tenants hold.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding or `EXPLAIN` fails, the load returns
+    /// other rows, or its plan scans a table or sorts.
+    #[tokio::test]
+    async fn the_load_reads_only_its_tenant_through_indexes() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        for statement in SEED {
+            // The asking tenant holds 50 rows, and 2,000 others 20 each.
+            sqlx::query(AssertSqlSafe(format!(
+                "WITH owners AS (
+                     SELECT $1::uuid AS t, g FROM generate_series(1, 50) AS g
+                     UNION ALL
+                     SELECT md5('neighbor-' || n)::uuid, g
+                       FROM generate_series(1, 2000) AS n, generate_series(1, 20) AS g
+                 ) {statement}"
+            )))
+            .bind(fixture.data_tenant_id().as_uuid())
+            .execute(&mut *seed)
+            .await
+            .expect("rows seed");
+        }
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        let tables = [
+            "auth_users",
+            "auth_service_accounts",
+            "auth_roles",
+            "auth_role_bindings",
+            "auth_group_memberships",
+            "auth_api_keys",
+            "auth_authorization_revisions",
+        ];
+        for table in tables {
+            sqlx::query(AssertSqlSafe(format!("ANALYZE wyrd.{table}")))
+                .execute(&superuser)
+                .await
+                .expect("statistics refresh");
+        }
+
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        let state = authority_state(&mut conn).await.expect("state loads");
+        assert_eq!(state.bindings.0.len(), 50, "only the tenant's bindings");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {AUTHORITY_STATE_SQL}"
+        )))
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the load explains");
+        let mut reads = BTreeMap::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            let kind = node["Node Type"].as_str().unwrap_or_default();
+            assert!(!kind.contains("Sort"), "the load sorts: {plan:#}");
+            if let Some(table) = node["Relation Name"].as_str() {
+                reads.insert(table, kind);
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        for table in tables {
+            let kind = reads.get(table).copied().unwrap_or("nothing");
+            assert!(
+                ["Index Scan", "Index Only Scan", "Bitmap Heap Scan"].contains(&kind),
+                "{table} is read by {kind}: {plan:#}"
+            );
+        }
     }
 }

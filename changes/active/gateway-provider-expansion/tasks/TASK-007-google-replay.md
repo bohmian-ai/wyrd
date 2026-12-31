@@ -75,8 +75,8 @@ assembly only. Current Chat validation rejects its actual replay shape.
      Python cases show the combination on `gemini-3.5-flash` only, with
      sequential calls refused. The facts are separate for Gemini and Vertex.
    - **Decision: calls without an ID.** Chat needs one, so the gateway assigns
-     `wyrd_<call id>_<position>` and omits that exact form on replay. A Google
-     ID that only shares the prefix is kept. Nothing is cached.
+     `wyrd_<call id>_<position>` and omits that form on replay. Remediation
+     round 1 replaced how it is told from a Google ID. Nothing is cached.
    - **Commands, all exit 0.** `mise run dev:test --` with `wyrd-gateway 'all()'`
      (129 passed), `wyrd-skald-spec 'all()'` (121), `wyrd-spec
      'test(/^gateway::/)'` (25), and `'all()'` for `wyrd-skald-tool`,
@@ -104,6 +104,49 @@ assembly only. Current Chat validation rejects its actual replay shape.
      current, while AI Studio calls it deprecated and says Gemini API requests
      route to `gemini-3.6-flash`. Its revision is therefore published as
      unknown, and live qualification must settle what the Gemini channel serves.
+
+6. Remediation round 1. Reviewed `4f9483a7e8`, repaired code revision
+   `a01c782a32`. Later commits change this file only.
+   - **F1, supplier IDs.** A Google ID that starts with `wyrd_` now reaches
+     Chat as `wyrd_id_<Google ID>` and returns to Google unchanged, so no
+     supplier ID can be read as an assigned one. Other IDs are untouched.
+     `supplier_identifiers_in_the_reserved_form_round_trip` streams an ID with
+     the exact assigned text beside a call without one, replays both and reads
+     call and result: the first keeps its ID, the second still has none.
+   - **F2, signatures in capture.** `capture.rs` redacts `thought_signature`
+     and `thoughtSignature`.
+     `payload_capture_redacts_opaque_signatures_in_both_directions` covers both
+     spellings in request and response. The eight signed journeys now capture
+     both payloads and read them back from Bifrost: the call is there, the
+     signature is not.
+   - **F3, finish reasons.** Only text finishes a Google stream. The Chat
+     translation refuses an event whose reason is `null` or not text, even with
+     a stop after it (`broken_call_streams_never_finish`); a native stream that
+     ends on one is aborted and settles as failed
+     (`a_native_stream_ends_only_with_a_textual_finish_reason`).
+   - **F4, supplier errors.** `test_google_refusal_reaches_the_openai_client_once`
+     runs on Gemini and Vertex, streamed and buffered: the SDK raises
+     `BadRequestError` with Google's message, one request was sent with the
+     channel's own credential, and Bifrost holds one failed call without usage.
+   - **F5, rustdoc.** Both conversions to Chat, the comment that denied Google
+     call IDs and the two test helpers are corrected.
+   - **Falsification.** Removing the escape, the textual finish rule in either
+     path or the redaction each failed its named test.
+   - **Checks.** All exit 0 on `a01c782a32` unless noted.
+     `mise run dev:test --` with `wyrd-gateway 'all()'` (131 passed),
+     `wyrd-skald-spec 'all()'` (121) and `wyrd-skald-agent 'all()'` (20); the
+     first two ran on the same content just before the commit. Under
+     repository Postgres after `db:migrate:all:inner`:
+     `cargo nextest run --locked -p wyrd-server-gateway --lib` (117),
+     `test:gateway:native:inner` (33) and, after `py:setup`,
+     `test_gateway_openai_client.py` with `test_gateway_native_clients.py`
+     (54). Clippy `--all-targets --all-features -- -D warnings` on
+     `wyrd-skald-spec`, `wyrd-skald-agent`, `wyrd-gateway` and
+     `wyrd-server-gateway`; `fmt:check`, `lint:workspace:governance`,
+     `py:lints`, `py:typecheck` and `git diff --check origin/main HEAD`.
+     `test:ingress:journey`, `test:principals:integration`, `codegen:check` and
+     `check:deps` were not rerun: no route, served schema, generated source or
+     dependency changed.
 
 ## Verification
 

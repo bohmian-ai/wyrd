@@ -1232,7 +1232,7 @@ fn tool_history_rules_match_anthropic_translation() {
             .iter()
             .flat_map(|calls| ids.iter().map(move |id| (calls, id)))
         {
-            for (content, answered) in [("x", false), ("x", true), ("", true)] {
+            for (content, answered) in [("x", false), ("x", true), ("", false), ("", true)] {
                 let absent = tool_calls.as_ref().is_none_or(Value::is_null);
                 if role == "assistant" && content.is_empty() && absent {
                     // An empty turn without tool members is no tool history.
@@ -1272,6 +1272,14 @@ fn tool_history_rules_match_anthropic_translation() {
                 }
             }
         }
+    }
+    // Both share this rule, so their agreement alone cannot show it.
+    for (id, name) in [("", "w"), ("a", "")] {
+        let messages =
+            json!([{"role": "assistant", "tool_calls": call(id, name, "{}")}, result(id)]);
+        let body = RequestJson::from(json!({"model": "m", "messages": messages}));
+        let error = chat::tool_history(&body).expect_err("a call needs an identifier and a name");
+        assert_eq!(error.field, "messages[0].tool_calls");
     }
     assert!(
         accepted > 0 && refused > 0,

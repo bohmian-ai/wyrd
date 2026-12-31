@@ -39,6 +39,8 @@ class Receiver:
     holds: dict[str, tuple[threading.Event, threading.Event]] = field(default_factory=dict)
     """The ``(arrived, released)`` events of each held answer, by the request fragment that
     holds it."""
+    refusal: tuple[int, dict[str, Any]] | None = None
+    """Status and JSON body answered to every request instead of its mock answer."""
 
     def hold(self, fragment: str) -> threading.Event:
         """Hold the answer to every request carrying ``fragment``; the returned event is set
@@ -245,7 +247,10 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}
         self.upstream.record(Delivery(self.path, headers, body))
-        if self.path == "/v1/chat/completions" and body.get("stream"):
+        if self.upstream.refusal:
+            status, refusal = self.upstream.refusal
+            self._send("application/json", json.dumps(refusal), status)
+        elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("text/event-stream", _sse([*OPENAI_CHUNKS, "[DONE]"]))
         elif self.path == "/v1/chat/completions" and _verdict(
             body.get("response_format", {}).get("json_schema", {}).get("schema")
@@ -314,9 +319,9 @@ class Upstream(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def _send(self, content_type: str, text: str) -> None:
+    def _send(self, content_type: str, text: str, status: int = 200) -> None:
         payload = text.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(payload)))
         self.end_headers()

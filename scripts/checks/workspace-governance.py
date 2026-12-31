@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""Workspace-wide Rust governance: [lints] workspace = true and 2,500-line ratchet."""
+"""Workspace-wide Rust governance: lint inheritance, 2,500-line ratchet, Clippy complexity opt-in."""
 
 from __future__ import annotations
 
+import functools
 import os
+import posixpath
 import re
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MAX_LINES = 2500
 RATCHET_EPOCH = "9a627388d5b593aef90a57bc01b39c0b3e27997b"
 GENERATED_MANIFEST = "crates/shared/workspace-hack/Cargo.toml"
 GOVERNED_ROOTS = ("crates", "sdks", "examples")
+# Lints whose clippy.toml thresholds are opt-in per crate or file, with the group that also silences each.
+CLIPPY_LINTS = {"cognitive_complexity": "nursery", "too_many_lines": "pedantic"}
+CLIPPY_OPT_IN = f"#![warn({', '.join(f'clippy::{lint}' for lint in CLIPPY_LINTS)})]"
+
+# Rust tokens whose text can imitate an attribute: comments, raw strings, strings, and char literals.
+OPAQUE_TOKEN = re.compile(
+    r"""//[^\n]*|/\*|\b(?:r|br|cr)(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.[^']*|[^\\'])'""",
+    re.DOTALL,
+)
+LINT_LEVEL = re.compile(r"\b(allow|expect|warn|deny|forbid)\s*\(([^()]*)\)")
 
 
 class GovernanceError(RuntimeError):
@@ -71,13 +83,14 @@ def resolve_base_ref(epoch: str = RATCHET_EPOCH) -> str:
     else:
         base_ref = run_git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
 
-    if not explicit and epoch:
-        if run_git("rev-parse", "--verify", "--quiet", f"{epoch}^{{commit}}", ok_codes=(0, 1)).returncode == 0:
-            if (
-                run_git("merge-base", "--is-ancestor", base_ref, epoch, ok_codes=(0, 1)).returncode == 0
-                and run_git("merge-base", "--is-ancestor", epoch, "HEAD", ok_codes=(0, 1)).returncode == 0
-            ):
-                base_ref = epoch
+    if (
+        not explicit
+        and epoch
+        and run_git("rev-parse", "--verify", "--quiet", f"{epoch}^{{commit}}", ok_codes=(0, 1)).returncode == 0
+        and run_git("merge-base", "--is-ancestor", base_ref, epoch, ok_codes=(0, 1)).returncode == 0
+        and run_git("merge-base", "--is-ancestor", epoch, "HEAD", ok_codes=(0, 1)).returncode == 0
+    ):
+        base_ref = epoch
     return base_ref
 
 
@@ -156,6 +169,176 @@ def check_rust_ratchet(base_ref: str, violations: list[str]) -> int:
     return checked
 
 
+@functools.cache
+def mask_rust(raw: bytes) -> str:
+    """Return Rust source with comments blanked and string and char literals emptied."""
+    src = raw.decode("utf-8-sig", errors="replace")
+    if re.match(r"#!(?!\s*\[)", src):
+        src = src.partition("\n")[2]
+    out: list[str] = []
+    pos = 0
+    while token := OPAQUE_TOKEN.search(src, pos):
+        out.append(src[pos : token.start()])
+        pos = token.end()
+        if token[0] == "/*":
+            depth = 1
+            while depth and (delim := re.compile(r"/\*|\*/").search(src, pos)):
+                depth += 1 if delim[0] == "/*" else -1
+                pos = delim.end()
+            if depth:
+                pos = len(src)
+        out.append(" " if token[0].startswith("/") else '""')
+    out.append(src[pos:])
+    return "".join(out)
+
+
+@functools.cache
+def clippy_policy(raw: bytes) -> tuple[bool, tuple[str, ...]]:
+    """Return whether the leading inner attributes enable every CLIPPY_LINTS entry, and the lints the file suppresses.
+
+    An item-level `#[expect]` is the documented exception and is not a suppression here.
+    """
+    src = mask_rust(raw)
+    enabled: set[str] = set()
+    named: set[str] = set()
+    grouped: set[str] = set()
+    leading, pos = True, 0
+    while attr := re.compile(r"#\s*(!?)\s*\[").search(src, pos):
+        inner = attr[1] == "!"
+        leading = leading and inner and not src[pos : attr.start()].strip()
+        depth, pos = 1, attr.end()
+        while depth and pos < len(src):
+            depth += {"[": 1, "]": -1}.get(src[pos], 0)
+            pos += 1
+        body = src[attr.end() : pos - 1].strip()
+        for directive in LINT_LEVEL.finditer(body):
+            level = directive[1]
+            paths = {re.sub(r"\s", "", path) for path in directive[2].split(",")}
+            lints = {lint for lint in CLIPPY_LINTS if f"clippy::{lint}" in paths}
+            if level in ("warn", "deny", "forbid"):
+                # A cfg_attr-wrapped level is conditional, so it never counts as opting in.
+                if leading and directive[0] == body:
+                    enabled |= lints
+                    grouped -= lints
+            elif inner or level == "allow":
+                # A group silences whole files only from an inner attribute; on an item it covers generated modules.
+                groups = {n for n, group in CLIPPY_LINTS.items() if inner and paths & {f"clippy::{group}", "warnings"}}
+                named |= lints
+                grouped |= groups
+                if leading:
+                    enabled -= lints | groups
+    return enabled == set(CLIPPY_LINTS), tuple(sorted(named | grouped))
+
+
+class Snapshot:
+    """Governed files as they stand in the git index or in the working tree."""
+
+    def __init__(self, paths: set[str], *, staged: bool) -> None:
+        self.paths = paths
+        self.staged = staged
+        # Many changed files share one crate root and manifest; cache per snapshot, not per class.
+        self.read = functools.cache(self._read)
+        self.manifest = functools.cache(self._manifest)
+        self.crate_roots = functools.cache(self._crate_roots)
+
+    def _read(self, rel: str) -> bytes:
+        return run_git("show", f":{rel}").stdout if self.staged else Path(rel).read_bytes()
+
+    def _manifest(self, crate: str) -> dict:
+        """Return a package manifest, or {} when absent, virtual, or unparsable (reported by check_manifests)."""
+        rel = f"{crate}/Cargo.toml"
+        if rel not in self.paths:
+            return {}
+        try:
+            data = tomllib.loads(self.read(rel).decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return {}
+        return data if "package" in data else {}
+
+    def owning_crate(self, rel: str) -> str | None:
+        return next((str(d) for d in PurePosixPath(rel).parents if self.manifest(str(d))), None)
+
+    def _crate_roots(self, crate: str) -> set[str]:
+        """Return the declared and auto-discovered lib and bin roots under the crate's src/."""
+        data = self.manifest(crate)
+        declared = [data.get("lib", {}).get("path", "src/lib.rs")]
+        for target in data.get("bin", []):
+            name = target.get("name")
+            inferred = [f"src/bin/{name}.rs", f"src/bin/{name}/main.rs"]
+            if name == data["package"].get("name"):
+                inferred.append("src/main.rs")
+            declared += [target["path"]] if "path" in target else inferred
+        roots = {posixpath.normpath(f"{crate}/{path}") for path in declared} & self.paths
+        if data["package"].get("autobins", True):
+            auto = re.compile(re.escape(f"{crate}/src/") + r"(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)")
+            roots |= {path for path in self.paths if auto.fullmatch(path)}
+        return {root for root in roots if root.startswith(f"{crate}/src/")}
+
+    def owning_roots(self, crate: str, rel: str) -> list[str]:
+        """Return the roots that compile `rel`: itself, or the nearest roots above it that declare its module.
+
+        A `mod name;` declaration outranks an inline `mod name {}`, which only reaches files nested below it.
+        When no nearby root names the module (for example `#[path]`), every nearby root is returned so an
+        unresolved owner cannot pass unchecked; a file-level opt-in always satisfies the check.
+        """
+        roots = self.crate_roots(crate)
+        if rel in roots:
+            return [rel]
+        for parent in PurePosixPath(rel).parents:
+            nearby = sorted(root for root in roots if posixpath.dirname(root) == str(parent))
+            if nearby:
+                module = PurePosixPath(rel).relative_to(parent).parts[0].removesuffix(".rs")
+                for opener in (";", r"\{"):
+                    declares = re.compile(rf"\bmod\s+(?:r#)?{re.escape(module)}\s*{opener}")
+                    if owners := [root for root in nearby if declares.search(mask_rust(self.read(root)))]:
+                        return owners
+                return nearby
+        return []
+
+
+def clippy_violations(snapshot: Snapshot, changed: set[str], base_paths: set[str]) -> dict[str, str]:
+    """Map each path in one snapshot that evades the Clippy opt-in to its failure message."""
+    found: dict[str, str] = {}
+    hack = posixpath.dirname(GENERATED_MANIFEST)
+    crates = {posixpath.dirname(p) for p in snapshot.paths - base_paths if posixpath.basename(p) == "Cargo.toml"}
+    new_roots = {root for crate in crates - {hack} for root in snapshot.crate_roots(crate)}
+    for rel in new_roots | {p for p in changed if p.endswith(".rs")}:
+        crate = snapshot.owning_crate(rel)
+        if crate is None or crate == hack or not rel.startswith(f"{crate}/src/"):
+            continue
+        opted_in, suppressed = clippy_policy(snapshot.read(rel))
+        roots = snapshot.owning_roots(crate, rel)
+        if suppressed:
+            lints = ", ".join(f"clippy::{lint}" for lint in suppressed)
+            found[rel] = f'suppresses {lints}; fix the function or use #[expect(<lint>, reason = "...")] on that item'
+        elif rel in new_roots and not opted_in:
+            found[rel] = f"new crate root must enable {CLIPPY_OPT_IN}"
+        elif not opted_in and not (roots and all(clippy_policy(snapshot.read(root))[0] for root in roots)):
+            where = " or ".join(["this file", *(root for root in roots if root != rel)])
+            found[rel] = f"changed without the Clippy opt-in; add {CLIPPY_OPT_IN} to {where}"
+    return found
+
+
+def check_clippy_opt_in(base_ref: str, violations: list[str]) -> None:
+    diff = ("diff", "--name-only", "--no-renames", "-z", "--diff-filter=ACMR")
+    cached = set(git_paths("ls-files", "-z", "--cached", "--", *GOVERNED_ROOTS))
+    untracked = set(git_paths("ls-files", "-z", "--others", "--exclude-standard", "--", *GOVERNED_ROOTS))
+    base_paths = set(git_paths("ls-tree", "-r", "--name-only", "-z", base_ref, "--", *GOVERNED_ROOTS))
+    on_disk = {rel for rel in cached | untracked if Path(rel).is_file()}
+
+    staged_changed = set(git_paths(*diff, "--cached", base_ref, "--", *GOVERNED_ROOTS))
+    wt_changed = set(git_paths(*diff, base_ref, "--", *GOVERNED_ROOTS)) | untracked
+    staged = clippy_violations(Snapshot(cached, staged=True), staged_changed, base_paths)
+    worktree = clippy_violations(Snapshot(on_disk, staged=False), wt_changed & on_disk, base_paths)
+    for rel in sorted(staged.keys() | worktree.keys()):
+        if staged.get(rel) == worktree.get(rel):
+            violations.append(f"{rel} {staged[rel]}")
+            continue
+        for tag, found in (("[staged]", staged), ("[working tree]", worktree)):
+            if rel in found:
+                violations.append(f"{rel} {tag} {found[rel]}")
+
+
 def run_governance(epoch: str = RATCHET_EPOCH) -> tuple[int, str]:
     repo_root = os.fsdecode(run_git("rev-parse", "--show-toplevel").stdout.rstrip(b"\r\n"))
     old_cwd = os.getcwd()
@@ -170,6 +353,7 @@ def run_governance(epoch: str = RATCHET_EPOCH) -> tuple[int, str]:
         violations: list[str] = []
         manifests = check_manifests(violations)
         rs_files = check_rust_ratchet(base_ref, violations)
+        check_clippy_opt_in(base_ref, violations)
         if violations:
             lines = [f"lint:workspace:governance: FAIL {v}" for v in violations]
             lines.append(f"lint:workspace:governance: {len(violations)} governance violation(s) found (base={base_ref[:12]})")

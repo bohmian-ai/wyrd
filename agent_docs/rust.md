@@ -192,6 +192,14 @@ runs it with `-D warnings`.
   return `Result`.
 - A lint that does not fit the codebase is changed in workspace policy after
   review, never papered over at one site.
+- Complexity limits ratchet in. `clippy.toml` sets cognitive complexity 25,
+  function length 100 lines, and 7 arguments. The first two lints are off
+  workspace-wide, so `mise run lint:workspace:governance` requires
+  `#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]` in every
+  new crate's roots, and in each added or edited `src/**/*.rs` file or the
+  crate root that compiles it. `deny` also counts; `cfg_attr` does not. The
+  check rejects `allow` of either lint and file-wide `expect`; use
+  `#[expect(..., reason = "...")]` on the one item that needs it.
 
 ## Build and features
 

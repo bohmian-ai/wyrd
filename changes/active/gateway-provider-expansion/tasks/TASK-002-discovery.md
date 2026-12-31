@@ -50,18 +50,26 @@ client wrappers, persistence, live probes or second capability table.
    unqualified upstream ID, unchanged answers and refusal of streaming.
    Retain existing alias coverage without duplicating the policy suite.
 
-7. Execution record. Base `87de7954b3706`, tested code revision
-   `cb41b9e8b0`. Later commits change this file only.
+7. Execution record. Original base `87de7954b3`; `main` at `f737621c43` is
+   merged. Tested code revision `6dda15aa4d`; later commits change this file only.
    - **Design.** One table in `wyrd-spec` holds the reviewed model facts and
      verified combinations; routing and discovery both read it. Refusals come
      from running the gateway's own request check on one small body per feature
-     combination, so there is no second list. The route is mounted in
-     `wyrd-server` outside the tenant prefix, behind access-token
-     authentication only.
+     combination. `Wire::dialects` alone decides which dialects a deployment
+     accepts, for calls and discovery, and `GatewayTenantSnapshot::inventory`
+     alone lists a tenant's models. The route is mounted in `wyrd-server`
+     outside the tenant prefix, behind access-token authentication.
+   - **Secrets.** Loading a tenant snapshot no longer opens or queues a managed
+     secret. The first call or background reload that uses the snapshot
+     prepares its secrets once; `GatewaySnapshots::metadata` serves discovery
+     the same snapshot without doing so.
    - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
-     now picks its model by the advertised combination, checks supplier,
-     revision, payer, price basis, limits, modalities and a refusal, then
-     completes the turn. `reviewed_and_unreviewed_models_differ_only_by_their_facts`,
+     picks its model by the advertised combination, checks supplier, revision,
+     payer, limits, modalities and a refusal, then completes the turn.
+     `rates_disclose_dated_estimates_and_withhold_workspace_terms` checks a
+     fetched catalog price exactly (components, units, currency, revision,
+     fetch time) beside a workspace price and an unknown one.
+     `reviewed_and_unreviewed_models_differ_only_by_their_facts`,
      `listed_dialects_are_the_accepted_ones` and
      `verified_combinations_are_never_refused` tie the answer to routing.
    - **Item 2.** `test_two_users_page_only_the_models_they_may_invoke` pages
@@ -75,45 +83,71 @@ client wrappers, persistence, live probes or second capability table.
      ingress already exchanged.
    - **Item 3.** The paging journey revokes the grant between pages, then
      refuses the call. `test_fallback_never_reaches_a_denied_or_incapable_model`
-     runs policy and override fallback: the throttled primary is the only
-     delivery, and the incapable model is refused as the primary.
-   - **Item 4.** `capability_pages_read_memory_from_authentication_to_answer`
-     captures whole HTTP requests at 1 and 50 visible models beside as many
-     denied: no SQL warm or while reloading, the changed inventory afterwards,
-     one authority read, one snapshot read and no other query across eight cold
-     pages at either size, and no request at the configured supplier.
-     `gateway_capabilities_read_memory_at_any_size` requires one shared load
-     with identical statements at both sizes.
-     `gateway_capabilities_cold_load_uses_indexes` explains that load beside
-     20,000 rows of another tenant: index reads only, no sort.
-   - **Item 5.** `capability_discovery_publishes_its_typed_contract` and the
-     route inventories check the served document. The gateway guide gained
-     "Find a model for your request".
+     covers policy fallback. `test_fallback_override_replaces_the_policy_but_not_its_limits`
+     moves the same throttled call to the policy's model, then to the
+     override's, then to neither when the override names only an incapable and
+     a denied model.
+   - **Item 4, budget.** Whole HTTP requests are captured at 1 and 50 visible
+     models beside as many denied. Warm: no SQL. Eight cold pages: one
+     authority read, one snapshot read and no other query, or one more shared
+     policy read on a deployment that sells plans. `require_seats` reads
+     nothing where none are sold. No request reaches the supplier.
+   - **Item 4, invalidation.** `callers_racing_an_invalidation_share_one_load`
+     races eight callers with changes heard through the server's own
+     listeners: a changed inventory costs the pages nothing and the background
+     one load; a revoked grant costs the callers one shared read.
+     `a_cold_load_overtaken_by_a_change_is_repeated_once` holds a cold load on
+     a table lock while a change commits: at most that load, its successor and
+     one background reload.
+   - **Item 4, secrets.** `cold_discovery_opens_no_managed_secret` counts a
+     remote key service's decrypts: eight cold pages over a granted and a
+     denied managed credential add none, and the first call adds one each.
+     `gateway_capabilities_leave_managed_secrets_sealed` shows the same with a
+     local key.
+   - **Item 4, plans.** `gateway_capabilities_cold_load_uses_indexes`: beside
+     20,000 rows of another tenant, all three snapshot tables are read by an
+     ordinary `Index Scan`.
+     `the_load_reads_only_its_tenant_through_indexes`: beside 40,000 rows of
+     other tenants in six of its tables, and 2,000 in the revision table, the
+     authority read uses bitmap heap scans fed by an index on those six and an
+     `Index Scan` on the revision. Neither sorts or scans a table in full.
+   - **Item 5.** `capability_discovery_publishes_its_typed_contract` checks the
+     page, the options and every named error code, now including
+     `WYRD_AUTH_400_BAD_TOKEN_FORMAT` and `WYRD_AUTH_402_SUBSCRIPTION_UNPAID`.
+     The unpaid-workspace journey refuses a member's discovery with that 402
+     and still serves an administrator. The gateway guide has "Find a model for
+     your request".
    - **Item 6.** The native and Chat Jev journeys run for `jev-latest` and
-     `jev-1.16.0`, including refused streaming.
-     `test_jev_discovery_lists_only_keyed_questions` covers discovery.
+     `jev-1.16.0`. `test_native_systemone_never_streams` answers a native
+     request, then refuses the same one with `stream` before Jev; Chat streaming
+     is refused too. `test_jev_discovery_lists_only_keyed_questions` covers
+     discovery.
    - **Commands, all exit 0.** `mise run dev:test -- wyrd-spec
-     'test(/^gateway::/)'` (25 passed), `-- wyrd-gateway 'all()'` (122);
-     `wyrd-server-gateway --lib` under Postgres (115); `wyrd-testing --test
-     gateway` `native::` (5) and `discovery::` (1);
-     `mise run test:principals:integration`; `mise run py:setup`;
-     `test_gateway_openai_client.py` with `test_gateway_jev.py` (57), the
-     former again after a type annotation (23); Clippy over the five affected
-     crates with all features and targets; `fmt:check`,
-     `lint:workspace:governance`, `check:deps`, `codegen:check`, `py:lints`,
-     `py:typecheck`, `docs:check`; `git diff --check`. The last code commits
-     changed only `discovery.rs`; its journey, the raw-key journey, Clippy on
-     `wyrd-testing`, `fmt:check` and governance were rerun after them.
-   - **Falsification.** Ignoring the authorization verdict failed the
-     disclosure, filter and size-independence tests. Other tests were not
-     mutated.
-   - **Baseline.** No base run was made. `console_live_route_inventory` failed
-     once because its list of unscoped routes lacked the new one; it now shares
-     the inventory's list.
-   - **Limits.** Suppliers are local mocks. Model limits come from supplier
-     documentation read on 2026-12-31. Jev token limits are reported unknown,
-     and native Anthropic Messages lists no verified combination. Tenant prices
-     show only as `workspace_private`. The guide's Python sample was not run.
+     'test(/^gateway::/)'` (25 passed), `-- wyrd-gateway 'all()'` (122); under
+     Postgres `wyrd-server-gateway --lib` (116), `wyrd-sql --lib` authority
+     tests (2), and `wyrd-testing --test gateway` without Vault (33, of which
+     `native::` 5 and `discovery::` 6) and `test:gateway:vault:inner` (2);
+     `mise run test:principals:integration`; the served contract with the
+     unpaid-workspace journey (32); `mise run py:setup`;
+     `test_gateway_openai_client.py` (23) and `test_gateway_jev.py` (35);
+     Clippy over the six affected crates with all features and targets;
+     `fmt:check`, `lint:workspace:governance` on `f737621c43`, `check:deps`,
+     `codegen:check`, `py:lints`, `py:typecheck`, `docs:check`;
+     `git diff --check`. The tested commit adds only a lint attribute to the
+     gateway test harness over `f6a9166160`; the `wyrd-testing` Clippy, format,
+     governance, gateway and Vault lanes ran again with it, the others on
+     `f6a9166160`.
+   - **Falsification.** Loading discovery's snapshot as a call does failed
+     `cold_discovery_opens_no_managed_secret`. Ignoring the authorization
+     verdict failed the disclosure, filter and size-independence tests before
+     this round. Other tests were not mutated.
+   - **Baseline.** No base run was made and no failure was attributed to the
+     base.
+   - **Limits.** Suppliers, the price catalog, the key service and the billing
+     authority are local mocks. Model limits come from supplier documentation
+     read on 2026-12-31. Jev token limits are reported unknown, and native
+     Anthropic Messages lists no verified combination. The guide's Python
+     sample was not run.
 
 ## Verification
 

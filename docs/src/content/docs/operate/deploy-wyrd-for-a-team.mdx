@@ -1,6 +1,6 @@
 ---
 title: Deploy for a team
-description: Prepare PostgreSQL with one login, migrate it, start the server, and create the first tenant.
+description: Prepare PostgreSQL with one login, migrate it, start the server, create the first tenant, and upgrade.
 pillar: wyrd
 section: Operate
 order: 1
@@ -178,6 +178,30 @@ The root page then shows **Create a workspace**. A visitor proves an email addre
 Email signup, **Find my workspaces**, recovery email and mailed password reset codes need a mail relay ([Email invitations](/operate/add-people/#email-invitations)). Without one, Wyrd sends no mail and the pages say so instead of offering those steps: invitations are copied links, and an administrator finds the user with `wyrd principal list --kind user` and issues a one-time reset code with `wyrd principal user password-reset <principal-id>`.
 
 Give the administrator credential to the first person who will manage the tenant. They save it as `[default].api_key` in their `credentials.toml`, [connect an agent](/get-started/use-with-your-coding-agent/), and grant roles to others; [Identity and access](/understand/identity-and-authorization/) explains the model.
+
+## 6. Upgrade to a new release
+
+Plan for downtime: gateway calls and every other request fail from the moment you close traffic until you restore it. Two releases must not serve one database at the same time. An older server cannot read a provider that only a newer release knows, and one such deployment stops every gateway call in that tenant, not just calls to the new provider.
+
+You can upgrade directly to the new release; you do not need to install an intermediate one.
+
+1. Back up the database, and keep the old `wyrd-server` binary or image.
+2. Close traffic at your load balancer or gateway, so no request reaches a replica.
+3. Stop every old replica with `SIGTERM` and wait for each process to exit. A stopping replica finishes the calls it already accepted.
+4. Check that none is left. Count every replica, including any your orchestrator restarts, and look for remaining database sessions. This must return no rows:
+
+    ```sql
+    SELECT pid, client_addr, application_name FROM pg_stat_activity
+     WHERE datname = 'wyrd' AND backend_type = 'client backend'
+       AND pid <> pg_backend_pid();
+    ```
+
+5. Run `wyrd-server migrate` once with the new release.
+6. Start the new release on every replica, and wait for `200` from each one's `/readyz`.
+7. With traffic still closed, connect to a replica directly and check that administration works: list the gateway deployments, then save one of them again unchanged.
+8. Restore traffic, and add configuration for new providers only now.
+
+To go back to the old release, first delete every deployment and credential that uses a provider the old release does not know, then repeat these steps with the old binary, skipping `migrate`. If the new release changed the database schema, restore the backup from step 1 instead.
 
 ## Next
 

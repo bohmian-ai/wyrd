@@ -90,14 +90,16 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 64] = [
 
 /// `/v1` paths that stay outside the tenant mount, each matching itself and
 /// its sub-paths: OTLP ingest, the GitHub App setup, OAuth callback and
-/// signed webhook, and the provider-compatible gateway ingress.
-const UNSCOPED_V1_PATHS: [&str; 17] = [
+/// signed webhook, gateway capability discovery, and the provider-compatible
+/// gateway ingress.
+const UNSCOPED_V1_PATHS: [&str; 18] = [
     "/v1/traces",
     "/v1/metrics",
     "/v1/logs",
     "/v1/integrations/github/setup",
     "/v1/integrations/github/callback",
     "/v1/integrations/github/webhook",
+    "/v1/gateway/capabilities",
     "/v1/chat/completions",
     "/v1/messages",
     "/v1/systemone",
@@ -111,6 +113,14 @@ const UNSCOPED_V1_PATHS: [&str; 17] = [
     "/v1/files",
 ];
 
+/// Whether `path` is one of [`UNSCOPED_V1_PATHS`] or below one.
+pub(super) fn stays_unscoped(path: &str) -> bool {
+    UNSCOPED_V1_PATHS.iter().any(|kept| {
+        path.strip_prefix(kept)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Move one pre-mount operation to where the tenant mount serves it: a `/v1`
 /// tenant product path gains the `/v1/tenants/{tenantKey}` prefix; every
 /// other path is unchanged.
@@ -119,12 +129,10 @@ const UNSCOPED_V1_PATHS: [&str; 17] = [
 /// Panics when the line is not `METHOD path`.
 pub(super) fn under_tenant_mount(operation: &str) -> String {
     let (method, path) = operation.split_once(' ').expect("METHOD path");
-    let unscoped = UNSCOPED_V1_PATHS.iter().any(|kept| {
-        path.strip_prefix(kept)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
     match path.strip_prefix("/v1/") {
-        Some(resource) if !unscoped => format!("{method} /v1/tenants/{{tenantKey}}/{resource}"),
+        Some(resource) if !stays_unscoped(path) => {
+            format!("{method} /v1/tenants/{{tenantKey}}/{resource}")
+        }
         _ => operation.to_owned(),
     }
 }

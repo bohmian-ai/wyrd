@@ -330,6 +330,38 @@ mod pg_tests {
         assert_eq!(addresses(&rest), ["dep-b/one"], "each page is authorized");
     }
 
+    /// A page holds 50 models unless asked for fewer or up to 100, and
+    /// following its cursor yields every model once, in order.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or a page's size or order differs.
+    #[tokio::test]
+    async fn gateway_capabilities_page_by_fifty_up_to_a_hundred() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let state = test_state(&fixture).await;
+        let models: Vec<String> = (0..120).map(|n| format!("m-{n:03}")).collect();
+        deploy(&state, &admin(tenant), "wide", json!(models)).await;
+        let caller = invoker(tenant, 7, [open_access()]);
+        for (limit, sizes) in [(None, vec![50, 50, 20]), (Some(100), vec![100, 20])] {
+            let (mut seen, mut held, mut cursor) = (Vec::new(), Vec::new(), None);
+            loop {
+                let read = page(&state, &caller, json!({"limit": limit, "cursor": cursor}))
+                    .await
+                    .expect("page");
+                held.push(read.items.len());
+                seen.extend(read.items.into_iter().map(|item| item.address));
+                cursor = read.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(held, sizes);
+            let every: Vec<String> = models.iter().map(|m| format!("wide/{m}")).collect();
+            assert_eq!(seen, every);
+        }
+    }
+
     /// A filter answers one permitted address: a denied, unlisted or unknown
     /// one gets the same empty page, and an open deployment is described only
     /// when asked for exactly. A malformed query or a draining server is

@@ -1207,7 +1207,7 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
 
 /// Proves an API key, even one gateway ingress has already exchanged and
 /// cached, stays refused by authentication at `/mcp`, a `/v1` management
-/// route, and Bifrost, while an access token still passes each.
+/// route, capability discovery, and Bifrost, while an access token still passes each.
 ///
 /// # Panics
 /// Panics when a surface accepts the key or refuses the access token.
@@ -1256,6 +1256,7 @@ async fn gateway_api_keys_remain_rejected_outside_ingress() {
             "/v1/tenants/test-tenant-1/admin/gateway/provider-deployments",
             None,
         ),
+        (reqwest::Method::GET, "/v1/gateway/capabilities", None),
         (
             reqwest::Method::POST,
             "/v1/tenants/test-tenant-1/query",

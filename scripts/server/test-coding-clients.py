@@ -137,7 +137,7 @@ NAME = r"(NULL|\{sa_family=\w+[^{}]*\})"
 MESSAGE = re.compile(rf"msg_name={NAME}, msg_namelen=")
 DESTINATIONS = {
     "connect": re.compile(rf"^connect\(\d+, {NAME}, "),
-    "sendto": re.compile(rf", \d+, [\w|]+, {NAME}, \d+(?:\) += .*)?$"),
+    "sendto": re.compile(rf", \d+, [\w|]+, {NAME}, \d+\) += .+$"),
     "sendmsg": MESSAGE,
     "sendmmsg": MESSAGE,
 }
@@ -148,7 +148,12 @@ BATCH = re.compile(r"^sendmmsg\(\d+, \[.*\], (\d+), [\w|]+\)")
 
 
 def traced_calls(lines: list[str]) -> list[str]:
-    """The system calls of a trace, rejoining each one another thread's output split."""
+    """The system calls of a trace, rejoining each one another thread's output split.
+
+    Raises:
+        AssertionError: when a split call has no matching end, so part of it is
+            missing.
+    """
     calls: list[str] = []
     open_calls: dict[str, str] = {}
     for line in lines:
@@ -156,14 +161,17 @@ def traced_calls(lines: list[str]) -> list[str]:
         event = event.strip()
         if event.startswith(("+++", "---")):
             continue
-        if resumed := re.match(r"<\.\.\. \w+ resumed>(.*)", event):
-            assert pid in open_calls, ("resumed call never started", line)
-            event = open_calls.pop(pid) + resumed[1]
+        if resumed := re.match(r"<\.\.\. (\w+) resumed>(.*)", event):
+            started = open_calls.pop(pid, "")
+            assert started.partition("(")[0] == resumed[1], ("mismatched resumed call", line)
+            event = started + resumed[2]
+        assert pid not in open_calls, ("overlapping traced calls", open_calls, line)
         if event.endswith("<unfinished ...>"):
             open_calls[pid] = event.removesuffix(" <unfinished ...>")
         else:
             calls.append(event)
-    return calls + list(open_calls.values())
+    assert not open_calls, ("unresolved traced call", open_calls)
+    return calls
 
 
 def addressed(call: str) -> set[str]:
@@ -173,14 +181,15 @@ def addressed(call: str) -> set[str]:
     traced, and a local or netlink socket leaves no host.
 
     Raises:
-        AssertionError: when any destination is abbreviated, undecoded, of an
-            unexpected family, or missing.
+        AssertionError: when the call is cut short, or any destination is
+            abbreviated, undecoded, of an unexpected family, or missing.
     """
     # The trace redacts every payload to an empty string marked as shortened.
     text = call.replace('""...', '""')
     name = text.partition("(")[0]
     assert name in DESTINATIONS, ("network use the trace cannot attribute", call)
     assert "..." not in text, ("abbreviated trace", call)
+    assert re.search(r"\) += .+$", text), ("truncated call", call)
     batch = BATCH.match(text)
     assert batch or name != "sendmmsg", ("unreadable batch", call)
     found = DESTINATIONS[name].findall(text)
@@ -290,18 +299,45 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
 """
 """One ``sendmmsg`` call whose first datagram goes to Wyrd and whose second does not."""
 
+TRACED_WYRD = '{sa_family=AF_INET, sin_port=htons(7), sin_addr=inet_addr("127.0.0.1")}, 16'
+TRACED_OTHER = '{sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("127.0.0.1")}, 16'
+
 UNREADABLE = [
     "7 sendmmsg(3, [...], 2, 0) = 2",
     "7 sendmmsg(3, [{msg_hdr={msg_name=NULL, msg_namelen=0}, msg_len=1}], 2, 0) = 2",
-    "7 sendmmsg(3, <unfinished ...>",
     "7 sendmsg(3, {msg_name=0x7ffc0, msg_namelen=16}, 0) = 1",
     '7 sendto(3, ""..., 1, 0, {sa_family=AF_INET, sin_port=htons(9), ...}, 16) = 1',
     '7 sendto(3, ""..., 1, 0, {sa_family=AF_UNSPEC, sa_data=""...}, 16) = 1',
     "7 connect(3, 0x7ffc0, 16) = -1 EFAULT (Bad address)",
     "7 io_uring_setup(8, {flags=0}) = 3",
-    "7 ????( <unfinished ...>",
+    "7 ????() = ?",
+    # Calls that never finish, even when the part shown looks harmless.
+    "7 sendmmsg(3,  <unfinished ...>",
+    "7 sendmsg(3, {msg_name=NULL, msg_namelen=0, msg_iov= <unfinished ...>",
+    # Calls cut short.
+    f"7 connect(3, {TRACED_WYRD}",
+    '7 sendto(3, ""..., 1, 0, NULL, 0',
+    "7 sendmsg(3, {msg_name=NULL, msg_namelen=0, msg_iov=",
+    # A second call starting inside the first, which would hide its destination.
+    f"7 connect(3, {TRACED_OTHER} <unfinished ...>\n"
+    f"7 connect(4, {TRACED_WYRD} <unfinished ...>\n"
+    "7 <... connect resumed>) = 0",
+    f"7 connect(3, {TRACED_OTHER} <unfinished ...>\n7 connect(4, {TRACED_WYRD}) = 0\n"
+    "7 <... connect resumed>) = 0",
+    # An end that belongs to another call, or to none.
+    f"7 connect(3, {TRACED_WYRD} <unfinished ...>\n7 <... sendto resumed>) = 0",
+    "7 <... connect resumed>) = 0",
 ]
 """Trace entries that hide a destination, each of which must fail qualification."""
+
+
+def traced_as(entries: str) -> None:
+    """Qualify a client whose trace is a Wyrd connection, ``entries`` and its exit."""
+    with tracer() as trace:
+        trace.pipe.write_text(
+            f"7 connect(3, {TRACED_WYRD}) = 0\n{entries}\n7 +++ exited with 0 +++\n"
+        )
+        reached_only(trace, "http://127.0.0.1:7")
 
 
 def bypass_is_caught() -> None:
@@ -338,13 +374,15 @@ def bypass_is_caught() -> None:
                     print(f"Out-of-proxy {label} is caught:", caught, flush=True)
                 else:
                     raise AssertionError(f"{label} that bypasses the proxy was not caught")
+    # The surrounding trace qualifies, split calls included, so only the entry can fail it.
+    traced_as(f"7 connect(4, {TRACED_WYRD} <unfinished ...>\n7 <... connect resumed>) = 0")
     for entry in UNREADABLE:
         try:
-            [call] = traced_calls([entry])
-            hidden = addressed(call)
+            traced_as(entry)
         except AssertionError:
             continue
-        raise AssertionError(f"accepted an unreadable trace entry as {hidden}: {entry}")
+        raise AssertionError(f"accepted an unreadable trace entry: {entry}")
+    print(f"All {len(UNREADABLE)} unreadable trace entries are refused", flush=True)
 
 
 def binary(name: str, version: str) -> str:

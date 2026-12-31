@@ -6,11 +6,12 @@
 //! What a target makes of them stays in the target's own protocol module,
 //! which names itself through the `adapter` argument of each rejection.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use skald_spec::wire::borrowed::IgnoredObject;
 use skald_spec::wire::openai_chat::{
@@ -257,20 +258,204 @@ pub(crate) fn data_url(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix("data:")?.split_once(";base64,")
 }
 
-/// Checks that the tool calls of `messages` and their results pair up.
+/// The tool history of a Chat body, read apart from its other members so that
+/// one no translated target knows never hides a malformed call.
+#[derive(serde::Deserialize)]
+struct ToolHistory<'a> {
+    /// The conversation, in order.
+    #[serde(borrow)]
+    messages: Vec<ToolMessage<'a>>,
+}
+
+/// The members of one message that take part in the tool history.
+#[derive(serde::Deserialize)]
+struct ToolMessage<'a> {
+    /// Who speaks.
+    #[serde(borrow)]
+    role: Cow<'a, str>,
+    /// The call a tool message answers.
+    #[serde(borrow, default)]
+    tool_call_id: Option<Loose<Cow<'a, str>>>,
+    /// The calls an assistant message makes.
+    #[serde(borrow, default)]
+    tool_calls: Option<Loose<Vec<ToolCall<'a>>>>,
+}
+
+/// A member of the expected shape, or any other JSON, so that its reader can
+/// name the message a malformed one belongs to.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Loose<T> {
+    /// The expected shape.
+    Read(T),
+    /// Any other JSON value.
+    Malformed(IgnoredAny),
+}
+
+/// A tool call of either kind Chat Completions defines.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolCall<'a> {
+    /// A function called with JSON arguments.
+    Function {
+        /// Identifier its result repeats.
+        #[serde(borrow)]
+        id: Cow<'a, str>,
+        /// The function called.
+        #[serde(borrow)]
+        function: CalledFunction<'a>,
+    },
+    /// A custom tool called with free text, which only `OpenAI` represents.
+    Custom {
+        /// Identifier its result repeats.
+        #[serde(borrow)]
+        id: Cow<'a, str>,
+        /// The tool called, required but not read.
+        #[serde(borrow, rename = "custom")]
+        _custom: CalledCustom<'a>,
+    },
+}
+
+/// The function of a [`ToolCall`].
+#[derive(serde::Deserialize)]
+struct CalledFunction<'a> {
+    /// Its name, required but not read.
+    #[serde(borrow, rename = "name")]
+    _name: Cow<'a, str>,
+    /// Its arguments as JSON text.
+    #[serde(borrow)]
+    arguments: Cow<'a, str>,
+}
+
+/// The custom tool of a [`ToolCall`].
+#[derive(serde::Deserialize)]
+struct CalledCustom<'a> {
+    /// Its name, required but not read.
+    #[serde(borrow, rename = "name")]
+    _name: Cow<'a, str>,
+    /// Its free-text input, required but not read.
+    #[serde(borrow, rename = "input")]
+    _input: Cow<'a, str>,
+}
+
+/// One message as [`pairing`] reads it.
+struct Turn<'a> {
+    /// Who speaks.
+    role: &'a str,
+    /// Identifier of the call a tool message answers.
+    answers: Option<&'a str>,
+    /// Identifiers of the calls the message makes.
+    calls: Vec<&'a str>,
+}
+
+impl ToolMessage<'_> {
+    /// This message, at `index` in its conversation, as a [`Turn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedRequest`] naming the message's `tool_calls` for a
+    /// call that is malformed, made by another role than the assistant, or has
+    /// arguments [`replayable`] refuses, and its `tool_call_id` when that is
+    /// not a string.
+    fn turn(&self, index: usize) -> Result<Turn<'_>, UnsupportedRequest> {
+        let field = format!("messages[{index}]");
+        let answers = match &self.tool_call_id {
+            None => None,
+            Some(Loose::Read(id)) => Some(id.as_ref()),
+            Some(Loose::Malformed(_)) => {
+                return Err(UnsupportedRequest::new(
+                    format!("{field}.tool_call_id"),
+                    "must be a string",
+                ));
+            }
+        };
+        let calls = match &self.tool_calls {
+            None => &[],
+            Some(Loose::Read(calls)) if self.role == "assistant" => calls.as_slice(),
+            Some(_) => {
+                return Err(UnsupportedRequest::new(
+                    format!("{field}.tool_calls"),
+                    "must be complete tool calls of an assistant message",
+                ));
+            }
+        };
+        let calls = calls
+            .iter()
+            .map(|call| match call {
+                ToolCall::Function { function, .. } if !replayable(&function.arguments) => {
+                    Err(not_replayable(&field))
+                }
+                ToolCall::Function { id, .. } | ToolCall::Custom { id, .. } => Ok(id.as_ref()),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Turn {
+            role: &self.role,
+            answers,
+            calls,
+        })
+    }
+}
+
+/// Checks the whole tool history of a Chat `body`: every call is well formed,
+/// has replayable arguments, and pairs with its result.
+///
+/// Reads only the tool members, so a request with a member no translated target
+/// knows, or with well-formed custom tool calls, still passes on to a provider
+/// that does know it.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `messages` when they cannot be read as
+/// messages at all, and otherwise what [`ToolMessage::turn`] and [`pairing`]
+/// return.
+pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
+    let history: ToolHistory<'_> = body.view().map_err(|_| {
+        UnsupportedRequest::new(
+            "messages",
+            "must be a list of messages that each have a role",
+        )
+    })?;
+    let turns = history
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| message.turn(index))
+        .collect::<Result<Vec<_>, _>>()?;
+    pairing(turns)
+}
+
+/// Checks that the tool calls of decoded `messages` and their results pair up.
+///
+/// # Errors
+///
+/// Returns what [`pairing`] returns.
+pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
+    pairing(messages.iter().map(|message| {
+        Turn {
+            role: message.role,
+            answers: message.tool_call_id,
+            calls: message
+                .tool_calls
+                .iter()
+                .flatten()
+                .map(|call| call.id)
+                .collect(),
+        }
+    }))
+}
+
+/// Checks that the tool calls of a conversation and their results pair up.
 ///
 /// Every call identifier is unique across the conversation, and each turn's
 /// calls are answered exactly once, in any order, by the tool messages right
-/// after it. Consecutive assistant messages form one turn. This is a property
-/// of the conversation, not of one target, so a plan that translates it
-/// applies the rule before choosing among its candidates.
+/// after it. Consecutive assistant messages form one turn.
 ///
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming the message whose call repeats an
 /// identifier or stays unanswered, or the tool message whose `tool_call_id`
 /// matches no waiting call.
-pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
+fn pairing<'a>(turns: impl IntoIterator<Item = Turn<'a>>) -> Result<(), UnsupportedRequest> {
     let unanswered = |index: usize| {
         UnsupportedRequest::new(
             format!("messages[{index}].tool_calls"),
@@ -281,10 +466,10 @@ pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), Unsu
     let mut waiting = HashSet::new();
     let mut caller = 0;
     let mut previous = "";
-    for (index, message) in messages.iter().enumerate() {
+    for (index, message) in turns.into_iter().enumerate() {
         let same_turn = message.role == "assistant" && previous == "assistant";
         if message.role == "tool" {
-            if !message.tool_call_id.is_some_and(|id| waiting.remove(id)) {
+            if !message.answers.is_some_and(|id| waiting.remove(id)) {
                 return Err(UnsupportedRequest::new(
                     format!("messages[{index}].tool_call_id"),
                     "must match one unanswered tool call of the preceding assistant message",
@@ -293,14 +478,14 @@ pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), Unsu
         } else if !waiting.is_empty() && !same_turn {
             return Err(unanswered(caller));
         }
-        for call in message.tool_calls.iter().flatten() {
-            if !seen.insert(call.id) {
+        for call in message.calls {
+            if !seen.insert(call) {
                 return Err(UnsupportedRequest::new(
                     format!("messages[{index}].tool_calls"),
                     "repeats a tool call id used earlier in the conversation",
                 ));
             }
-            waiting.insert(call.id);
+            waiting.insert(call);
             caller = index;
         }
         previous = message.role;
@@ -410,41 +595,67 @@ impl<'de> Deserialize<'de> for Decodable {
 }
 
 impl<'de> Visitor<'de> for Decodable {
+    /// Proof that the value read; nothing of it is kept.
     type Value = Self;
 
+    /// Names what was expected in a decode error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's write error.
     fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON value")
     }
 
+    /// Any boolean decodes, so this never fails.
     fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// A negative whole number that fits decodes, so this never fails.
     fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// A whole number that fits decodes, so this never fails.
     fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// A finite number decodes, so this never fails; the deserializer already
+    /// refused one past the range of a double.
     fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// Any string decodes, member names included, so this never fails.
     fn visit_str<E>(self, _: &str) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// A null decodes, so this never fails.
     fn visit_unit<E>(self) -> Result<Self, E> {
         Ok(self)
     }
 
+    /// Reads every element in turn, each by these same rules, keeping none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first element that does not decode or nests
+    /// past the deserializer's limit.
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
         while items.next_element::<Self>()?.is_some() {}
         Ok(self)
     }
 
+    /// Reads every member's name and value in turn, each by these same rules,
+    /// keeping none. A repeated name is accepted, as a [`Value`] decode does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first member that does not decode or nests past
+    /// the deserializer's limit.
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Self, A::Error> {
         while members.next_entry::<Self, Self>()?.is_some() {}
         Ok(self)

@@ -220,12 +220,13 @@ impl CallPlan {
     /// Without it Anthropic alone would drop out and the same malformed history
     /// would reach a later candidate. A plan that starts at a native `OpenAI`
     /// candidate is left to that provider's judgement, and one candidate to
-    /// its own check, which applies the same rule. A body that is not a Chat
-    /// request at all is likewise left to the candidates.
+    /// its own check, which applies the same rules. Members outside the tool
+    /// history are left to the candidates, so a request only the native
+    /// provider represents still reaches it.
     ///
     /// # Errors
     ///
-    /// Returns what [`chat::history`] returns.
+    /// Returns what [`chat::tool_history`] returns.
     fn check_history(
         &self,
         ingress: IngressDialect,
@@ -243,7 +244,7 @@ impl CallPlan {
         if !translated {
             return Ok(());
         }
-        chat::view(body).map_or(Ok(()), |view| chat::history(&view.messages))
+        chat::tool_history(body)
     }
 }
 
@@ -617,8 +618,9 @@ mod tests {
             ]}]}),
         );
         let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "3 C"});
-        let retained = |requested: &str, results: &[Value]| {
-            let call = json!({"id": "a", "type": "function", "function": {"name": "w", "arguments": "{}"}});
+        let function = |arguments: &str| json!({"id": "a", "type": "function", "function": {"name": "w", "arguments": arguments}});
+        let valid = function("{}");
+        let retained = |requested: &str, call: &Value, results: &[Value]| {
             let mut messages = vec![
                 json!({"role": "user", "content": "hi"}),
                 json!({"role": "assistant", "content": null, "tool_calls": [call]}),
@@ -633,30 +635,62 @@ mod tests {
             (kept.map_err(|error| error.field), models(&plan))
         };
         let malformed = [
-            (vec![result("z")], "messages[2].tool_call_id"),
-            (vec![result("a"), result("a")], "messages[3].tool_call_id"),
-            (vec![], "messages[1].tool_calls"),
+            (&valid, vec![result("z")], "messages[2].tool_call_id"),
+            (
+                &valid,
+                vec![result("a"), result("a")],
+                "messages[3].tool_call_id",
+            ),
+            (&valid, vec![], "messages[1].tool_calls"),
+            (
+                &function("{\"city\":"),
+                vec![result("a")],
+                "messages[1].tool_calls",
+            ),
+            (
+                &function("{\"n\": 1e400}"),
+                vec![result("a")],
+                "messages[1].tool_calls",
+            ),
+            (
+                &json!({"id": "a", "type": "function"}),
+                vec![result("a")],
+                "messages[1].tool_calls",
+            ),
+            (
+                &valid,
+                vec![json!({"role": "tool", "tool_call_id": 1, "content": "3 C"})],
+                "messages[2].tool_call_id",
+            ),
+            (&valid, vec![json!({"content": "no role"})], "messages"),
         ];
-        for (results, field) in &malformed {
+        for (call, results, field) in &malformed {
             for requested in ["claude/claude-sonnet-4-6", "claude/claude-sonnet-5"] {
                 assert_eq!(
-                    retained(requested, results),
+                    retained(requested, call, results),
                     (Err((*field).to_owned()), Vec::new()),
                     "{requested}"
                 );
             }
             assert_eq!(
-                retained("chat/gpt-4o", results),
+                retained("chat/gpt-4o", call, results),
                 (Ok(()), vec!["chat/gpt-4o".to_owned()])
             );
         }
         assert_eq!(
-            retained("claude/claude-sonnet-4-6", &[result("a")]).1,
+            retained("claude/claude-sonnet-4-6", &valid, &[result("a")]).1,
             ["claude/claude-sonnet-4-6", "chat/gpt-4o"]
         );
         assert_eq!(
-            retained("claude/claude-sonnet-5", &[result("a")]).1,
+            retained("claude/claude-sonnet-5", &valid, &[result("a")]).1,
             ["claude/claude-sonnet-4-6", "chat/gpt-4o"]
+        );
+        let custom =
+            json!({"id": "a", "type": "custom", "custom": {"name": "w", "input": "free text"}});
+        assert_eq!(
+            retained("claude/claude-sonnet-4-6", &custom, &[result("a")]).1,
+            ["chat/gpt-4o"],
+            "a call only the native provider represents still reaches it"
         );
     }
 }

@@ -404,7 +404,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
         assert (row["streaming"], row["outcome"], row["attempt_count"]) == (True, "succeeded", 1)
 
 
-def test_mismatched_tool_history_is_refused_without_dispatch(
+def test_malformed_tool_history_is_refused_without_dispatch(
     tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
@@ -418,14 +418,20 @@ def test_mismatched_tool_history_is_refused_without_dispatch(
     turn = {"role": "assistant", "content": None, "tool_calls": [call]}
     result = {"role": "tool", "tool_call_id": "toolu_oslo", "content": "3 C"}
 
-    for replies, index in (
-        ([{**result, "tool_call_id": "toolu_bergen"}], 2),
-        ([result, result], 3),
+    truncated = {**call, "function": {"name": "weather", "arguments": '{"city":'}}
+    unnamed = {**call, "function": {"arguments": "{}"}}
+
+    for asked, replies, field in (
+        (call, [{**result, "tool_call_id": "toolu_bergen"}], "messages[2].tool_call_id"),
+        (call, [result, result], "messages[3].tool_call_id"),
+        (truncated, [result], "messages[1].tool_calls"),
+        (unnamed, [result], "messages[1].tool_calls"),
     ):
+        broken = {**turn, "tool_calls": [asked]}
         with pytest.raises(openai.BadRequestError) as refused:
-            stream_tools(client, TOOL_MODEL, [*MESSAGES, turn, *replies])
+            stream_tools(client, TOOL_MODEL, [*MESSAGES, broken, *replies])
         assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
-        assert f"messages[{index}].tool_call_id" in refused.value.message
+        assert field in refused.value.message
     assert upstream.deliveries == []
 
     # The same call with a valid history does reach that fallback.
@@ -530,6 +536,9 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
     assert [
         [(attempt["deployment"], attempt["outcome"]) for attempt in row["attempts"]] for row in rows
     ] == [[("anthropic", "failed"), ("openai", "succeeded")]] * tries + [[("openai", "succeeded")]]
+    assert [usage([row]) for row in rows] == [
+        {("input_tokens", "11"), ("output_tokens", "4")},
+    ] * (tries + 1)
 
 
 def limit_calls(server: WyrdTestServer) -> None:

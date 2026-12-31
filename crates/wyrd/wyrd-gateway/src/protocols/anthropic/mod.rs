@@ -627,11 +627,14 @@ pub(crate) fn has_content(event: &Value) -> bool {
 }
 
 /// Usage of a `message_delta` event, or of the message a `message_start`
-/// event carries.
+/// event carries. No other event, such as a `ping`, reports usage, whatever
+/// members it has.
 pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
-    event
-        .get("usage")
-        .or_else(|| event.pointer("/message/usage"))
+    match event.get("type")?.as_str()? {
+        "message_start" => event.pointer("/message/usage"),
+        "message_delta" => event.get("usage"),
+        _ => None,
+    }
 }
 
 /// Whether the `member` of the usage `event` carries is a running count that

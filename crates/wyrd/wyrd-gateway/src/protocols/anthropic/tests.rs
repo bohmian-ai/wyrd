@@ -402,8 +402,9 @@ async fn length_and_refusal_inside_a_call_keep_their_outcome() {
 }
 
 /// `message_start` counts output before it is generated. An answer whose
-/// `message_delta` never replaces that count still finishes for the caller, but
-/// reports no usage to the caller or to accounting.
+/// `message_delta` never replaces that count, or replaces it with counts whose
+/// total overflows, still finishes for the caller, but reports no usage to the
+/// caller or to accounting. Usage on any other event changes nothing.
 #[tokio::test]
 async fn missing_or_malformed_final_usage_stays_unknown() {
     for usage in [
@@ -413,6 +414,7 @@ async fn missing_or_malformed_final_usage_stays_unknown() {
         Some(json!({"output_tokens": null})),
         Some(json!({"output_tokens": "9"})),
         Some(json!({"output_tokens": -1})),
+        Some(json!({"input_tokens": u64::MAX, "output_tokens": 1})),
     ] {
         let mut stop = stop("tool_use");
         let members = stop.as_object_mut().expect("object");
@@ -420,6 +422,7 @@ async fn missing_or_malformed_final_usage_stays_unknown() {
         members.extend(usage.clone().map(|usage| ("usage".to_owned(), usage)));
         let (chunks, relay) = turn(
             &[
+                json!({"type": "ping", "usage": {"input_tokens": 10, "output_tokens": 9}}),
                 call(0, "toolu_a", "weather"),
                 fragment(0, "{}"),
                 end(0),

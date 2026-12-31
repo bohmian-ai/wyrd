@@ -347,6 +347,8 @@ mod tests {
     use serde_json::json;
 
     use super::Wire;
+    use super::usage::counted;
+    use crate::engine::AttemptUsage;
 
     /// Answer deltas, tool calls, and Google parts count as first content;
     /// role-only, usage-only, empty, and lifecycle events do not.
@@ -417,10 +419,10 @@ mod tests {
         }
     }
 
-    /// Provider token counts whose total overflows leave a translated stream
-    /// without a usage chunk instead of reporting a wrapped total.
+    /// Provider token counts whose total overflows are unknown to the caller and
+    /// to accounting alike, instead of a wrapped total or a one-sided count.
     #[test]
-    fn overflowing_provider_counts_have_no_chat_usage() {
+    fn overflowing_provider_counts_are_unknown_everywhere() {
         for (wire, usage) in [
             (
                 Wire::Anthropic,
@@ -432,6 +434,7 @@ mod tests {
             ),
         ] {
             assert!(wire.chat_usage(&usage).is_none(), "{usage}");
+            assert_eq!(counted(wire, &usage), AttemptUsage::default(), "{usage}");
         }
     }
 }

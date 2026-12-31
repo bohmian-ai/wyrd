@@ -713,6 +713,12 @@ pub struct OpenAiChatStreamChoice {
     pub logprobs: Option<OpenAiChatLogprobs>,
 }
 
+/// What one stream chunk adds to its choice's message.
+///
+/// Every member is partial and clients join them across chunks. In particular
+/// `tool_calls` holds [`OpenAiToolCallDelta`] fragments, not the complete
+/// [`OpenAiToolCall`]s a buffered message carries: a call is whole, and its
+/// arguments decode as JSON, only after the choice's finish reason.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OpenAiChatChoiceDelta {

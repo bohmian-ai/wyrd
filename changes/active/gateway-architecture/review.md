@@ -119,3 +119,23 @@ citation matches `routing.rs`. Provider extraction across all six bindings in
 `wyrd-gateway/src/providers/`, static dispatch, routing/HTTP/retry/Vault/prepared
 behavior, hot-path invariants, and line ratchet (`adapter/tests.rs` at 4,963
 <= 4,966) passed.
+
+## TASK-007 · PASS
+
+Codex Astra 6.3 at medium effort applied `wyrd-task-review` to pinned candidate
+`1912fb7e62..c5f527cac4` (repair delta `5d1643b0a9..c5f527cac4`) on branch
+`wyrd/gateway-architecture/TASK-007`, cleanly rebased onto `origin/main`
+(`ab5d68a05c`) with zero conflicts and verified compiling against `TASK-005`.
+
+Both Round 1 blocking findings are closed with zero remaining blockers: the
+execution record accurately documents the unchanged 70/40 PostgreSQL partition,
+eight-test `pg-servers` concurrency cap, and unfiltered gateway family
+execution without overstating fast-run exclusion; and all 20 moved public
+handlers and helpers in `routes/{inference,media,batches}.rs` document
+`# Cancellation` and `# Panics` obligations with all 15 `utoipa` descriptions
+pinned to preserve byte-identical OpenAPI (`gateway_router`,
+`gateway_ingress_router`, and served `/openapi.json`). All 22 resulting Rust
+files fit within 1,387 physical lines (<= 2,500 cap), workspace lint
+inheritance and 110 -> 110 discovery parity hold, and executable logic is
+unchanged. Pre-existing unrelated `wyrd-server-gateway` rustdoc links (V10)
+remain disclosed outside this slice.

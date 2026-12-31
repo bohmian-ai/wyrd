@@ -39,3 +39,19 @@ handler future-size bound, hot-path invariants, and the 2,500-line file
 ratchet (`pg_invocation_tests.rs` at 7,629 <= 7,641) passed. Advisory note on
 `resilience.rs:740` framing detection left non-blocking.
 
+## TASK-002 · PASS
+
+Codex Astra 6.3 at medium effort applied `wyrd-task-review` to pinned candidate
+`cd3919dcba..f35cf39d7a` (repair delta `e527164c5b..f35cf39d7a`) on branch
+`wyrd/gateway-architecture/TASK-002`.
+
+Both Round 1 blocking findings and the Responses fixture advisory are closed
+with zero remaining blockers: exact cumulative delivery counts (1 and 2) in
+`adapter/tests.rs` (4,967 lines, matching base cap), accurate buffered Vertex
+variation guidance in `adapter/mod.rs` and `TASK-002-protocols.md`,
+`Wire::OpenAiResponses` in stream fixtures, and incremental verification
+pinned to `c38cbd78e9` with valid journey reuse from `a4a486e918`. Protocol
+separation, relay isolation, Gemini/Vertex shared conversion, Decisions
+isolation, overflow safety, and hot-path invariants passed.
+
+

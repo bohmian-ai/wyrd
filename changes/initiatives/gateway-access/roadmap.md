@@ -8,21 +8,28 @@ provider keys buy access to the complete agreed catalog. **Managed access
 across that catalog is required for the customer to sign.** BYOK remains
 the standard path for customers with keys.
 
+**Completion requires all P0 and P1 outcomes.** Track both in this roadmap
+through integrated verification. Customer acceptance and P0 delivery are
+milestones within the [initiative](design.md#initiative-completion).
+
 ## P0 managed access and compatibility
 
-**Four specs.** Each can span several implementation tasks and PRs. The
-numbers identify the changes. Before implementing provider expansion or
-managed inference, verify the [module ownership](../../completed/2026/gateway-architecture.md#gateway-source-layout),
-static dispatch, file limits and unchanged caller behavior together on
-the integrated gateway. Specs 2 and 3 can then proceed in parallel.
-Python helpers and supplier qualification remain independent.
+Four P0 changes. Architecture passed integrated verification. Provider
+expansion and managed inference can proceed in parallel. Python helpers
+and supplier qualification remain independent.
 
 | Spec | Outcome and acceptance | Design status |
 |---|---|---|
 | 1. [Gateway architecture](../../completed/2026/gateway-architecture.md) | Establish [one integration pattern for any provider](../../completed/2026/gateway-architecture.md#how-to-add-a-provider). Reuse protocols, isolate differences and support distinct wire formats through the same gateway. Split oversized modules and use direct dispatch while preserving behavior. | **Completed** on `5357662e60` (PRs #356–#361, `SPEC-gateway-architecture` revision 3). |
-| 2. [Gateway provider expansion](design.md#provider-coverage) | Ship Grok, DeepSeek, Mistral and Meta Muse alongside existing providers. Verify [discovery](design.md#p0-provider-capabilities), [streamed tool calls and results](design.md#first-compatibility-journey), [structured outputs, reasoning, stateless Responses and coding clients](design.md#p0-tool-calling-and-client-compatibility). | Scope agreed. Finalize the change design before specification. |
+| 2. [Gateway provider expansion](../../active/gateway-provider-expansion/design/notes.md) | Ship Grok, DeepSeek, Mistral and Meta Muse alongside existing providers. Verify [discovery](design.md#p0-provider-capabilities), [streamed tool calls and results](design.md#first-compatibility-journey), [structured outputs, reasoning, stateless Responses and coding clients](design.md#p0-tool-calling-and-client-compatibility). | [Revision 1](../../active/gateway-provider-expansion/spec.md) is approved. Design and [CLI qualification plan](../../active/gateway-provider-expansion/design/coding-clients.md) finalized. [Experiments](../../active/gateway-provider-expansion/design/experiments.md) confirmed client-side compaction through existing routes. Production compatibility remains open. |
 | 3. [Managed inference and billing](../../active/managed-inference-billing/design/notes.md) | Fund a workspace once. Grant access without provisioning keys at signup. Apply tier fees, scheduled prices, accurate cache charges, separate traffic limits, overage recovery and financial stops. | Finalized. Prove the first purchase, authorized call, debit and recovery on an existing provider. |
 | 4. [Python SDK helpers](design.md#python-client-helpers) | Construct native sync and async OpenAI, Anthropic and Gemini clients from a login or attributed state. Keep dependencies optional and preserve provider options, authentication and renewal. | Scope agreed. Finalize the design independently using existing BYOK deployments. |
+
+**Coding agents are required in P0 change 2.** Check the [pinned clients](../../active/gateway-provider-expansion/design/qualification.md#client-acceptance)
+before freezing scope. Qualify Claude Code through Messages, Codex CLI
+through Responses and Antigravity CLI through Gemini GenerateContent. For each, verify
+a real local tool result in the next turn, cancellation and accounting.
+Include any required count or compaction call in that journey.
 
 **Where the changes meet.** Spec 2 owns built-in identity, supported
 combinations, discovery and normalized usage. Spec 3 supplies the authorized
@@ -41,14 +48,15 @@ in parallel, prioritizing Meta.
 
 ## P1 routing and broader compatibility
 
-These are [follow-on outcomes](design.md#broader-gateway-coverage).
-Decide how to group them into specs later. Move only the operations a
-contracted P0 workflow requires into its acceptance criteria.
+All six [P1 outcomes](design.md#broader-gateway-coverage) are required.
+Plan the remaining coverage after P0, starting with context management
+to reuse coding-client evidence. The order below is recommended. Group
+changes by their acceptance boundaries when each design begins.
 
 | Outcome | First proof | Dependency |
 |---|---|---|
+| Token counting, context management and compaction | Match a native count including tools and continue a compacted conversation without losing references. | Qualify each client operation and any state affinity. |
 | Intelligent load balancing | Shift work between equivalent healthy deployments as load changes, then add cost or latency preferences. Verify recovery and explain the selection. | Capability filters, payer isolation, policy and price checks precede ranking. [Production priority](../../backlog/gateway-deployment-access-priority/spec.md) is a separate admission decision. |
-| Token counting and compaction | Match a native count including tools and continue a compacted conversation without losing references. | Qualify each client operation and any state affinity. |
 | [Provider prompt caching](../../backlog/gateway-prompt-caching/spec.md) | Preserve supported cache controls, isolation and retention. Reconcile hits, misses and writes. | Extend P0 accounting. Keep omitted usage unknown. |
 | Azure OpenAI and Amazon Bedrock | Invoke a permitted regional target and reconcile usage and cost. | Verify identity, location, quota and commercial access per route. |
 | Reranking and moderation | Return ranked input references or per-input moderation results through authorized endpoints. | Define each operation's wire contract, limits and billable units. |

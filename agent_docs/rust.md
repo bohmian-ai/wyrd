@@ -232,13 +232,22 @@ runs it with `-D warnings`.
 
 ## Rustdoc
 
-Every new or materially modified item needs rustdoc regardless of visibility,
+Every new or changed item needs rustdoc regardless of visibility,
 including fields, variants, private helpers, test helpers, and tests. It says
 why the item exists and which workflow it serves, how it works well enough to
-change safely, and which invariants and side effects matter. Fallible
-functions have `# Errors`; possible panics have `# Panics`; async or durable
-operations document cancellation, partial progress, idempotency, and retry.
-Placeholder docs that restate the name are a blocker.
+change safely, and which invariants and side effects matter. Async or durable
+operations document cancellation, partial progress, idempotency and retry.
+
+On production APIs and helpers with material caller obligations, describe
+failure conditions under `# Errors` when fallible and panic conditions under
+`# Panics` when applicable. Include trait implementations, unchecked indexing
+and conditions inherited from callees. Private production helpers document
+non-obvious invariants, including what establishes safe bounds.
+
+Ordinary test assertions, test fixture indexing and test setup helpers need
+neither structured section. Document the scenario or setup guarantee instead.
+Missing or placeholder rustdoc, undocumented material preconditions, broken
+invariants and production panics reachable with valid input block merge.
 
 ## Permanent code only
 

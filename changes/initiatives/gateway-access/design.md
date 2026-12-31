@@ -2,7 +2,16 @@
 
 Status: finalized
 
-[Four P0 specs](roadmap.md#p0-managed-access-and-compatibility) · Research checked 2026-12-30
+[P0 and P1 roadmap](roadmap.md) · Research checked 2026-12-30
+
+## Initiative completion
+
+The gateway access initiative owns all [P0](roadmap.md#p0-managed-access-and-compatibility)
+and [P1](roadmap.md#p1-routing-and-broader-compatibility) outcomes. Priority
+sets delivery order. Keep the initiative open until both groups have
+integrated acceptance evidence. Customer sign-off is a separate milestone.
+When a P0 client needs part of a P1 capability, deliver that part early
+and reuse its evidence. The remaining P1 coverage stays required.
 
 ## Customer acceptance
 
@@ -453,7 +462,7 @@ working independently.
   Keep native stateful routes pinned. Refuse stored continuations and
   provider-hosted tools on routes without the required isolation or semantics.
 - **Coding clients.** Qualify specific releases of Claude Code, Codex CLI and
-  Gemini CLI against documented settings. Require a real inference turn,
+  Antigravity CLI against the [pinned settings](../../active/gateway-provider-expansion/design/qualification.md#client-acceptance). Require a real inference turn,
   local tool execution, follow-up and cancellation. Record the model and
   auxiliary calls each client actually makes. Promote any required count
   or compaction operation from P1 for that journey. If a client requires bare

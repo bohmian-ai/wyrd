@@ -156,9 +156,13 @@ These are not open for discussion in a task or review.
 - No `unwrap()` on IO, parsing, input, or external services; `expect()` only
   for a named invariant. `secrecy::SecretString` for secrets. `tracing` with
   structured fields.
-- Every new or changed Rust item has rustdoc: intent, workflow role,
-  invariants, `# Errors` on fallible items, `# Panics` when it can panic.
-  Missing rustdoc blocks merge.
+- Document each new or changed Rust item's intent, workflow and invariants.
+  Production APIs and helpers with material caller obligations require
+  `# Errors` when fallible and `# Panics` when they can panic. Document
+  non-obvious invariants on private production helpers. Ordinary test
+  assertions, fixture indexing and test setup helpers need no such sections.
+  Missing required rustdoc, undocumented material preconditions, broken
+  invariants and production panics reachable with valid input block merge.
 - Never hand-edit generated artifacts; change the generator and run
   `codegen:check`. JSON Schemas are derived at runtime, never committed.
   Python `.pyi` stubs are authored, not generated.
@@ -242,6 +246,22 @@ can span many tasks and PRs. Skills live in `.agents/skills`
 | `$wyrd-task-review` | review one slice independently and report findings to the caller |
 | `$wyrd-change-review` | verify the merged change on `main` and run `$wyrd-complete` on PASS |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
+
+- **Plan** compact outcome charters (usually 60–80 lines, no hard ceiling).
+  Name the owner, dependencies, approved decisions, exclusions, file and
+  Clippy caps and verification lanes. Tie invariants and failures to real
+  triggers and observable results. Omit predicted lines, private helper
+  designs and fixture allowlists. Justify fixture changes and preserve the
+  trigger, resource pressure, expected behavior and assertion strength.
+- **Implement** using valid evidence at the same pinned base. Probe early
+  only for existing defects or unstable SQL logic tests. Otherwise run the
+  candidate first and compare failures against the base. Record the baseline
+  disposition before handoff. Parity requires identical failing cases and
+  diagnostics under equivalent conditions. Audit changed production
+  [rustdoc](agent_docs/rust.md#rustdoc), including trait implementations,
+  unchecked indexing and inherited panic conditions.
+- **Review** documentation findings together on the first pass. Verify
+  documentation-only repairs incrementally and reuse valid behavioral proof.
 
 Use trunk-based development. Default to one short-lived branch and PR to
 `main` per safe slice. Keep `main` buildable and safe to deploy. Obtain independent

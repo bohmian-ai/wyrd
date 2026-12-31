@@ -18,7 +18,10 @@ readonly compose_project="${WYRD_TEST_POSTGRES_PROJECT:-$(printf 'wyrd-test-%s-%
 readonly admin_password="${WYRD_TEST_POSTGRES_ADMIN_PASSWORD:-wyrd_test_admin_pw}"
 readonly tenant_password="${WYRD_TEST_POSTGRES_TENANT_PASSWORD:-wyrd_tenant_pw}"
 readonly platform_password="${WYRD_TEST_POSTGRES_PLATFORM_PASSWORD:-wyrd_platform_pw}"
-readonly compose=(docker compose --project-name "$compose_project" --file "$compose_file")
+# Docker's CLI binds a plugin socket under TMPDIR and crashes when that path is
+# longer than a Unix socket's, as a benchmark case's own TMPDIR is. The caller's
+# command keeps its TMPDIR.
+readonly compose=(env TMPDIR=/tmp docker compose --project-name "$compose_project" --file "$compose_file")
 
 cleanup() {
   local status=$?

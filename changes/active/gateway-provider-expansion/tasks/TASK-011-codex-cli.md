@@ -45,9 +45,11 @@ No hosted search, model alias, proxy compaction trigger or client patch.
    return in reverse order and each reaches its own call. The supplier refuses
    a dropped namespace, a swapped one and an unknown call ID. Malformed
    namespaces, hosted search inside or beside one, and nested namespaces get
-   HTTP 400 with no dispatch. A Skald Agent reads a namespaced call as
-   `crm.lookup`, so it never runs an ordinary tool of the same bare name. The
-   docs say Codex was never made to run a namespaced tool.
+   HTTP 400 with no dispatch. A Skald Agent keeps namespace and name apart up
+   to dispatch and refuses every namespaced call:
+   `namespaced_call_never_runs_an_ordinary_tool` attaches ordinary tools named
+   `crm.lookup` and `lookup`, and neither runs. The docs say Codex was never
+   made to run a namespaced tool.
 3. Complete the common session through Responses, including the actual
    tool result and client-initiated summary after the configured threshold,
    ordinary continuation and direct cancellation. Check replayed history
@@ -73,45 +75,57 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 ## Execution record
 
-Code at cb2a0c315f on base 09caa89e43. All results below exit 0.
+Code at 0b3819d24d, merged with `main` at f737621c43. All results exit 0.
 
-- `test:gateway:coding-clients codex`, and `claude` again because both now
-  share one session and cancellation harness
-- `test_gateway_openai_client.py` under repository Postgres, 18/18
+- `test:principals:integration`, the whole aggregate, 184 tests on 0b3819d24d,
+  including `pg_openapi_contract` 30
+- `test:gateway:coding-clients` for `codex`, `claude` and `antigravity`, which
+  share one lane, on the content of 0b3819d24d
+- `test_gateway_openai_client.py` under repository Postgres, 26 tests holding
+  both the TASK-001 and the TASK-011 cases
 - `dev:test` over all of `wyrd-skald-spec` 120, `wyrd-skald-providers` 70,
-  `wyrd-gateway` 101 and `wyrd-skald-agent` 20, plus the Agent's Responses
-  and compaction integration cases 19
-- Python Prompt projection tests 136, `py:lints`, `py:typecheck`
-- `wyrd-spec` gateway contract tests with the `server` feature, and
-  `pg_openapi_contract` 30 under repository Postgres
-- Clippy with warnings denied on the affected crates and targets, `fmt:check`,
-  `lint:workspace:governance`, `check:deps`, `codegen:check`, `docs:check`,
-  `git diff --check`
+  `wyrd-skald-agent` 20, `wyrd-gateway` 119 and `wyrd-spec` 848, the
+  `wyrd-skald-agent` integration target 146, `vala-verify-agent` 58, and the
+  `wyrd-spec` gateway contract tests with the `server` feature 2
+- `py:test:unit` 730, `py:lints`, `py:typecheck`
+- `lint:wyrd-sdk-python`, and Clippy with warnings denied on the affected
+  crates and the `server_verification` target
+- `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
+  `docs:check`, `git diff --check`
+
+Results not marked otherwise ran on 63f8b5a6da. The only later code change is
+the version check in `scripts/server/test-coding-clients.py`.
 
 Baseline: no base run. The final candidate has no failure to compare. The
-design experiment records the base refusing each namespace. Failures while
-working were in new proof or its setup:
+design experiment records the base refusing each namespace.
 
-- Codex reached github.com, api.github.com, chatgpt.com and ab.chatgpt.com.
-  The lane now sets, and the docs publish, `features.plugins = false` and
-  `analytics.enabled = false`.
-- One journey attempt stopped before any test because Docker did not publish
-  the Mailpit port while two stacks started together. It passed alone.
+Round 1 repairs:
+
+- A namespaced call read as `crm.lookup` could run an ordinary tool of that
+  name. `ToolCallView` and the Agent now carry the namespace separately. The
+  regression test fails when dispatch compares the joined name.
+- The Responses Python views moved to `sdks/wyrd-sdk-python/src/prompt/`. The
+  Python API and stubs are unchanged. Registration attaches
+  `openai_responses()` to the two classes that stay in `skald-prompt`.
+- Responses items, function calls, tools and every moved view have rustdoc.
 
 Corrections beyond the named owners, each needed by this contract:
 
+- Codex reaches github.com, api.github.com, chatgpt.com and ab.chatgpt.com by
+  default. The lane sets, and the docs publish, `features.plugins = false` and
+  `analytics.enabled = false`.
 - The served OpenAPI dropped `type` beside a `$ref`, which would have hidden
   the shared function declaration's discriminator. Fixed in the converter.
-- Edited Rust files opt in to the Clippy size lints, so accounting and
-  compaction functions were split with unchanged totals and text.
+- Edited Rust files opt in to the Clippy size lints, so accounting, compaction
+  and the Agent run loop were split. The run loop's tool execution is now
+  `loop_runtime/tool_dispatch.rs`. Behavior is unchanged except for refusing
+  namespaced calls.
 - `pg_hosted_compaction.rs` was already over the line cap. Its two response
   builders now share an envelope, so the new field does not grow it.
-
-The coding-client, journey, OpenAPI and `wyrd-gateway` runs are on the final
-code. The other Skald, Python unit and docs results precede only the OpenAPI
-converter fix, a comment rewrap and a lane print, which they do not exercise.
+- The lane's version check compares everything a CLI prints up to its version,
+  because Codex prints `codex-cli 0.180.0`.
 
 Limits: the supplier is controlled, never live OpenAI. Only headless
 `codex exec` is proven, and only on Linux with strace. Namespaces hold
-functions alone; custom tools inside one are refused. The rest of
-`test:principals:integration` was not run: no other suite in it reads OpenAPI.
+functions alone; custom tools inside one are refused. No Python path yields a
+`ProviderResponse`, so its re-attached accessor is checked only for presence.

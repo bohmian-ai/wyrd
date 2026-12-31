@@ -1,4 +1,12 @@
-//! Operation inventories on either side of the tenant mount.
+//! Operation inventories on either side of the tenant mount, and the contract
+//! of the capability read mounted outside it.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use wyrd_testing::WyrdTestServer;
+
+use super::{PROBLEM_MEDIA_TYPE, served_document};
 
 /// Every `METHOD path` operation the server served before tenant product
 /// routes moved under `/v1/tenants/{tenantKey}`, captured from the served
@@ -8,12 +16,12 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 
 /// Every operation added since the tenant mount, as it is served: tenant
 /// discovery and permissions, cancelling a platform re-authentication,
-/// workspace reservation, the Home, Gateway usage, Observe, usage summary and
+/// workspace reservation, Gateway capability discovery, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, the stored-object listing, Bifrost bulk load,
 /// Experiment console reads, notification destinations with their test send,
 /// references and delivery history, and workspace deletion with its undo,
 /// operator holds and the erasure an operator approves after review.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 64] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
@@ -24,6 +32,7 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
     "DELETE /platform/tenants/{tenant_id}/holds/{hold_id}",
     "PUT /platform/tenants/{tenant_id}/holds/{hold_id}",
     "GET /v1/access/permissions",
+    "GET /v1/gateway/capabilities",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
@@ -118,4 +127,45 @@ pub(super) fn under_tenant_mount(operation: &str) -> String {
         Some(resource) if !unscoped => format!("{method} /v1/tenants/{{tenantKey}}/{resource}"),
         _ => operation.to_owned(),
     }
+}
+
+/// Capability discovery, mounted outside the tenant prefix, publishes its
+/// typed page, its bounded query options and its problem+json refusals.
+///
+/// # Panics
+/// Panics when the test server fails or the operation's contract differs.
+#[tokio::test]
+async fn capability_discovery_publishes_its_typed_contract() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let operation = &document["paths"]["/v1/gateway/capabilities"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/GatewayCapabilitiesPage"
+    );
+    for status in ["400", "401", "503", "default"] {
+        assert_eq!(
+            operation["responses"][status]["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
+            "#/components/schemas/WyrdProblem",
+            "{status} is published as problem+json"
+        );
+    }
+    let options: BTreeMap<&str, &Value> = operation["parameters"]
+        .as_array()
+        .expect("query options")
+        .iter()
+        .filter_map(|option| Some((option["name"].as_str()?, option)))
+        .collect();
+    let names: Vec<&str> = options.keys().copied().collect();
+    assert_eq!(names, ["cursor", "limit", "model"]);
+    assert!(options.values().all(|option| option["required"] != true));
+    let limit = &options["limit"]["schema"];
+    assert_eq!(
+        (&limit["minimum"], &limit["maximum"]),
+        (&json!(1), &json!(100))
+    );
+
+    server.shutdown().await.expect("server shuts down");
 }

@@ -1,7 +1,7 @@
 ---
 id: TASK-011
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-008, REQ-009, REQ-010]
@@ -27,14 +27,36 @@ No hosted search, model alias, proxy compaction trigger or client patch.
    definitions, names and schemas intact at the receiver alongside ordinary
    functions. Check safe accounting of namespace contents and typed SDK
    projections. Retain the qualified model metadata warning if unresolved.
+   *Evidence:* the lane compares every body Codex sent with the body the
+   supplier received: identical apart from the model ID, holding only
+   functions and the three namespaces, whose eight members keep their names
+   and object schemas. Wyrd refuses hosted search, so its absence is the
+   client's. The lane prints Codex's metadata warning and the docs publish it.
+   Accounting reads namespaces in place (`openai_responses_accounts_for_namespace_contents`).
+   Catalog pricing treated any namespace as hosted search and left the call
+   unpriced; `only_namespaces_of_functions_are_free_of_hosted_surcharges`
+   pins the correction. A Prompt round trip pins the Python projections.
 2. Exercise a namespaced function and matching result through native
    Responses separately from ordinary exec_command. Detect crossed namespace
    or call identity. Reject malformed shapes without flattening or granting
    new hosted capabilities. Withhold unsupported execution claims.
+   *Evidence:* `test_namespaced_function_result_reaches_its_own_call` has the
+   official SDK answer an ordinary `lookup` and a `crm` `lookup`. Results
+   return in reverse order and each reaches its own call. The supplier refuses
+   a dropped namespace, a swapped one and an unknown call ID. Malformed
+   namespaces, hosted search inside or beside one, and nested namespaces get
+   HTTP 400 with no dispatch. A Skald Agent reads a namespaced call as
+   `crm.lookup`, so it never runs an ordinary tool of the same bare name. The
+   docs say Codex was never made to run a namespaced tool.
 3. Complete the common session through Responses, including the actual
    tool result and client-initiated summary after the configured threshold,
    ordinary continuation and direct cancellation. Check replayed history
    without relying on provider-side state or an optional metadata lookup.
+   *Evidence:* exactly four supplier requests: read, client summary, copy and
+   answer. Each has `store: false`, no previous response and one recorded row
+   with exact usage and cost. The interrupted client exits 1, after which the
+   lane observes upstream EOF, one request, one `cancelled` row, one staged
+   record and released concurrency. strace shows no other destination.
 
 ## Verification
 
@@ -48,3 +70,48 @@ The [experiment](../design/experiments.md#codex-cli-01800) exercised only
 ordinary function execution despite carrying namespaces.
 
 Apply shared file and Clippy caps, open baseline and evidence rules.
+
+## Execution record
+
+Code at cb2a0c315f on base 09caa89e43. All results below exit 0.
+
+- `test:gateway:coding-clients codex`, and `claude` again because both now
+  share one session and cancellation harness
+- `test_gateway_openai_client.py` under repository Postgres, 18/18
+- `dev:test` over all of `wyrd-skald-spec` 120, `wyrd-skald-providers` 70,
+  `wyrd-gateway` 101 and `wyrd-skald-agent` 20, plus the Agent's Responses
+  and compaction integration cases 19
+- Python Prompt projection tests 136, `py:lints`, `py:typecheck`
+- `wyrd-spec` gateway contract tests with the `server` feature, and
+  `pg_openapi_contract` 30 under repository Postgres
+- Clippy with warnings denied on the affected crates and targets, `fmt:check`,
+  `lint:workspace:governance`, `check:deps`, `codegen:check`, `docs:check`,
+  `git diff --check`
+
+Baseline: no base run. The final candidate has no failure to compare. The
+design experiment records the base refusing each namespace. Failures while
+working were in new proof or its setup:
+
+- Codex reached github.com, api.github.com, chatgpt.com and ab.chatgpt.com.
+  The lane now sets, and the docs publish, `features.plugins = false` and
+  `analytics.enabled = false`.
+- One journey attempt stopped before any test because Docker did not publish
+  the Mailpit port while two stacks started together. It passed alone.
+
+Corrections beyond the named owners, each needed by this contract:
+
+- The served OpenAPI dropped `type` beside a `$ref`, which would have hidden
+  the shared function declaration's discriminator. Fixed in the converter.
+- Edited Rust files opt in to the Clippy size lints, so accounting and
+  compaction functions were split with unchanged totals and text.
+- `pg_hosted_compaction.rs` was already over the line cap. Its two response
+  builders now share an envelope, so the new field does not grow it.
+
+The coding-client, journey, OpenAPI and `wyrd-gateway` runs are on the final
+code. The other Skald, Python unit and docs results precede only the OpenAPI
+converter fix, a comment rewrap and a lane print, which they do not exercise.
+
+Limits: the supplier is controlled, never live OpenAI. Only headless
+`codex exec` is proven, and only on Linux with strace. Namespaces hold
+functions alone; custom tools inside one are refused. The rest of
+`test:principals:integration` was not run: no other suite in it reads OpenAPI.

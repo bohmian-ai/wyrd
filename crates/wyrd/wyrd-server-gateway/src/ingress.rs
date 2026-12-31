@@ -12,6 +12,8 @@
 //! governed [`GatewayInvocation`], which never forwards caller headers to a
 //! provider.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
@@ -22,7 +24,7 @@ use serde_json::Value;
 use skald_spec::ProviderName;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use wyrd_gateway::{IngressDialect, RequestJson};
+use wyrd_gateway::{AnthropicBetas, IngressDialect, RequestJson};
 use wyrd_spec::auth::DEPLOYMENT_ENVIRONMENT_HEADER;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::native::{
@@ -83,15 +85,25 @@ impl GatewayIngress {
     /// Query parameters the route of `request` accepts; any other parameter,
     /// including a URL-borne token, is refused.
     ///
-    /// Only `GET /v1/batches` paginates with `after` and `limit`, and only
-    /// Gemini selects its response format with `alt`; every other route takes
-    /// no query, so no parameter name can smuggle a token past extraction.
+    /// Only `GET /v1/batches` paginates with `after` and `limit`, only Gemini
+    /// selects its response format with `alt`, and only `POST /v1/messages`
+    /// takes the literal query `beta=true` that Anthropic clients send, so a
+    /// repeated or different `beta` is refused like any other parameter; every
+    /// other route takes no query, so no parameter name can smuggle a token
+    /// past extraction.
     fn query_names(self, request: &Request) -> &'static [&'static str] {
         match self {
             Self::OpenAi
                 if request.method() == Method::GET && request.uri().path() == "/v1/batches" =>
             {
                 &["after", "limit"]
+            }
+            Self::AnthropicMessages
+                if request.method() == Method::POST
+                    && request.uri().path() == "/v1/messages"
+                    && request.uri().query() == Some("beta=true") =>
+            {
+                &["beta"]
             }
             Self::OpenAi | Self::AnthropicMessages => &[],
             Self::GeminiGenerateContent => &["alt"],
@@ -401,6 +413,26 @@ pub(super) fn requested_prompt_provider(
         .transpose()
 }
 
+/// OpenAPI description of the optional `anthropic-beta` request header.
+const MESSAGES_BETA_HEADER_DOC: &str = "Comma-separated beta capabilities, sent on to Anthropic: \
+    `claude-code-20250219`, `interleaved-thinking-2025-05-14`, `context-management-2025-06-27` \
+    (required by a `context_management` member), `thinking-token-count-2026-05-13`, \
+    `effort-2025-11-24`, and `thinking-display-updates-2026-08-18` (required by \
+    `thinking.display` `updates`). Any other value, or a member without its beta, is refused \
+    before dispatch with WYRD_GATEWAY_400_INVALID_REQUEST.";
+
+/// Reads the version and beta capabilities of a Messages `body` from its
+/// request `headers`, as [`AnthropicBetas::requested`] decides them.
+///
+/// # Errors
+/// Returns `GatewayInvalidRequest` naming the unsupported header, or the body
+/// member sent without its beta.
+fn requested_betas(headers: &HeaderMap, body: &RequestJson) -> Result<AnthropicBetas, WyrdError> {
+    let values = |name| headers.get_all(name).iter().map(HeaderValue::as_bytes);
+    AnthropicBetas::requested(values("anthropic-version"), values("anthropic-beta"), body)
+        .map_err(invalid_request)
+}
+
 /// Reads the optional Run, Card, and deployment environment of a call from
 /// its independent `wyrd-run-id`, `wyrd-card-uid`, and
 /// `x-wyrd-deployment-environment` headers.
@@ -477,6 +509,9 @@ pub(super) fn requested_context(
     post,
     path = "/v1/messages",
     params(
+        ("beta" = Option<bool>, Query, description = "Only the literal `beta=true` Anthropic clients send; it selects nothing"),
+        ("anthropic-version" = Option<String>, Header, description = "`2023-06-01`, or absent"),
+        ("anthropic-beta" = Option<String>, Header, description = MESSAGES_BETA_HEADER_DOC),
         ("wyrd-gateway-fallback" = Option<String>, Header, description = FALLBACK_HEADER_DOC),
         ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
         ("wyrd-card-uid" = Option<String>, Header, description = CARD_UID_HEADER_DOC),
@@ -507,11 +542,19 @@ pub(super) fn requested_context(
 /// Anthropic-adapter deployments serve it, so fallback never leaves the
 /// protocol. A body that does not match [`GatewayAnthropicMessagesRequest`]
 /// is refused before dispatch; an accepted body, with every extension member,
-/// reaches the provider as sent apart from its model and
+/// reaches the provider as sent apart from its model, with the approved betas
+/// the caller enabled in a header the gateway writes, and
 /// the answer returns unchanged; `stream: true` relays Anthropic events and a
 /// stream that ends without `message_stop` ends with an `error` event or an
 /// aborted transport. Gateway-originated failures render as the Anthropic
 /// error envelope.
+///
+/// # Cancellation
+/// Dropping this future before it answers cancels the call: no further attempt
+/// starts, but a provider that already received one may complete and bill it,
+/// and the call still settles and records as cancelled. Once a streamed answer
+/// is returned, dropping its body closes the provider stream and settles the
+/// call as cancelled; events already relayed are not recalled.
 #[tracing::instrument(
     name = "gateway.invoke",
     skip_all,
@@ -538,7 +581,7 @@ pub async fn anthropic_messages(
                     .and_then(native_model)?;
                 Ok(GatewayCallRequest {
                     operation: GatewayOperation::ChatCompletions,
-                    ingress: IngressDialect::AnthropicMessages,
+                    ingress: IngressDialect::AnthropicMessages(requested_betas(&headers, &body)?),
                     fallback: requested_fallback(&headers, &model)?,
                     model,
                     stream: body.member("stream").as_deref() == Some(&Value::Bool(true)),

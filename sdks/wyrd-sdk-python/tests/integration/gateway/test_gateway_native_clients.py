@@ -81,10 +81,10 @@ def test_anthropic_client_calls_and_streams_through_the_gateway(
     client = anthropic_client(server, token)
 
     message = client.messages.create(
-        model="anthropic/claude-sonnet-5", max_tokens=16, messages=MESSAGES
+        model="anthropic/claude-sonnet-4-6", max_tokens=16, messages=MESSAGES
     )
     with client.messages.stream(
-        model="anthropic/claude-sonnet-5", max_tokens=16, messages=MESSAGES
+        model="anthropic/claude-sonnet-4-6", max_tokens=16, messages=MESSAGES
     ) as stream:
         streamed = "".join(stream.text_stream)
         final = stream.get_final_message()
@@ -92,10 +92,42 @@ def test_anthropic_client_calls_and_streams_through_the_gateway(
     (block,) = message.content
     assert isinstance(block, TextBlock)
     assert block.text == "hi"
+    assert (message.model, final.model) == ("claude-sonnet-4-6", "claude-sonnet-4-6")
     assert (message.usage.input_tokens, message.usage.output_tokens) == (5, 3)
-    assert (streamed, final.stop_reason, final.usage.output_tokens) == ("hi", "end_turn", 3)
-    assert len(upstream.deliveries) == 2
+    assert (streamed, final.stop_reason) == ("hi", "end_turn")
+    assert (final.usage.input_tokens, final.usage.output_tokens) == (5, 3)
+    assert [
+        (delivery.path, delivery.body["model"], delivery.body["max_tokens"])
+        for delivery in upstream.deliveries
+    ] == [("/v1/messages", "claude-sonnet-4-6", 16)] * 2
     assert_upstream_credentials(upstream, "x-api-key", PROVIDER_KEY, token)
+
+
+def test_anthropic_client_reads_the_supplier_error_unchanged(
+    anthropic_gateway: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = anthropic_gateway
+    client = anthropic_client(server, server.access_token())
+    refusal = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "messages: too long"},
+    }
+    upstream.refusal = (400, refusal)
+
+    with pytest.raises(anthropic.BadRequestError) as buffered:
+        client.messages.create(
+            model="anthropic/claude-sonnet-4-6", max_tokens=16, messages=MESSAGES
+        )
+    with (
+        pytest.raises(anthropic.BadRequestError) as streamed,
+        client.messages.stream(
+            model="anthropic/claude-sonnet-4-6", max_tokens=16, messages=MESSAGES
+        ),
+    ):
+        pass
+
+    assert (buffered.value.body, streamed.value.body) == (refusal, refusal)
+    assert len(upstream.deliveries) == 2
 
 
 def test_anthropic_client_authenticates_with_a_wyrd_api_key(

@@ -1,5 +1,7 @@
 //! `OpenAI` Chat Completions translation to and from Anthropic Messages.
 
+mod betas;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use skald_spec::wire::anthropic_messages::{
@@ -24,6 +26,8 @@ use wyrd_spec::gateway::native::{AnthropicError, AnthropicErrorEnvelope};
 use super::UnsupportedRequest;
 use super::openai::{ChatChunks, chat};
 use super::usage::{TokenCounts, UsageSubsets, typed};
+
+pub use betas::AnthropicBetas;
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "anthropic";

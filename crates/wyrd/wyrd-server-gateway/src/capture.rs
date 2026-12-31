@@ -14,6 +14,10 @@
 //! one: a payload that is not selected, cannot be encoded, or cannot be
 //! persisted leaves both payload columns null while the row is still staged.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
+use std::collections::BTreeSet;
+
 use arrow::array::ArrayRef;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -24,12 +28,14 @@ use wyrd_gateway::{AttemptRecord, FailureClass, IngressDialect, MediaRequest, Up
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::gateway::{
-    GATEWAY_CALL_ATTEMPTS_MAX, GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryV1,
+    CurrencyCode, GATEWAY_CALL_ATTEMPTS_MAX, GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryV1,
     GatewayAttemptFailure, GatewayAttemptKind, GatewayAttemptSpanFieldsV1, GatewayCallAttemptV1,
     GatewayCallId, GatewayCallOutcome, GatewayCallPayloadV1, GatewayCallTimingV1,
-    GatewayCaptureMode, GatewayCapturePolicy, GatewayOperation, GatewayPayloadField, ModelRef,
+    GatewayCaptureMode, GatewayCapturePolicy, GatewayOperation, GatewayPayloadField,
+    GatewayUsageAmount, ModelRef,
 };
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::trace::TraceContext;
@@ -138,21 +144,8 @@ pub struct CallFacts {
 /// Returns [`CaptureDrop::Invalid`] when the row or a span violates its
 /// contract.
 pub fn call_capture_from_facts(facts: CallFacts) -> Result<CallCapture, CaptureDrop> {
-    let selected = |field| selects(&facts.policy, field);
     let mut objects = facts.objects;
-    let payloads = (|| {
-        let request = selected(GatewayPayloadField::Request)
-            .then_some(facts.request)
-            .flatten()
-            .map(|value| redacted_payload(value, &mut objects))
-            .transpose()?;
-        let response = selected(GatewayPayloadField::Response)
-            .then_some(facts.response?)
-            .flatten()
-            .map(|value| redacted_payload(value, &mut objects))
-            .transpose()?;
-        Ok((request, response))
-    })();
+    let payloads = selected_payloads(&facts.policy, facts.request, facts.response, &mut objects);
     let ((request, response), payload_drop) = match payloads {
         Ok(payloads) => (payloads, None),
         Err(drop) => {
@@ -160,25 +153,7 @@ pub fn call_capture_from_facts(facts: CallFacts) -> Result<CallCapture, CaptureD
             ((None, None), Some(drop))
         }
     };
-    let (usage, cost, currency, pricing_versions) = facts
-        .entries
-        .iter()
-        .find_map(|entry| match entry {
-            GatewayAccountingEntryV1::CallAccounted {
-                normalized_usage,
-                cost,
-                currency,
-                pricing_versions,
-                ..
-            } => Some((
-                normalized_usage.clone(),
-                cost.clone(),
-                currency.clone(),
-                pricing_versions.clone(),
-            )),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let (usage, cost, currency, pricing_versions) = call_totals(&facts.entries);
     let spans = facts
         .attempts
         .iter()
@@ -189,38 +164,7 @@ pub fn call_capture_from_facts(facts: CallFacts) -> Result<CallCapture, CaptureD
             )
         })
         .collect::<Vec<_>>();
-    let attempts = facts
-        .attempts
-        .iter()
-        .zip(&spans)
-        .take(GATEWAY_CALL_ATTEMPTS_MAX)
-        .map(|(attempt, (provider, span))| GatewayCallAttemptV1 {
-            ordinal: attempt.ordinal,
-            kind: if attempt.ordinal.get() == 1 {
-                GatewayAttemptKind::Initial
-            } else if attempt.model == facts.requested {
-                GatewayAttemptKind::Retry
-            } else {
-                GatewayAttemptKind::Fallback
-            },
-            deployment: attempt.deployment.clone(),
-            model: attempt.model.clone(),
-            provider: (*provider).to_owned(),
-            outcome: attempt.outcome,
-            error_code: span.error_code.clone(),
-            failure: attempt.failure.map(attempt_failure),
-            started_at: attempt.started_at,
-            duration_ms: (attempt.terminal_at - attempt.started_at)
-                .num_milliseconds()
-                .try_into()
-                .unwrap_or(0),
-            billable: attempt.billable,
-            usage: span.normalized_usage.clone(),
-            cost: span.cost.clone(),
-            currency: span.currency.clone(),
-            pricing_version: span.pricing_version.clone(),
-        })
-        .collect();
+    let attempts = attempt_rows(&facts.attempts, &spans, &facts.requested);
     let payload = GatewayCallPayloadV1 {
         schema_version: 1,
         call_id: facts.call_id,
@@ -278,6 +222,104 @@ pub fn call_capture_from_facts(facts: CallFacts) -> Result<CallCapture, CaptureD
         trace: facts.trace,
         custody: facts.custody,
     })
+}
+
+/// Encodes the `request` and `response` payloads `policy` selects, redacted,
+/// collecting substituted binary content into `objects`.
+///
+/// # Errors
+///
+/// Returns the drop `response` already carries, selected or not, or that of
+/// [`redacted_payload`]; `objects` may then hold content no payload refers to,
+/// which the caller discards.
+fn selected_payloads(
+    policy: &GatewayCapturePolicy,
+    request: Option<Value>,
+    response: Result<Option<Value>, CaptureDrop>,
+    objects: &mut PayloadObjects,
+) -> Result<(Option<ArrayRef>, Option<ArrayRef>), CaptureDrop> {
+    let request = selects(policy, GatewayPayloadField::Request)
+        .then_some(request)
+        .flatten()
+        .map(|value| redacted_payload(value, objects))
+        .transpose()?;
+    let response = selects(policy, GatewayPayloadField::Response)
+        .then_some(response?)
+        .flatten()
+        .map(|value| redacted_payload(value, objects))
+        .transpose()?;
+    Ok((request, response))
+}
+
+/// Usage, cost, currency, and pricing versions of the call entry in `entries`;
+/// all empty when accounting appended none.
+fn call_totals(
+    entries: &[GatewayAccountingEntryV1],
+) -> (
+    Option<Vec<GatewayUsageAmount>>,
+    Option<Decimal>,
+    Option<CurrencyCode>,
+    BTreeSet<String>,
+) {
+    entries
+        .iter()
+        .find_map(|entry| match entry {
+            GatewayAccountingEntryV1::CallAccounted {
+                normalized_usage,
+                cost,
+                currency,
+                pricing_versions,
+                ..
+            } => Some((
+                normalized_usage.clone(),
+                cost.clone(),
+                currency.clone(),
+                pricing_versions.clone(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Row entries of the first [`GATEWAY_CALL_ATTEMPTS_MAX`] `attempts`, each
+/// priced from the provider and span at its own index in `spans`. A later
+/// attempt is a retry when it used the `requested` model, else a fallback.
+fn attempt_rows(
+    attempts: &[AttemptRecord],
+    spans: &[(&'static str, GatewayAttemptSpanFieldsV1)],
+    requested: &ModelRef,
+) -> Vec<GatewayCallAttemptV1> {
+    attempts
+        .iter()
+        .zip(spans)
+        .take(GATEWAY_CALL_ATTEMPTS_MAX)
+        .map(|(attempt, (provider, span))| GatewayCallAttemptV1 {
+            ordinal: attempt.ordinal,
+            kind: if attempt.ordinal.get() == 1 {
+                GatewayAttemptKind::Initial
+            } else if attempt.model == *requested {
+                GatewayAttemptKind::Retry
+            } else {
+                GatewayAttemptKind::Fallback
+            },
+            deployment: attempt.deployment.clone(),
+            model: attempt.model.clone(),
+            provider: (*provider).to_owned(),
+            outcome: attempt.outcome,
+            error_code: span.error_code.clone(),
+            failure: attempt.failure.map(attempt_failure),
+            started_at: attempt.started_at,
+            duration_ms: (attempt.terminal_at - attempt.started_at)
+                .num_milliseconds()
+                .try_into()
+                .unwrap_or(0),
+            billable: attempt.billable,
+            usage: span.normalized_usage.clone(),
+            cost: span.cost.clone(),
+            currency: span.currency.clone(),
+            pricing_version: span.pricing_version.clone(),
+        })
+        .collect()
 }
 
 /// Counts and logs one capture outcome, and records it in `tenant`'s
@@ -508,7 +550,7 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, CaptureDrop> {
 fn ingress_dialect(ingress: IngressDialect, operation: GatewayOperation) -> String {
     match ingress {
         IngressDialect::OpenAi => format!("openai_{}", operation_name(operation)),
-        IngressDialect::AnthropicMessages => "anthropic_messages".to_owned(),
+        IngressDialect::AnthropicMessages(_) => "anthropic_messages".to_owned(),
         IngressDialect::GeminiGenerateContent => "gemini_generate_content".to_owned(),
         IngressDialect::VertexGenerateContent => "vertex_generate_content".to_owned(),
         IngressDialect::Jev => "jev_systemone".to_owned(),

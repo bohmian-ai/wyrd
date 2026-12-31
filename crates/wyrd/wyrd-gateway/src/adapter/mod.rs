@@ -219,7 +219,7 @@ pub(crate) fn check<'a>(
             anthropic::check(&chat::view(body)?)?;
             Ok(Target::Anthropic)
         }
-        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages) => {
+        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages(_)) => {
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Google), IngressDialect::OpenAi) => {
@@ -234,7 +234,8 @@ pub(crate) fn check<'a>(
         (_, dialect) => Err(UnsupportedRequest::new(
             "body",
             format!(
-                "a native {dialect:?} request cannot be sent to the {} adapter",
+                "a native {} request cannot be sent to the {} adapter",
+                dialect.name(),
                 deployment.provider_name()
             ),
         )),

@@ -1,5 +1,7 @@
 //! Anthropic API-key authentication.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -18,11 +20,14 @@ pub struct AnthropicAuth {
 }
 
 impl AnthropicAuth {
+    /// Messages API version sent unless the environment overrides it.
+    pub const VERSION: &'static str = "2023-06-01";
+
     /// Creates Anthropic auth from an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: super::secret(api_key),
-            version: "2023-06-01".to_owned(),
+            version: Self::VERSION.to_owned(),
             betas: None,
             base_url: "https://api.anthropic.com".to_owned(),
         }
@@ -111,5 +116,31 @@ impl fmt::Debug for AnthropicAuth {
             .field("betas", &self.betas)
             .field("base_url", &self.base_url)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The version and betas travel as their own headers beside the sensitive
+    /// key, and no beta header is sent when none is set.
+    #[test]
+    fn headers_carry_version_and_configured_betas() {
+        let auth = AnthropicAuth::new("sk-ant");
+        let headers = auth.headers().expect("headers build");
+        assert_eq!(headers["anthropic-version"], AnthropicAuth::VERSION);
+        assert!(!headers.contains_key("anthropic-beta"));
+
+        let headers = auth
+            .with_betas("effort-2025-11-24,claude-code-20250219")
+            .headers()
+            .expect("headers build");
+        assert_eq!(
+            headers["anthropic-beta"],
+            "effort-2025-11-24,claude-code-20250219"
+        );
+        assert!(headers["x-api-key"].is_sensitive());
+        assert_eq!(headers.len(), 3);
     }
 }

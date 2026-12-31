@@ -39,6 +39,8 @@ class Receiver:
     holds: dict[str, tuple[threading.Event, threading.Event]] = field(default_factory=dict)
     """The ``(arrived, released)`` events of each held answer, by the request fragment that
     holds it."""
+    refusal: tuple[int, dict[str, Any]] | None = None
+    """Status and JSON body answered to every request instead of its mock answer."""
 
     def hold(self, fragment: str) -> threading.Event:
         """Hold the answer to every request carrying ``fragment``; the returned event is set
@@ -135,7 +137,7 @@ ANTHROPIC_MESSAGE = {
     "usage": {"input_tokens": 5, "output_tokens": 3},
 }
 
-ANTHROPIC_EVENTS = [
+ANTHROPIC_EVENTS: list[tuple[str, dict[str, Any]]] = [
     (
         "message_start",
         {
@@ -232,7 +234,8 @@ IMAGE = {
 class Upstream(BaseHTTPRequestHandler):
     """Mock built-in provider API recording each request into ``upstream``.
 
-    Each route answers its fixed greeting or Noul by default. A chat or
+    Each route answers its fixed greeting or Noul by default; an Anthropic
+    greeting names the requested model, as the provider does. A chat or
     Responses request whose structured output names the ``Verdict`` schema
     gets ``VERDICT``, unless it offers ``wyrd_tool``: then it searches and
     cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
@@ -245,7 +248,10 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}
         self.upstream.record(Delivery(self.path, headers, body))
-        if self.path == "/v1/chat/completions" and body.get("stream"):
+        if self.upstream.refusal:
+            status, refusal = self.upstream.refusal
+            self._send("application/json", json.dumps(refusal), status)
+        elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("text/event-stream", _sse([*OPENAI_CHUNKS, "[DONE]"]))
         elif self.path == "/v1/chat/completions" and _verdict(
             body.get("response_format", {}).get("json_schema", {}).get("schema")
@@ -279,8 +285,11 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/images/generations":
             self._send("application/json", json.dumps(IMAGE))
         elif self.path == "/v1/messages" and body.get("stream"):
+            name, start = ANTHROPIC_EVENTS[0]
+            opened = {**start, "message": {**start["message"], "model": body["model"]}}
             frames = [
-                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in ANTHROPIC_EVENTS
+                f"event: {name}\ndata: {json.dumps(data)}\n\n"
+                for name, data in [(name, opened), *ANTHROPIC_EVENTS[1:]]
             ]
             self._send("text/event-stream", "".join(frames))
         elif self.path == "/v1/messages" and _verdict(
@@ -289,7 +298,9 @@ class Upstream(BaseHTTPRequestHandler):
             content = [{"type": "text", "text": json.dumps(VERDICT)}]
             self._send("application/json", json.dumps({**ANTHROPIC_MESSAGE, "content": content}))
         elif self.path == "/v1/messages":
-            self._send("application/json", json.dumps(ANTHROPIC_MESSAGE))
+            self._send(
+                "application/json", json.dumps({**ANTHROPIC_MESSAGE, "model": body["model"]})
+            )
         elif ":streamGenerateContent" in self.path:
             self._send(
                 "text/event-stream",
@@ -314,9 +325,9 @@ class Upstream(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def _send(self, content_type: str, text: str) -> None:
+    def _send(self, content_type: str, text: str, status: int = 200) -> None:
         payload = text.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(payload)))
         self.end_headers()

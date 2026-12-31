@@ -11,6 +11,8 @@
 //! The crate never queries Postgres, never authenticates, and exposes no
 //! listener: it is a Rust API consumed only inside `wyrd-server`.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod adapter;
 mod charges;
 mod credential;
@@ -42,7 +44,7 @@ pub use pricing::{
     GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
     PricingContext,
 };
-pub use protocols::anthropic::anthropic_error_body;
+pub use protocols::anthropic::{AnthropicBetas, anthropic_error_body};
 pub use protocols::google::google_error_body;
 pub use protocols::openai::batch::{BATCH_ENDPOINTS, BatchAction, BatchInput};
 pub use protocols::openai::media::MediaRequest;

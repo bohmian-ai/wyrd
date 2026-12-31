@@ -412,16 +412,41 @@ def bypass_is_caught() -> None:
 
 
 def binary(name: str, version: str) -> str:
-    """Path of the installed CLI ``name``, which must report exactly ``version``."""
+    """Path of the installed CLI ``name``, which must succeed and report ``version`` first."""
     path = shutil.which(name)
     if path is None:
         sys.exit(f"test:gateway:coding-clients requires {name} {version} on PATH")
     found = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60)
-    if version not in found.stdout.split():
+    if found.returncode != 0 or found.stdout.split()[:1] != [version]:
         sys.exit(
-            f"test:gateway:coding-clients requires {name} {version}, found {found.stdout.strip()!r}"
+            f"test:gateway:coding-clients requires {name} {version}, "
+            f"found {found.stdout.strip()!r} with exit code {found.returncode}"
         )
     return path
+
+
+def wrong_version_is_refused() -> None:
+    """Prove ``binary`` accepts only a CLI that succeeds and reports the exact version first."""
+    with tempfile.TemporaryDirectory() as root:
+        cli = Path(root, "cli")
+        for reported, code, accepted in (
+            ("1.6.7", 0, True),
+            ("1.6.7 (Some CLI)", 0, True),
+            ("1.6.7", 1, False),
+            ("agy 1.6.8 previous 1.6.7", 0, False),
+            ("agy 1.6.8 previous 1.6.7", 1, False),
+            ("1.6.8 previous 1.6.7", 0, False),
+            ("", 0, False),
+        ):
+            cli.write_text(f"#!/bin/sh\necho '{reported}'\nexit {code}\n")
+            cli.chmod(0o755)
+            try:
+                binary(str(cli), "1.6.7")
+                found = True
+            except SystemExit:
+                found = False
+            assert found == accepted, (reported, code, found)
+    print("Wrong and failing CLI versions are refused", flush=True)
 
 
 def quota(server: WyrdTestServer, measure: str) -> Decimal:
@@ -1061,39 +1086,42 @@ def antigravity_turns(
 ) -> list[GeminiTurn]:
     """Read ``input.txt``, write its value to ``output.txt`` and answer ``done``.
 
-    The supplier learns the value only from the client. With ``summarize`` the
-    first usage nearly fills the context, so the client must ask for a summary,
-    and the value then reaches the write only through that summary. Without it,
-    every earlier signed part must still be there at the end.
+    The client's read result must hold exactly ``secret`` before the supplier
+    uses it. With ``summarize`` the first usage nearly fills the context, so the
+    client must ask for a summary, and must then carry that whole summary, value
+    included, in one part. Without it, every earlier signed part must still be
+    there at the end.
     """
-    marker = f"summary-{uuid4().hex}"
+    summarized = f"<summary>summary-{uuid4().hex}: input.txt holds {secret}.</summary>"
     read_call = signed_call("read_file", {"Path": str(project / "input.txt")})
     write_calls: list[dict[str, Any]] = []
 
-    def value(text: str) -> str:
-        found = re.search(r"value-[0-9a-f]{32}", text)
-        assert found, ("the value is missing", text)
-        return found[0]
+    def holds_value(body: dict[str, Any]) -> None:
+        output = signed_output(body, read_call)
+        assert secret in output.splitlines(), ("the read did not return the value", output)
+
+    def carries_summary(body: dict[str, Any]) -> None:
+        texts = [part.get("text", "") for content in body["contents"] for part in content["parts"]]
+        assert any(summarized in text for text in texts), ("the summary was not carried", texts)
 
     def read(body: dict[str, Any]) -> dict[str, Any]:
         assert secret not in json.dumps(body), "the prompt already holds the value"
         return read_call
 
     def summary(body: dict[str, Any]) -> dict[str, Any]:
-        held = value(signed_output(body, read_call))
+        holds_value(body)
         request = json.dumps(body["contents"][-1]).lower()
         assert "summary" in request and "do not call any tools" in request, request
-        return {"text": f"<summary>{marker}: input.txt holds {held}.</summary>"}
+        return {"text": summarized}
 
     def write(body: dict[str, Any]) -> dict[str, Any]:
         if summarize:
-            contents = json.dumps(body["contents"])
-            assert marker in contents, "the summary was not carried forward"
-            assert read_call["functionCall"]["id"] not in contents, "nothing was reduced"
-            held = value(contents.partition(marker)[2])
+            carries_summary(body)
+            read_id = read_call["functionCall"]["id"]
+            assert read_id not in json.dumps(body["contents"]), "nothing was reduced"
         else:
-            held = value(signed_output(body, read_call))
-        output = {"Path": str(project / "output.txt"), "Content": held}
+            holds_value(body)
+        output = {"Path": str(project / "output.txt"), "Content": secret}
         write_calls.append(signed_call("write_file", output))
         return write_calls[-1]
 
@@ -1101,9 +1129,9 @@ def antigravity_turns(
         [write_call] = write_calls
         signed_output(body, write_call)
         if summarize:
-            assert marker in json.dumps(body["contents"]), "the summary was dropped"
+            carries_summary(body)
         else:
-            signed_output(body, read_call)
+            holds_value(body)
         assert (project / "output.txt").read_text() == secret
         return {"text": done}
 
@@ -1244,6 +1272,7 @@ if __name__ == "__main__":
     selected = sys.argv[1:]
     if not selected or not set(selected) <= CLIENTS.keys():
         sys.exit(f"usage: {sys.argv[0]} {{{','.join(CLIENTS)}}}...")
+    wrong_version_is_refused()
     bypass_is_caught()
     for name in selected:
         CLIENTS[name]()

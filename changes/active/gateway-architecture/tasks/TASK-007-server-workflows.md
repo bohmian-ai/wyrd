@@ -66,8 +66,8 @@ storage, queries, accounting or deployment behavior.
 
 ## Execution record
 
-Base is `1912fb7e62`; candidate code is `dcd10d2335a5cfd85817175be4b37c38d6648a2e`. Commits after it change only
-this file. Linux x86_64. `PG "<cmd>"` means
+Base is `1912fb7e62`. V1 to V10 ran at `dcd10d2335a5cfd85817175be4b37c38d6648a2e`. The
+round 1 repair below has its own checks. Linux x86_64. `PG "<cmd>"` means
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -c "mise run db:migrate:all:inner && <cmd>"`.
 
 | Id | Command | Result |
@@ -88,6 +88,30 @@ No base test run was needed because the candidate had no failing case.
 **V10 failure.** The links are `ingress.rs:124` and `:126`, `invocation.rs:8` and
 `:1135`, and `snapshots.rs:221`, the same five the TASK-003 record names. This
 change edits none of those files, and every link in the moved files resolves.
+
+### Review repair, round 1
+
+R1 ran on the content committed as, and R2 to R4 ran at,
+`acaa180eb433e8f266a2205a50c4639e415d0d72`. From
+`dcd10d2335` it changes only rustdoc and
+`#[utoipa::path]` descriptions in `routes/inference.rs`, `routes/media.rs` and
+`routes/batches.rs`.
+
+| Id | Command | Result |
+|---|---|---|
+| R1 | The V9 OpenAPI probes, against the same base documents | byte-identical for `gateway_router`, `gateway_ingress_router` and served `/openapi.json`; probes removed |
+| R2 | The V3 and V4 commands | pass, pass |
+| R3 | `mise run fmt:check`; `mise run lint:workspace:governance`; `mise exec -- git diff --check 1912fb7e62 HEAD` | pass; OK (manifests=74, changed_rs=21, ceiling=2500); clean |
+| R4 | The V10 command | fails on the same five links only |
+
+The listed handlers and helpers, plus `form_body`, which spools on Tokio's
+blocking pool, now document `# Cancellation` and `# Panics`. `utoipa` publishes
+every doc paragraph after the first as the operation `description`, so each
+public handler pins its existing text there and the new sections stay in
+rustdoc only.
+
+Reused from `dcd10d2335`, since no executable logic changed: V1, V2, V5,
+`check:deps` in V6, V8 and the V9 route responses.
 
 ### Move integrity
 
@@ -148,9 +172,18 @@ Passed in V1, with unchanged bodies:
 ### Discovery (acceptance 4)
 
 Every case keeps its name and gains only a workflow module. None is missing,
-added or ignored. The database lane filter `test(/pg_[a-z_]*tests::/)` selects
-70 cases on both sides, including both `prepared` cases. The other 40 are the
-same on both sides, so no `pg_*` case enters a fast run.
+added or ignored. The regex `pg_[a-z_]*tests::` matches 70 cases on both sides,
+including both `prepared` cases, and leaves the same other 40.
+
+That regex is part of the `pg-servers` override in `.config/nextest.toml`. It
+only caps those cases at eight at once so they do not exhaust Postgres
+connections. It selects and excludes nothing. `test:wyrd` provisions Postgres
+and runs `scripts/run-family-tests.sh`, which passes this crate no name filter,
+so all 110 cases run there together. No `mise` task, script or workflow has a
+fast run that skips `pg_*` cases by name, on base or candidate, so there is no
+fast-run exclusion to demonstrate. What is verified is the unchanged 70 and 40
+partition. A caller who wants the 40 without Postgres can still select them
+with `not test(/pg_[a-z_]*tests::/)`.
 
 | Base module | Candidate modules |
 |---|---|
@@ -179,10 +212,10 @@ Physical lines, counted with comments, blanks and tests. The largest is 1,387.
 | `pg_invocation_tests/resources.rs` | 757 |
 | `routes.rs` | 62 |
 | `routes/administration.rs` | 1,167 |
-| `routes/batches.rs` | 382 |
+| `routes/batches.rs` | 440 |
 | `routes/body.rs` | 1,366 |
-| `routes/inference.rs` | 295 |
-| `routes/media.rs` | 424 |
+| `routes/inference.rs` | 338 |
+| `routes/media.rs` | 495 |
 | `routes/models.rs` | 55 |
 | `routes/payloads.rs` | 140 |
 

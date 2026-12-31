@@ -92,6 +92,7 @@ def test_anthropic_client_calls_and_streams_through_the_gateway(
     (block,) = message.content
     assert isinstance(block, TextBlock)
     assert block.text == "hi"
+    assert (message.model, final.model) == ("claude-sonnet-4-6", "claude-sonnet-4-6")
     assert (message.usage.input_tokens, message.usage.output_tokens) == (5, 3)
     assert (streamed, final.stop_reason) == ("hi", "end_turn")
     assert (final.usage.input_tokens, final.usage.output_tokens) == (5, 3)

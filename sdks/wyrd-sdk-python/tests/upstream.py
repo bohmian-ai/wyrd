@@ -137,7 +137,7 @@ ANTHROPIC_MESSAGE = {
     "usage": {"input_tokens": 5, "output_tokens": 3},
 }
 
-ANTHROPIC_EVENTS = [
+ANTHROPIC_EVENTS: list[tuple[str, dict[str, Any]]] = [
     (
         "message_start",
         {
@@ -234,7 +234,8 @@ IMAGE = {
 class Upstream(BaseHTTPRequestHandler):
     """Mock built-in provider API recording each request into ``upstream``.
 
-    Each route answers its fixed greeting or Noul by default. A chat or
+    Each route answers its fixed greeting or Noul by default; an Anthropic
+    greeting names the requested model, as the provider does. A chat or
     Responses request whose structured output names the ``Verdict`` schema
     gets ``VERDICT``, unless it offers ``wyrd_tool``: then it searches and
     cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
@@ -284,8 +285,11 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/images/generations":
             self._send("application/json", json.dumps(IMAGE))
         elif self.path == "/v1/messages" and body.get("stream"):
+            name, start = ANTHROPIC_EVENTS[0]
+            opened = {**start, "message": {**start["message"], "model": body["model"]}}
             frames = [
-                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in ANTHROPIC_EVENTS
+                f"event: {name}\ndata: {json.dumps(data)}\n\n"
+                for name, data in [(name, opened), *ANTHROPIC_EVENTS[1:]]
             ]
             self._send("text/event-stream", "".join(frames))
         elif self.path == "/v1/messages" and _verdict(
@@ -294,7 +298,9 @@ class Upstream(BaseHTTPRequestHandler):
             content = [{"type": "text", "text": json.dumps(VERDICT)}]
             self._send("application/json", json.dumps({**ANTHROPIC_MESSAGE, "content": content}))
         elif self.path == "/v1/messages":
-            self._send("application/json", json.dumps(ANTHROPIC_MESSAGE))
+            self._send(
+                "application/json", json.dumps({**ANTHROPIC_MESSAGE, "model": body["model"]})
+            )
         elif ":streamGenerateContent" in self.path:
             self._send(
                 "text/event-stream",

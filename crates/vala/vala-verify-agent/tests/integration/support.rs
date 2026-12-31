@@ -288,6 +288,7 @@ pub(crate) fn routed(tool: &str, arguments: Value) -> OpenAiToolFunctionCall {
     OpenAiToolFunctionCall {
         name: "wyrd_tool".to_owned(),
         arguments: json!({ "tool": tool, "arguments": arguments }).to_string(),
+        parsed_arguments: None,
     }
 }
 
@@ -306,6 +307,8 @@ pub(crate) fn read_call() -> ProviderResponse {
                     id: "call_1".to_owned(),
                     kind: "function".to_owned(),
                     function: routed("fs.read", json!({"path": "/inputs/report.txt"})),
+                    index: None,
+                    extra_content: None,
                 }]),
                 ..Default::default()
             },

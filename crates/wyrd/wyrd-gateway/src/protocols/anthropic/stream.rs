@@ -361,6 +361,7 @@ impl AnthropicStream {
                 name,
                 arguments: Some(text),
             }),
+            extra_content: None,
         };
         let delta = OpenAiChatChoiceDelta {
             tool_calls: Some(vec![call]),

@@ -9,6 +9,8 @@ token, travels upstream, and each call is recorded in ``bifrost.gateway.calls``.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import anthropic
 import pytest
 from anthropic.types import MessageParam, TextBlock
@@ -223,6 +225,72 @@ def test_gemini_client_calls_and_streams_through_the_gateway(
         "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
     ]
     assert_upstream_credentials(upstream, "x-goog-api-key", PROVIDER_KEY, token)
+
+
+GEMINI_35 = "/v1beta/models/gemini-3.5-flash"
+VERTEX_35 = "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-3.5-flash"
+
+
+@pytest.mark.parametrize(
+    ("provider", "path", "header"),
+    [
+        ("gemini", GEMINI_35, ("x-goog-api-key", PROVIDER_KEY)),
+        ("vertex", VERTEX_35, ("authorization", f"Bearer {PROVIDER_KEY}")),
+    ],
+)
+def test_genai_client_reaches_gemini_3_5_flash_on_each_google_channel(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+    provider: Literal["gemini", "vertex"],
+    path: str,
+    header: tuple[str, str],
+) -> None:
+    server, upstream = gateway_server
+    deploy(
+        server,
+        provider,
+        adapter={"vertex": {"project": "acme", "location": "us-central1"}}
+        if provider == "vertex"
+        else None,
+        models=["gemini-3.5-flash"],
+    )
+    Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+    token = server.access_token()
+    client = gemini_client(server, token)
+    model = f"{provider}/gemini-3.5-flash"
+    config = genai_types.GenerateContentConfig(max_output_tokens=16)
+
+    answer = client.models.generate_content(model=model, contents="hi", config=config)
+    chunks = list(client.models.generate_content_stream(model=model, contents="hi", config=config))
+
+    assert answer.text == "hi"
+    assert "".join(chunk.text or "" for chunk in chunks) == "hi"
+    for reported in (answer.usage_metadata, chunks[-1].usage_metadata):
+        assert reported is not None
+        assert (reported.prompt_token_count, reported.candidates_token_count) == (7, 2)
+    assert [delivery.path for delivery in upstream.deliveries] == [
+        f"{path}:generateContent",
+        f"{path}:streamGenerateContent?alt=sse",
+    ]
+    assert [d.body["generationConfig"]["maxOutputTokens"] for d in upstream.deliveries] == [16, 16]
+
+    upstream.refusal = (
+        400,
+        {"error": {"code": 400, "message": "too long", "status": "INVALID_ARGUMENT"}},
+    )
+    with pytest.raises(genai_errors.ClientError) as refused:
+        client.models.generate_content(model=model, contents="hi", config=config)
+    assert (refused.value.code, refused.value.status) == (400, "INVALID_ARGUMENT")
+    assert refused.value.message == "too long"
+    assert_upstream_credentials(upstream, *header, token)
+    rows = calls(
+        server,
+        "ingress_dialect = 'gemini_generate_content' AND outcome = 'succeeded'",
+        "resolved_model, usage, streaming",
+    )
+    assert sorted(row["streaming"] for row in rows) == [False, True]
+    for row in rows:
+        assert row["resolved_model"] == {"deployment": provider, "model": "gemini-3.5-flash"}
+        assert usage([row]) == {("input_tokens", "7"), ("output_tokens", "2")}
 
 
 def test_gemini_client_authenticates_with_a_wyrd_api_key(

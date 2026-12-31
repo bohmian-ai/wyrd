@@ -14,7 +14,7 @@ use skald_runtime::{Provider, ProviderRegistry};
 use skald_spec::wire::common::TokenUsage;
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiMessageContent, OpenAiToolCall,
-    OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiUsage,
 };
 use skald_spec::wire::openai_responses::{
     OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesResponse,
@@ -650,14 +650,11 @@ async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disab
             message: OpenAiChatMessage {
                 role: "assistant".to_owned(),
                 content: None,
-                tool_calls: Some(vec![OpenAiToolCall {
-                    id: "call_read_1".to_owned(),
-                    kind: "function".to_owned(),
-                    function: OpenAiToolFunctionCall {
-                        name: "wyrd_tool".to_owned(),
-                        arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
-                    },
-                }]),
+                tool_calls: Some(vec![OpenAiToolCall::function(
+                    "call_read_1".to_owned(),
+                    "wyrd_tool".to_owned(),
+                    json!({"tool": "fs.read", "arguments": {}}).to_string(),
+                )]),
                 ..Default::default()
             },
             finish_reason: Some("tool_calls".to_owned()),

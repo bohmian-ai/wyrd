@@ -31,7 +31,7 @@ use skald_runtime::ProviderRegistry;
 use skald_spec::wire::common::TokenUsage;
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiContentPart,
-    OpenAiMessageContent, OpenAiToolCall, OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiMessageContent, OpenAiToolCall, OpenAiUsage,
 };
 use skald_spec::wire::openai_responses::{
     OpenAiFunctionCallOutput, OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesInput,
@@ -414,13 +414,12 @@ fn chat_tool_calls(calls: &[(&str, &str, Value)]) -> ProviderResponse {
                 tool_calls: Some(
                     calls
                         .iter()
-                        .map(|(id, name, args)| OpenAiToolCall {
-                            id: (*id).to_owned(),
-                            kind: "function".to_owned(),
-                            function: OpenAiToolFunctionCall {
-                                name: (*name).to_owned(),
-                                arguments: args.to_string(),
-                            },
+                        .map(|(id, name, args)| {
+                            OpenAiToolCall::function(
+                                (*id).to_owned(),
+                                (*name).to_owned(),
+                                args.to_string(),
+                            )
                         })
                         .collect(),
                 ),

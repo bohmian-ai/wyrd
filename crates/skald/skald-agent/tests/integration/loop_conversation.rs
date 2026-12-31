@@ -10,7 +10,7 @@ use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{Provider, ProviderRegistry};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatRequest, OpenAiChatResponse, OpenAiChatSettings,
-    OpenAiMessageContent, OpenAiTool, OpenAiToolCall, OpenAiToolFunctionCall,
+    OpenAiMessageContent, OpenAiTool, OpenAiToolCall,
 };
 use skald_spec::{Prompt as SpecPrompt, ProviderName, ProviderRequest, ProviderResponse};
 use skald_tool::{AgentTool, ToolError};
@@ -468,15 +468,10 @@ fn openai_tool_call_response(calls: Vec<OpenAiToolCall>) -> ProviderResponse {
     })
 }
 
+/// One OpenAI function tool call `id` to `name` with JSON `args`, for scripted
+/// model answers.
 fn tool_call(id: impl Into<String>, name: impl Into<String>, args: Value) -> OpenAiToolCall {
-    OpenAiToolCall {
-        id: id.into(),
-        kind: "function".to_owned(),
-        function: OpenAiToolFunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    }
+    OpenAiToolCall::function(id, name, args.to_string())
 }
 
 fn openai_tool_name(tool: &OpenAiTool) -> &str {

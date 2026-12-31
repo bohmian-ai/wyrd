@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
     CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayGovernancePolicy,
-    GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef, ProviderAdapter,
+    GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef,
 };
 
 use crate::request::RequestJson;
@@ -396,13 +396,12 @@ impl<'a> PriceBook<'a> {
         context: PricingContext,
     ) -> Option<PricedModel<'a>> {
         PricedModel::select(self.governance, model, admitted_at).or_else(|| {
-            let adapter = &self
+            let deployment = self
                 .deployments
                 .iter()
-                .find(|deployment| deployment.name == model.deployment)?
-                .adapter;
+                .find(|deployment| deployment.name == model.deployment)?;
             self.catalog?
-                .price_for(adapter, model.model.as_str(), admitted_at, context)
+                .price_for(deployment, model.model.as_str(), admitted_at, context)
         })
     }
 }
@@ -631,42 +630,37 @@ impl PriceCatalog {
         self.fetched_at
     }
 
-    /// The catalog price of `model` served by `adapter` at `admitted_at`
-    /// under standard request context, or `None` when the adapter has no
-    /// catalog provider, no entry matches, or the matching entry is
+    /// The catalog price of `model` on `deployment` at `admitted_at`
+    /// under standard request context, or `None` when its provider has no
+    /// catalog prices, no entry matches, or the matching entry is
     /// unsupported.
     ///
-    /// The first matching entry of the adapter's provider applies; of its
+    /// The first matching entry of the catalog provider applies; of its
     /// prices, the last whose start date has passed, as genai-prices
     /// specifies.
     #[must_use]
     pub fn price(
         &self,
-        adapter: &ProviderAdapter,
+        deployment: &PreparedDeployment,
         model: &str,
         admitted_at: DateTime<Utc>,
     ) -> Option<PricedModel<'_>> {
-        self.price_for(adapter, model, admitted_at, PricingContext::default())
+        self.price_for(deployment, model, admitted_at, PricingContext::default())
     }
 
-    /// The catalog price of `model` served by `adapter` at `admitted_at` for
-    /// `context`, or `None` when the adapter has no catalog provider, no entry
+    /// The catalog price of `model` on `deployment` at `admitted_at` for
+    /// `context`, or `None` when its provider has no catalog prices, no entry
     /// matches, the matching entry is unsupported, or `context` triggers an
     /// optional hosted-search surcharge or unresolved price variant.
     #[must_use]
     pub fn price_for(
         &self,
-        adapter: &ProviderAdapter,
+        deployment: &PreparedDeployment,
         model: &str,
         admitted_at: DateTime<Utc>,
         context: PricingContext,
     ) -> Option<PricedModel<'_>> {
-        let provider = match adapter {
-            ProviderAdapter::OpenAi => "openai",
-            ProviderAdapter::Anthropic => "anthropic",
-            ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. } => "google",
-            ProviderAdapter::Jev | ProviderAdapter::OpenAiCompatible { .. } => return None,
-        };
+        let provider = deployment.provider().catalog_id()?;
         let name = model.to_ascii_lowercase();
         let (_, models) = self.providers.iter().find(|(id, _)| id == provider)?;
         let entry = models.iter().find(|entry| entry.matcher.matches(&name))?;
@@ -799,6 +793,12 @@ mod tests {
     /// Parses a governance document.
     fn governance(value: serde_json::Value) -> GatewayGovernancePolicy {
         serde_json::from_value(value).expect("governance decodes")
+    }
+
+    /// An unauthenticated deployment of `adapter`.
+    fn served(adapter: serde_json::Value) -> PreparedDeployment {
+        serde_json::from_value(json!({"name": "dep", "adapter": adapter, "auth": "none"}))
+            .expect("deployment decodes")
     }
 
     /// Builds usage amounts from `(dimension, unit, quantity)`.
@@ -1001,7 +1001,7 @@ mod tests {
         let now = at("2026-11-25T00:00:00Z");
 
         let gpt = catalog
-            .price(&ProviderAdapter::OpenAi, "GPT-4o", now)
+            .price(&served(json!("openai")), "GPT-4o", now)
             .expect("gpt-4o priced");
         assert_eq!(gpt.version(), "catalog:abc");
         assert!(gpt.is_catalog());
@@ -1015,7 +1015,7 @@ mod tests {
         );
         let before = catalog
             .price(
-                &ProviderAdapter::OpenAi,
+                &served(json!("openai")),
                 "gpt-4o-2024-08-06",
                 at("2025-06-01T00:00:00Z"),
             )
@@ -1030,18 +1030,25 @@ mod tests {
         );
         for unsupported in ["o-timed", "o-requests", "o-regex", "unknown"] {
             assert_eq!(
-                catalog.price(&ProviderAdapter::OpenAi, unsupported, now),
+                catalog.price(&served(json!("openai")), unsupported, now),
                 None
             );
         }
-        assert_eq!(catalog.price(&ProviderAdapter::Jev, "gpt-4o", now), None);
+        assert_eq!(catalog.price(&served(json!("jev")), "gpt-4o", now), None);
         assert_eq!(
-            catalog.price(&ProviderAdapter::Anthropic, "gpt-4o", now),
+            catalog.price(&served(json!("anthropic")), "gpt-4o", now),
             None
         );
 
+        let compatible = json!({"openai_compatible": {"base_url": "https://acme.example/v1"}});
+        assert_eq!(
+            catalog.price(&served(compatible), "gpt-4o", now),
+            None,
+            "a compatible endpoint never inherits an OpenAI price"
+        );
+
         let gemini = catalog
-            .price(&ProviderAdapter::Gemini, "gemini-2.5-pro", now)
+            .price(&served(json!("gemini")), "gemini-2.5-pro", now)
             .expect("gemini priced");
         assert_eq!(
             gemini
@@ -1050,6 +1057,12 @@ mod tests {
                 .to_decimal()
                 .as_str(),
             "0.75"
+        );
+
+        let vertex = json!({"vertex": {"project": "acme", "location": "us-central1"}});
+        assert_eq!(
+            catalog.price(&served(vertex), "gemini-2.5-pro", now),
+            Some(gemini)
         );
 
         let deployments: Vec<PreparedDeployment> = serde_json::from_value(json!([
@@ -1132,7 +1145,7 @@ mod tests {
         assert_eq!(ordinary_ctx, PricingContext::default());
         let priced = catalog
             .price_for(
-                &ProviderAdapter::OpenAi,
+                &served(json!("openai")),
                 "gpt-6-luna",
                 fetched,
                 ordinary_ctx,
@@ -1157,7 +1170,7 @@ mod tests {
         let search_ctx = PricingContext::from_request(false, &search_body);
         assert!(search_ctx.hosted_search_tools);
         assert_eq!(
-            catalog.price_for(&ProviderAdapter::OpenAi, "gpt-6-luna", fetched, search_ctx),
+            catalog.price_for(&served(json!("openai")), "gpt-6-luna", fetched, search_ctx),
             None
         );
 
@@ -1170,7 +1183,7 @@ mod tests {
         assert!(priority_ctx.non_default_variant);
         assert_eq!(
             catalog.price_for(
-                &ProviderAdapter::OpenAi,
+                &served(json!("openai")),
                 "gpt-6-luna",
                 fetched,
                 priority_ctx
@@ -1180,14 +1193,14 @@ mod tests {
         let batch_ctx = PricingContext::from_request(true, &ordinary_body);
         assert!(batch_ctx.non_default_variant);
         assert_eq!(
-            catalog.price_for(&ProviderAdapter::OpenAi, "gpt-6-luna", fetched, batch_ctx),
+            catalog.price_for(&served(json!("openai")), "gpt-6-luna", fetched, batch_ctx),
             None
         );
 
         // Mandatory per-request fee stays rejected even for ordinary requests.
         assert_eq!(
             catalog.price_for(
-                &ProviderAdapter::OpenAi,
+                &served(json!("openai")),
                 "o-requests",
                 fetched,
                 ordinary_ctx
@@ -1197,7 +1210,7 @@ mod tests {
         // Dated regex alias stays conservatively unpriced.
         assert_eq!(
             catalog.price_for(
-                &ProviderAdapter::OpenAi,
+                &served(json!("openai")),
                 "gpt-6-luna-2026-10-01",
                 fetched,
                 ordinary_ctx

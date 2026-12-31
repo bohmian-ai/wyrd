@@ -1,6 +1,6 @@
 {
-  "title": "AI gateway · provider modules",
-  "status": "Proposed structure",
+  "title": "AI gateway · module ownership",
+  "status": "Target design. Gateway architecture revision 3 approved. Remaining ownership changes are pending.",
   "source": "../design.md#provider-architecture",
   "baseline": "../gateway-audit.md",
   "view": "One governed inference attempt, with the server coordinating planning, admission and settlement.",
@@ -11,7 +11,7 @@
   "legend": {
     "white": "Existing",
     "plum": "Extended",
-    "citrus": "New built-in",
+    "citrus": "Future built-in",
     "solid": "Call or response",
     "dashed": "Contract or accounting"
   },
@@ -35,6 +35,9 @@
       "examples": [
         "Chat Completions",
         "Responses"
+      ],
+      "custom": [
+        "OpenAI-compatible"
       ]
     },
     {
@@ -100,10 +103,23 @@
   },
   "invariants": [
     "GatewayEngine calls the concrete HttpProviderDispatch async method directly",
-    "Production routing and provider dispatch use static dispatch with no erased dispatch future",
+    "Static provider selection, routing and execution including scripted dispatch. No erased dispatch future.",
     "One authorized destination per attempt",
     "Feature support varies within each protocol family",
     "Caller-visible output prevents replay",
-    "Evidence recording is asynchronous"
-  ]
+    "Evidence recording is asynchronous",
+    "One capability contract for discovery, validation and routing",
+    "New built-ins require recompilation"
+  ],
+  "layout": "../../../active/gateway-architecture/design/notes.md#gateway-source-layout",
+  "modules": {
+    "providers/": "Endpoint, authentication requirements, pricing identity, restrictions and protocol per operation",
+    "protocols/": "Wire validation, conversion, errors, events and usage",
+    "adapter/": "Typed entry points, direct HTTP dispatch and bounded relay",
+    "snapshot/": "Prepared deployment without attempt secrets",
+    "engine/": "One attempt loop",
+    "routing/": "Eligible targets and fallback",
+    "credential/": "Attempt credential resolution",
+    "pricing/": "Rate selection"
+  }
 }

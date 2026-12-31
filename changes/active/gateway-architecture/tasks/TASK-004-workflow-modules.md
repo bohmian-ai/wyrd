@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-gateway-architecture
 spec_revision: 2
 requirements: [REQ-001, REQ-006, REQ-007, REQ-008]
@@ -9,6 +9,11 @@ depends_on: []
 ---
 
 # Separate route registration and preserve test discovery
+
+**Superseded under revision 3.** Follow the [remaining plan](TASK-005-provider-bindings.md).
+[TASK-006](TASK-006-protocol-owners.md) owns the adapter split and
+[TASK-007](TASK-007-server-workflows.md) owns all three server splits.
+The revision 2 charter below is historical.
 
 Move the [four oversized owners](../../../initiatives/gateway-access/gateway-audit.md#files-to-decompose)
 by [workflow](../design/notes.md#module-boundaries) within their current

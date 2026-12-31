@@ -774,6 +774,12 @@ impl GatewayEngine {
     /// Healthy candidates run first in plan order, then cooling ones in plan
     /// order, so a breaker only reorders attempts and each candidate runs at
     /// most once.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// deadline timer of each attempt and [`HttpProviderDispatch::dispatch`]
+    /// need both.
     async fn walk(&self, input: &CallInput<'_>, timing: &mut ExecutionTiming) -> CallExecution {
         let mut attempts: Vec<AttemptRecord> = Vec::new();
         let mut refusal = None;
@@ -814,7 +820,7 @@ impl GatewayEngine {
                 ordinal,
                 deployment: deployment.name.clone(),
                 model: candidate.model.clone(),
-                provider: provider_name(candidate),
+                provider: candidate.deployment.provider_name(),
                 outcome,
                 failure,
                 billable,
@@ -1032,23 +1038,12 @@ fn attempt_span(ordinal: NonZeroU32, candidate: &PlannedCandidate) -> tracing::S
         "gateway.attempt",
         attempt_ordinal = ordinal.get(),
         deployment = deployment.name.as_str(),
-        gen_ai.provider.name = provider_name(candidate),
+        gen_ai.provider.name = candidate.deployment.provider_name(),
         gen_ai.request.model = candidate.model.model.as_str(),
         outcome = tracing::field::Empty,
         failure_class = tracing::field::Empty,
         error.code = tracing::field::Empty,
     )
-}
-
-/// GenAI provider name of `candidate`'s admitted adapter: its built-in
-/// provider, or `openai_compatible` for a custom OpenAI-compatible endpoint.
-/// Shared by the live attempt span and the retained [`AttemptRecord`], so
-/// both name the adapter rather than the operator-chosen deployment name.
-fn provider_name(candidate: &PlannedCandidate) -> &'static str {
-    match candidate.deployment.adapter.builtin_provider() {
-        Some(provider) => provider,
-        None => "openai_compatible",
-    }
 }
 
 /// Closed snake-case label of `outcome`, shared by spans, metrics, and

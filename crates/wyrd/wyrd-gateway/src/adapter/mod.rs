@@ -15,11 +15,11 @@
 //! Each translated protocol's module owns its checks, request, reply, stream
 //! events, errors and usage, and never reads a peer's; this module checks the
 //! native Embeddings and Decisions bodies that only pass through. A deployment
-//! reaches a protocol through two exhaustive selections: [`check`] picks the
-//! request form from the ingress dialect, operation and adapter, and
-//! [`Wire::of`] picks the answer protocol from the adapter and operation. A
-//! rule only one provider needs belongs at those selections, where the adapter
-//! is still known, and calls a conversion of its own; the shared protocol
+//! reaches a protocol through its provider binding, whose
+//! [`Provider::protocol`](crate::providers::Provider::protocol) picks the
+//! [`Wire`] each operation speaks; [`check`] then picks the request form from
+//! that protocol and the ingress dialect. A rule only one provider needs
+//! belongs in its binding, which this module consults; the shared protocol
 //! module and its other providers stay unchanged. A stream reads its protocol
 //! from [`Wire`] alone, but [`complete`] picks a typed buffered reply's
 //! conversion from the [`ProviderResponse`] variant, so providers sharing that
@@ -60,20 +60,19 @@ use skald_spec::wire::openai_chat::{
 };
 use skald_spec::wire::openai_embeddings::{OpenAiEmbeddingsInputView, OpenAiEmbeddingsRequestView};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::{
-    GatewayCallOutcome, GatewayOperation, GatewayUsageAmount, ProviderAdapter, ProviderDeployment,
-};
+use wyrd_spec::gateway::{GatewayCallOutcome, GatewayOperation, GatewayUsageAmount};
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
 use crate::engine::{AttemptUsage, JsonAnswer};
 use crate::request::RequestJson;
+use crate::snapshot::PreparedDeployment;
 use stream::ChatChunks;
 
 pub use anthropic::anthropic_error_body;
 pub use batch::{BATCH_ENDPOINTS, BatchAction, BatchInput};
 pub use google::google_error_body;
-pub use http::{BuiltinEndpoints, HttpProviderDispatch};
+pub use http::HttpProviderDispatch;
 pub use media::MediaRequest;
 pub use openai::openai_error_body;
 
@@ -132,24 +131,6 @@ pub(crate) enum Wire {
 }
 
 impl Wire {
-    /// Protocol family `adapter` speaks for `operation`.
-    pub(crate) const fn of(adapter: &ProviderAdapter, operation: GatewayOperation) -> Self {
-        match adapter {
-            ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. }
-                if matches!(operation, GatewayOperation::Responses) =>
-            {
-                Self::OpenAiResponses
-            }
-            ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. } => Self::OpenAi,
-            ProviderAdapter::Anthropic => Self::Anthropic,
-            ProviderAdapter::Gemini if matches!(operation, GatewayOperation::Decisions) => {
-                Self::GoogleDecisions
-            }
-            ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. } => Self::Google,
-            ProviderAdapter::Jev => Self::Jev,
-        }
-    }
-
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
     /// ends its stream with, or `None` when it is not the terminator. Jev and
     /// Decisions never stream.
@@ -332,7 +313,7 @@ pub(crate) fn check<'a>(
     operation: GatewayOperation,
     stream: bool,
     body: &'a RequestJson,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     model: &'a ModelId,
     media: Option<&MediaRequest>,
 ) -> Result<Target<'a>, UnsupportedRequest> {
@@ -360,66 +341,52 @@ pub(crate) fn check<'a>(
             "must match the call's streaming mode",
         ));
     }
-    match (ingress, &deployment.adapter) {
-        (
-            IngressDialect::OpenAi,
-            ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. },
-        ) => match operation {
-            GatewayOperation::ChatCompletions
-            | GatewayOperation::Responses
-            | GatewayOperation::Images
-            | GatewayOperation::Audio => Ok(Target::Native(native(body, Some(model))?)),
-            GatewayOperation::Embeddings => {
+    let provider = deployment.provider();
+    let wire = deployment
+        .adapter
+        .serves(operation)
+        .then(|| provider.protocol(operation));
+    match (wire, ingress) {
+        (Some(Wire::OpenAi | Wire::OpenAiResponses), IngressDialect::OpenAi) => {
+            if operation == GatewayOperation::Embeddings {
                 embeddings(body)?;
-                Ok(Target::Native(native(body, Some(model))?))
             }
             // A batch body carries no model; its input file names the model.
-            GatewayOperation::Batches => Ok(Target::Native(native(body, None)?)),
-            GatewayOperation::SystemOne | GatewayOperation::Decisions => {
-                Err(unsupported_operation(operation, &deployment.adapter))
-            }
-        },
-        (IngressDialect::Jev, ProviderAdapter::Jev) if operation == GatewayOperation::SystemOne => {
+            let model = (operation != GatewayOperation::Batches).then_some(model);
+            Ok(Target::Native(native(body, model)?))
+        }
+        (Some(Wire::Jev), IngressDialect::Jev) if operation == GatewayOperation::SystemOne => {
             jev::check(body, model)?;
             Ok(Target::Jev)
         }
-        (IngressDialect::GeminiDecisions, ProviderAdapter::Gemini)
-            if operation == GatewayOperation::Decisions =>
-        {
+        (Some(Wire::Jev), IngressDialect::OpenAi) if chat => {
+            Ok(Target::JevChat(jev::chat_questions(&chat_view(body)?)?))
+        }
+        (Some(Wire::GoogleDecisions), IngressDialect::GeminiDecisions) => {
             decisions(body, model)?;
             Ok(Target::Native(native(body, Some(model))?))
         }
-        (IngressDialect::OpenAi, ProviderAdapter::Jev) if chat => {
-            Ok(Target::JevChat(jev::chat_questions(&chat_view(body)?)?))
-        }
-        (IngressDialect::OpenAi, ProviderAdapter::Anthropic) if chat => {
+        (Some(Wire::Anthropic), IngressDialect::OpenAi) => {
             anthropic::check(&chat_view(body)?)?;
             Ok(Target::Anthropic)
         }
-        (IngressDialect::OpenAi, ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. })
-            if chat =>
-        {
+        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages) => {
+            Ok(Target::Native(native(body, Some(model))?))
+        }
+        (Some(Wire::Google), IngressDialect::OpenAi) => {
             google::check(&chat_view(body)?)?;
             Ok(Target::Google)
         }
-        (IngressDialect::AnthropicMessages, ProviderAdapter::Anthropic) if chat => {
-            Ok(Target::Native(native(body, Some(model))?))
-        }
         (
-            IngressDialect::GeminiGenerateContent,
-            ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. },
-        )
-        | (IngressDialect::VertexGenerateContent, ProviderAdapter::Vertex { .. })
-            if chat =>
-        {
-            Ok(Target::Native(native(body, None)?))
-        }
-        (IngressDialect::OpenAi, _) => Err(unsupported_operation(operation, &deployment.adapter)),
-        (dialect, adapter) => Err(UnsupportedRequest::new(
+            Some(Wire::Google),
+            IngressDialect::GeminiGenerateContent | IngressDialect::VertexGenerateContent,
+        ) if !provider.refuses(ingress) => Ok(Target::Native(native(body, None)?)),
+        (_, IngressDialect::OpenAi) => Err(unsupported_operation(operation, deployment)),
+        (_, dialect) => Err(UnsupportedRequest::new(
             "body",
             format!(
                 "a native {dialect:?} request cannot be sent to the {} adapter",
-                adapter_name(adapter)
+                deployment.provider_name()
             ),
         )),
     }
@@ -442,7 +409,7 @@ pub(crate) fn prepare<'a>(
     operation: GatewayOperation,
     stream: bool,
     body: &'a RequestJson,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     model: &'a ModelId,
     media: Option<&MediaRequest>,
 ) -> Result<Prepared<'a>, UnsupportedRequest> {
@@ -718,21 +685,16 @@ fn encodes_secret(text: &str, secret: &str) -> bool {
         })
 }
 
-/// Name of `adapter` as it appears on the wire.
-pub(crate) fn adapter_name(adapter: &ProviderAdapter) -> &'static str {
-    adapter.builtin_provider().unwrap_or("openai_compatible")
-}
-
-/// Rejection of `operation` on `adapter`.
+/// Rejection of `operation` on `deployment`.
 fn unsupported_operation(
     operation: GatewayOperation,
-    adapter: &ProviderAdapter,
+    deployment: &PreparedDeployment,
 ) -> UnsupportedRequest {
     UnsupportedRequest::new(
         "operation",
         format!(
             "{operation:?} is not supported by the {} adapter",
-            adapter_name(adapter)
+            deployment.provider_name()
         ),
     )
 }

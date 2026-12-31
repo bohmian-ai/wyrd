@@ -18,6 +18,7 @@ mod engine;
 mod health;
 mod managed;
 mod pricing;
+mod providers;
 mod request;
 mod routing;
 #[cfg(any(test, feature = "test-support"))]
@@ -26,9 +27,8 @@ mod snapshot;
 mod vault;
 
 pub use adapter::{
-    BATCH_ENDPOINTS, BatchAction, BatchInput, BuiltinEndpoints, HttpProviderDispatch,
-    IngressDialect, MediaRequest, UnsupportedRequest, anthropic_error_body, google_error_body,
-    openai_error_body,
+    BATCH_ENDPOINTS, BatchAction, BatchInput, HttpProviderDispatch, IngressDialect, MediaRequest,
+    UnsupportedRequest, anthropic_error_body, google_error_body, openai_error_body,
 };
 pub use charges::{CycleCharges, ingress_overage, prorate};
 pub use credential::{CredentialError, CredentialResolver, ProviderSecret};
@@ -44,6 +44,7 @@ pub use pricing::{
     GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
     PricingContext,
 };
+pub use providers::BuiltinEndpoints;
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};
 #[cfg(any(test, feature = "test-support"))]

@@ -13,11 +13,10 @@
 use skald_spec::ProviderName;
 use wyrd_spec::gateway::{
     FallbackScope, GatewayCallId, GatewayFallbackOverride, GatewayOperation, ModelRef,
-    ProviderAdapter,
 };
 use wyrd_spec::ids::ProviderDeploymentName;
 
-use crate::adapter::{IngressDialect, MediaRequest, UnsupportedRequest, adapter_name, check};
+use crate::adapter::{IngressDialect, MediaRequest, UnsupportedRequest, check};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 
@@ -148,17 +147,7 @@ impl CallPlan {
         else {
             return Ok(());
         };
-        let compatible = matches!(
-            (provider, &initial.deployment.adapter),
-            (
-                ProviderName::OpenAi | ProviderName::Custom(_),
-                ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. },
-            ) | (ProviderName::Anthropic, ProviderAdapter::Anthropic)
-                | (ProviderName::Google, ProviderAdapter::Gemini)
-                | (ProviderName::Vertex, ProviderAdapter::Vertex { .. })
-                | (ProviderName::Jev, ProviderAdapter::Jev)
-        );
-        if compatible {
+        if initial.deployment.provider().answers_prompt(provider) {
             Ok(())
         } else {
             Err(UnsupportedRequest::new(
@@ -166,7 +155,7 @@ impl CallPlan {
                 format!(
                     "deployment `{}` uses the {} adapter, which cannot serve a {provider} Prompt",
                     initial.deployment.name,
-                    adapter_name(&initial.deployment.adapter)
+                    initial.deployment.provider_name()
                 ),
             ))
         }

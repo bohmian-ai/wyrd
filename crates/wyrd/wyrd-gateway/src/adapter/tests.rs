@@ -19,16 +19,13 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::ModelId;
 
-use super::{
-    BuiltinEndpoints, HttpProviderDispatch, IngressDialect, MediaRequest, Prepared,
-    UnsupportedRequest,
-};
+use super::{HttpProviderDispatch, IngressDialect, MediaRequest, Prepared, UnsupportedRequest};
 use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
     StreamEnd,
 };
-use crate::{PreparedDeployment, RequestJson};
+use crate::{BuiltinEndpoints, PreparedDeployment, RequestJson};
 use skald_providers::EndpointPolicy;
 
 /// Parsed JSON of a buffered answer body.

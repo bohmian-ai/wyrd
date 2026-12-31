@@ -29,7 +29,8 @@ Do not forward arbitrary headers or change raw key scope.
    Verify the Messages path, unqualified ID and supplier-only auth.
    *Evidence:* `native::anthropic_beta_query_sends_only_approved_options`
    and `test_gateway_native_clients.py` pass, including the unchanged
-   supplier error. OpenAPI names the query and both headers.
+   supplier error and `claude-sonnet-4-6` as the answering model, buffered
+   and streamed. OpenAPI names the query and both headers.
 2. Check the actual version and supported beta/body pairs. Reject
    incompatible options before sending content. A receiver must refuse
    missing required headers. Observe cache markers and read/write usage
@@ -37,7 +38,8 @@ Do not forward arbitrary headers or change raw key scope.
    auth without passing caller credentials. The prototype lost betas.
    *Evidence:* `betas_are_rebuilt_from_the_approved_list` and the native
    journey pin the approved set, refusals and cache usage. The CLI supplier
-   refuses a missing version or beta. The client sends six betas, one more
+   refuses any turn without version 2023-06-01 and exactly all six observed
+   betas, and the lane checks the same version arriving at Wyrd. Six is one more
    than the experiment recorded (`thinking-display-updates-2026-08-18`).
    Unknown betas are refused, so a newer client may need a new entry.
 3. Complete the common session below through Messages using Read and
@@ -52,28 +54,37 @@ Do not forward arbitrary headers or change raw key scope.
    upstream EOF, one request, one `cancelled` row, one staged record and
    released concurrency.
 
-Execution record, code at 459968fb53 on base ac4bfb164c. All commands exit 0:
+Execution record, code at 1d981202b3 on base 95ac55b081. All commands exit 0:
 
-- `test:gateway:coding-clients claude`, which also names a missing or
-  2.1.300 binary and exits 1
+- `test:gateway:coding-clients claude`. A missing CLI, version 2.1.300 or a
+  missing strace each exits 1 and is named.
 - `test:gateway:native:inner` 27/27 and `wyrd-server-gateway --lib` 110/110,
   both under repository Postgres
-- `wyrd-gateway` and `wyrd-skald-providers` `--lib` 164/164
-- `py:test:gateway:native:inner` 9/9, `test:ingress:journey`,
-  `test:principals:integration`
+- `wyrd-gateway` and `wyrd-skald-providers` `--lib` 169/169
+- `py:test:gateway:native:inner` 9/9, plus 22/22 in the two other gateway
+  files that share the Anthropic fixture
+- `test:ingress:journey`, `test:principals:integration`
 - Clippy with warnings denied on the affected crates and gateway test,
-  `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
+  `lint:workspace:governance`, `fmt:check`, `check:deps`, `codegen:check`,
   `py:lints`, `py:typecheck`, `docs:check`, `git diff --check`
 
 Baseline: no base run. The final candidate has no failure to compare. Two
-earlier failures were in new proof: a usage-order assertion, and direct
+early failures were in new proof: a usage-order assertion, and direct
 connections to api.anthropic.com. The lane now sets, and the docs publish,
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and any other destination fails.
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+
+Round 1 repairs:
+
+- Edited Rust files opt in to the Clippy size lints with no suppression.
+  Dispatch, the attempt walk, capture projection and six existing gateway
+  tests were split without changing their assertions.
+- strace follows each client's whole process tree in both runs. The session
+  must connect to the observer alone and the cancellation to Wyrd alone. A
+  helper that ignores the proxy, over IPv4 and IPv6, is shown to fail first.
 
 Limits: the supplier is controlled, never live Anthropic. Only headless
-`--bare --print` is proven. Other destinations are seen through the client's
-proxy settings, so a socket that ignores them would be missed. Settings are
-in the existing gateway page.
+`--bare --print` is proven. The lane needs Linux strace. Settings are in the
+existing gateway page.
 
 ## Common session proof for phase 7
 

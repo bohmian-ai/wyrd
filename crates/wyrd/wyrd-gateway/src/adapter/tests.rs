@@ -841,6 +841,23 @@ async fn refusals_and_untranslatable_answers_fail_explicitly() {
     );
 }
 
+/// A streamed Responses turn whose namespaced function shares its name with an
+/// ordinary one, replaying a call to each and both results.
+fn namespaced_turn() -> Value {
+    let lookup = json!({"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": false});
+    json!({
+        "model": "m",
+        "stream": true,
+        "tools": [lookup, {"type": "namespace", "name": "crm", "description": "Customers.", "tools": [lookup]}],
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "lookup", "namespace": "crm", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "namespaced"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ordinary"}
+        ]
+    })
+}
+
 /// Native `OpenAI`, Anthropic, Gemini, and Vertex streams relay upstream bytes
 /// unchanged through a bounded channel and report the usage their events
 /// carry once the upstream ends.
@@ -929,7 +946,7 @@ async fn native_streams_relay_bytes_and_usage() {
         GatewayOperation::Responses,
         IngressDialect::OpenAi,
         deployment("openai/gpt-5", json!("openai"), bearer()),
-        json!({"model": "m", "input": "hi", "tools": [{"type": "function", "name": "f", "parameters": {}}], "stream": true}),
+        namespaced_turn(),
         later(),
         CancellationToken::new(),
     )
@@ -940,11 +957,10 @@ async fn native_streams_relay_bytes_and_usage() {
     );
     assert_eq!(String::from_utf8(bytes).expect("utf-8"), responses_events);
     assert_eq!(normalized(&end), Some(tokens(2, 4)));
-    assert_eq!(
-        received_nth(&server, 4).await["tools"][0]["name"],
-        "f",
-        "Responses tools pass through unchanged"
-    );
+    let received = received_nth(&server, 4).await;
+    for member in ["tools", "input"] {
+        assert_eq!(received[member], namespaced_turn()[member], "{member}");
+    }
 }
 
 /// Decodes the `data:` payloads of relayed frames.

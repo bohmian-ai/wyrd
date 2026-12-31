@@ -32,6 +32,8 @@
 //! stream ends. Dropping an unsettled [`Admission`] ends its concurrency and
 //! leaves its holds and reservations charged in full.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -48,10 +50,11 @@ use wyrd_spec::accounting::{BudgetExhaustionAction, Decimal};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
-    CurrencyCode, GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayBudget,
-    GatewayBudgetReservationId, GatewayCallId, GatewayGovernancePolicy, GatewayLimit,
-    GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget, GatewayQuotaMeasure,
-    GatewayQuotaScope, GatewayQuotaView, GatewayUsageAmount, ModelRef, UnknownCostPolicy,
+    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayAccountingEntryId, GatewayAccountingEntryV1,
+    GatewayBudget, GatewayBudgetReservationId, GatewayCallId, GatewayGovernancePolicy,
+    GatewayLimit, GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget,
+    GatewayQuotaMeasure, GatewayQuotaScope, GatewayQuotaView, GatewayUsageAmount, ModelRef,
+    UnknownCostPolicy,
 };
 
 use super::service::{encode, internal};
@@ -140,6 +143,132 @@ impl Drop for Admission {
     }
 }
 
+/// The most one call can use and cost, as admission checks it.
+struct Bounds<'s> {
+    /// The call being admitted.
+    call: LedgerCall<'s>,
+    /// Prices its budgets are enforced at.
+    enforcement: PriceBook<'s>,
+    /// Most tokens one attempt can use, or `None` when unbounded.
+    attempt_tokens: Option<i64>,
+}
+
+impl<'s> Bounds<'s> {
+    /// The bounds of `call`.
+    fn new(call: &LedgerCall<'s>) -> Self {
+        let attempt_tokens = call.usage_bound.map(|bound| {
+            whole_units(
+                &bound
+                    .iter()
+                    .filter(|amount| amount.unit == "tokens")
+                    .map(|amount| GatewayCost::from_decimal(&amount.quantity))
+                    .sum(),
+            )
+        });
+        Self {
+            call: *call,
+            enforcement: call.enforcement(),
+            attempt_tokens,
+        }
+    }
+
+    /// Most tokens the attempts of `plan` that `target` covers can use, or
+    /// `None` when unbounded.
+    fn tokens(&self, plan: &CallPlan, target: &GatewayPolicyTarget) -> Option<i64> {
+        self.attempt_tokens
+            .map(|tokens| tokens.saturating_mul(covered_attempts(plan, target)))
+    }
+
+    /// Most one attempt on `model` can cost, or `None` when its usage or its
+    /// price in the budget currency is unknown.
+    fn cost(&self, model: &ModelRef) -> Option<GatewayCost> {
+        let call = &self.call;
+        let priced = self
+            .enforcement
+            .select_for(model, call.admitted_at, call.pricing_context)?;
+        if call
+            .budget_currency()
+            .is_some_and(|currency| currency != priced.currency())
+        {
+            return None;
+        }
+        priced.cost(call.usage_bound?)
+    }
+
+    /// What each of the `covering` limits is charged for the attempts of `plan`
+    /// it covers.
+    fn charges(&self, plan: &CallPlan, covering: &[&(&GatewayLimit, String)]) -> Vec<LimitCharge> {
+        covering
+            .iter()
+            .map(|(limit, key)| LimitCharge {
+                key: key.clone(),
+                requests: limit.requests_per_minute.map(NonZeroU64::get),
+                tokens: limit.tokens_per_minute.map(NonZeroU64::get),
+                concurrent: limit.concurrent_calls.map(NonZeroU64::get),
+                hold: self.tokens(plan, &limit.target).unwrap_or(0),
+                lease: limit.concurrent_calls.is_some(),
+            })
+            .collect()
+    }
+
+    /// Sum of the bounded costs of the candidates of `plan` that `target`
+    /// covers, or `None` when it covers none.
+    fn reserve(&self, plan: &CallPlan, target: &GatewayPolicyTarget) -> Option<GatewayCost> {
+        let mut covered = plan
+            .candidates
+            .iter()
+            .map(|candidate| &candidate.model)
+            .filter(|model| covers(target, model))
+            .peekable();
+        covered.peek()?;
+        Some(covered.filter_map(|model| self.cost(model)).sum())
+    }
+
+    /// Drops the candidates of `plan` that a token limit of `limits` covers
+    /// while the call's tokens are unbounded, then those whose cost must be
+    /// bounded, by policy or a rejecting budget of `budgets`, and is not.
+    /// Returns whether unbounded tokens dropped any.
+    ///
+    /// # Errors
+    ///
+    /// Returns `GatewayCostUnbounded` when no candidate remains.
+    fn narrow(
+        &self,
+        plan: &mut CallPlan,
+        limits: &[(&GatewayLimit, String)],
+        budgets: &[&GatewayBudget],
+    ) -> Result<bool, WyrdError> {
+        let mut unbounded = false;
+        let unbounded_targets: Vec<&GatewayPolicyTarget> = limits
+            .iter()
+            .filter(|(limit, _)| {
+                limit.tokens_per_minute.is_some() && self.tokens(plan, &limit.target).is_none()
+            })
+            .map(|(limit, _)| &limit.target)
+            .collect();
+        for target in &unbounded_targets {
+            unbounded |= covered_attempts(plan, target) > 0;
+        }
+        plan.retain(|model| !unbounded_targets.iter().any(|target| covers(target, model)));
+        if plan.candidates.is_empty() {
+            return Err(cost_unbounded());
+        }
+        let unknown_cost = self.call.snapshot.governance.unknown_cost;
+        let bounded_only = |model: &ModelRef| {
+            unknown_cost == UnknownCostPolicy::Reject
+                || budgets.iter().any(|budget| {
+                    budget.on_exhaustion == BudgetExhaustionAction::Reject
+                        && covers(&budget.target, model)
+                })
+        };
+        plan.retain(|model| !bounded_only(model) || self.cost(model).is_some());
+        if plan.candidates.is_empty() {
+            return Err(cost_unbounded());
+        }
+        Ok(unbounded)
+    }
+}
+
 /// Tokens one admitted call holds in one limit's admission window.
 #[derive(Debug, Clone)]
 struct Hold {
@@ -220,6 +349,43 @@ fn valuation<'a>(
     total.map(|(cost, currency)| (cost, currency, versions))
 }
 
+impl BudgetValuation {
+    /// The `enforcement` valuation of the whole `call`, or `None` when it is
+    /// unknown or equals the valuation under `analytics`.
+    fn differing(
+        call: &LedgerCall<'_>,
+        analytics: &PriceBook<'_>,
+        enforcement: &PriceBook<'_>,
+        execution: &CallExecution,
+    ) -> Option<Self> {
+        let enforced = valuation(
+            enforcement,
+            &execution.attempts,
+            call.admitted_at,
+            call.budget_currency(),
+            call.pricing_context,
+        );
+        enforced
+            .as_ref()
+            .filter(|enforced| {
+                valuation(
+                    analytics,
+                    &execution.attempts,
+                    call.admitted_at,
+                    None,
+                    call.pricing_context,
+                )
+                .as_ref()
+                    != Some(*enforced)
+            })
+            .map(|(total, currency, applied)| Self {
+                cost: total.to_decimal(),
+                currency: currency.clone(),
+                versions: applied.clone(),
+            })
+    }
+}
+
 /// What settlement applies to one call's charges.
 #[derive(Debug)]
 struct Settlement {
@@ -227,6 +393,74 @@ struct Settlement {
     holds: Vec<(String, i64)>,
     /// Reservation settlements.
     settlements: Vec<Settled>,
+}
+
+impl Settlement {
+    /// The settlement of what `admission` charged for `call`, by the rules
+    /// [`Accounted::new`] states, or `None` when it holds no tokens and
+    /// reserves no budget.
+    fn of(
+        call: &LedgerCall<'_>,
+        enforcement: &PriceBook<'_>,
+        admission: &Admission,
+        execution: &CallExecution,
+    ) -> Option<Self> {
+        let charged = !admission.holds.is_empty() || !admission.reservations.is_empty();
+        charged.then(|| {
+            let settlements = admission
+                .reservations
+                .iter()
+                .map(|reservation| {
+                    let covered = || {
+                        execution
+                            .attempts
+                            .iter()
+                            .filter(|attempt| covers(&reservation.target, &attempt.model))
+                    };
+                    let valued = valuation(
+                        enforcement,
+                        covered(),
+                        call.admitted_at,
+                        call.budget_currency(),
+                        call.pricing_context,
+                    );
+                    Settled {
+                        reservation: reservation.id.as_uuid(),
+                        actual: match valued {
+                            Some((total, ..)) => total,
+                            None if reservation.reject
+                                && covered().any(|attempt| attempt.billable) =>
+                            {
+                                reservation.reserved.clone()
+                            }
+                            None => covered()
+                                .filter_map(|attempt| {
+                                    valuation(
+                                        enforcement,
+                                        [attempt],
+                                        call.admitted_at,
+                                        call.budget_currency(),
+                                        call.pricing_context,
+                                    )
+                                })
+                                .map(|(cost, ..)| cost)
+                                .sum(),
+                        },
+                    }
+                })
+                .collect();
+            let holds = admission
+                .holds
+                .iter()
+                .map(|hold| {
+                    let delta = covered_tokens(&hold.target, &execution.attempts)
+                        .map_or(0, |tokens| tokens - hold.tokens);
+                    (hold.key.clone(), delta)
+                })
+                .collect();
+            Self { holds, settlements }
+        })
+    }
 }
 
 impl Accounted {
@@ -334,16 +568,7 @@ impl Accounted {
             sub_principal_id: call.attribution.sub_principal_id,
             act_principal_id: call.attribution.act_principal_id,
             outcome: execution.outcome,
-            normalized_usage: usage.map(|totals| {
-                totals
-                    .into_iter()
-                    .map(|((dimension, unit), quantity)| GatewayUsageAmount {
-                        dimension,
-                        unit,
-                        quantity: quantity.to_decimal(),
-                    })
-                    .collect()
-            }),
+            normalized_usage: usage.map(amounts),
             cost: cost.as_ref().map(|(total, _)| total.to_decimal()),
             currency: cost.as_ref().map(|(_, currency)| currency.clone()),
             pricing_versions: if cost.is_some() {
@@ -357,90 +582,10 @@ impl Accounted {
         entries.push(entry);
 
         let enforcement = call.enforcement();
-        let enforced = valuation(
-            &enforcement,
-            &execution.attempts,
-            call.admitted_at,
-            call.budget_currency(),
-            call.pricing_context,
-        );
-        let budget = enforced
-            .as_ref()
-            .filter(|enforced| {
-                valuation(
-                    &analytics,
-                    &execution.attempts,
-                    call.admitted_at,
-                    None,
-                    call.pricing_context,
-                )
-                .as_ref()
-                    != Some(*enforced)
-            })
-            .map(|(total, currency, applied)| BudgetValuation {
-                cost: total.to_decimal(),
-                currency: currency.clone(),
-                versions: applied.clone(),
-            });
-        let charged = !admission.holds.is_empty() || !admission.reservations.is_empty();
-        let settlement = charged.then(|| {
-            let settlements = admission
-                .reservations
-                .iter()
-                .map(|reservation| {
-                    let covered = || {
-                        execution
-                            .attempts
-                            .iter()
-                            .filter(|attempt| covers(&reservation.target, &attempt.model))
-                    };
-                    let valued = valuation(
-                        &enforcement,
-                        covered(),
-                        call.admitted_at,
-                        call.budget_currency(),
-                        call.pricing_context,
-                    );
-                    Settled {
-                        reservation: reservation.id.as_uuid(),
-                        actual: match valued {
-                            Some((total, ..)) => total,
-                            None if reservation.reject
-                                && covered().any(|attempt| attempt.billable) =>
-                            {
-                                reservation.reserved.clone()
-                            }
-                            None => covered()
-                                .filter_map(|attempt| {
-                                    valuation(
-                                        &enforcement,
-                                        [attempt],
-                                        call.admitted_at,
-                                        call.budget_currency(),
-                                        call.pricing_context,
-                                    )
-                                })
-                                .map(|(cost, ..)| cost)
-                                .sum(),
-                        },
-                    }
-                })
-                .collect();
-            let holds = admission
-                .holds
-                .iter()
-                .map(|hold| {
-                    let delta = covered_tokens(&hold.target, &execution.attempts)
-                        .map_or(0, |tokens| tokens - hold.tokens);
-                    (hold.key.clone(), delta)
-                })
-                .collect();
-            Settlement { holds, settlements }
-        });
         Ok(Self {
             entries,
-            budget,
-            settlement,
+            budget: BudgetValuation::differing(call, &analytics, &enforcement, execution),
+            settlement: Settlement::of(call, &enforcement, admission, execution),
         })
     }
 }
@@ -509,54 +654,8 @@ impl<'u> GatewayLedger<'u> {
             .iter()
             .filter(|budget| budget_applies(budget, call.principal))
             .collect();
-        let attempt_tokens = call.usage_bound.map(|bound| {
-            whole_units(
-                &bound
-                    .iter()
-                    .filter(|amount| amount.unit == "tokens")
-                    .map(|amount| GatewayCost::from_decimal(&amount.quantity))
-                    .sum(),
-            )
-        });
-        let exposure = |plan: &CallPlan, target| {
-            attempt_tokens.map(|tokens| tokens.saturating_mul(covered_attempts(plan, target)))
-        };
-        let enforcement = call.enforcement();
-        let currency = call.budget_currency();
-        let bound = |model: &ModelRef| {
-            let priced = enforcement.select_for(model, now, call.pricing_context)?;
-            if currency.is_some_and(|currency| currency != priced.currency()) {
-                return None;
-            }
-            priced.cost(call.usage_bound?)
-        };
-
-        let mut unbounded = false;
-        let unbounded_targets: Vec<&GatewayPolicyTarget> = limits
-            .iter()
-            .filter(|(limit, _)| {
-                limit.tokens_per_minute.is_some() && exposure(plan, &limit.target).is_none()
-            })
-            .map(|(limit, _)| &limit.target)
-            .collect();
-        for target in &unbounded_targets {
-            unbounded |= covered_attempts(plan, target) > 0;
-        }
-        plan.retain(|model| !unbounded_targets.iter().any(|target| covers(target, model)));
-        if plan.candidates.is_empty() {
-            return Err(cost_unbounded());
-        }
-        let bounded_only = |model: &ModelRef| {
-            governance.unknown_cost == UnknownCostPolicy::Reject
-                || budgets.iter().any(|budget| {
-                    budget.on_exhaustion == BudgetExhaustionAction::Reject
-                        && covers(&budget.target, model)
-                })
-        };
-        plan.retain(|model| !bounded_only(model) || bound(model).is_some());
-        if plan.candidates.is_empty() {
-            return Err(cost_unbounded());
-        }
+        let bounds = Bounds::new(call);
+        let unbounded = bounds.narrow(plan, &limits, &budgets)?;
 
         loop {
             let covering: Vec<&(&GatewayLimit, String)> = limits
@@ -567,31 +666,14 @@ impl<'u> GatewayLedger<'u> {
                         .any(|candidate| covers(&limit.target, &candidate.model))
                 })
                 .collect();
-            let charges: Vec<LimitCharge> = covering
-                .iter()
-                .map(|(limit, key)| LimitCharge {
-                    key: key.clone(),
-                    requests: limit.requests_per_minute.map(NonZeroU64::get),
-                    tokens: limit.tokens_per_minute.map(NonZeroU64::get),
-                    concurrent: limit.concurrent_calls.map(NonZeroU64::get),
-                    hold: exposure(plan, &limit.target).unwrap_or(0),
-                    lease: limit.concurrent_calls.is_some(),
-                })
-                .collect();
+            let charges = bounds.charges(plan, &covering);
             let mut reservations = Vec::new();
             let mut budget_charges = Vec::with_capacity(budgets.len());
             let mut budget_targets = Vec::with_capacity(budgets.len());
             for budget in &budgets {
-                let mut covered = plan
-                    .candidates
-                    .iter()
-                    .map(|candidate| &candidate.model)
-                    .filter(|model| covers(&budget.target, model))
-                    .peekable();
-                if covered.peek().is_none() {
+                let Some(reserve) = bounds.reserve(plan, &budget.target) else {
                     continue;
-                }
-                let reserve: GatewayCost = covered.filter_map(bound).sum();
+                };
                 let (charge, reservation) = reservation(call, budget, reserve)?;
                 budget_targets.push((charge.period.key(), &budget.target));
                 budget_charges.push(charge);
@@ -870,7 +952,8 @@ fn covered_attempts(plan: &CallPlan, target: &GatewayPolicyTarget) -> i64 {
 
 /// Whole tokens billed by the `attempts` whose model `target` covers, zero
 /// when none was billed, or `None` when a covered billed attempt's usage is
-/// unknown.
+/// unknown. Cached, reasoning and other [`GATEWAY_USAGE_SUBSETS`] count once,
+/// in the total they are part of.
 fn covered_tokens(target: &GatewayPolicyTarget, attempts: &[AttemptRecord]) -> Option<i64> {
     let mut total = GatewayCost::zero();
     for attempt in attempts
@@ -878,12 +961,27 @@ fn covered_tokens(target: &GatewayPolicyTarget, attempts: &[AttemptRecord]) -> O
         .filter(|attempt| attempt.billable && covers(target, &attempt.model))
     {
         for amount in attempt.usage.normalized.as_ref()? {
-            if amount.unit == "tokens" {
+            let within_total = GATEWAY_USAGE_SUBSETS
+                .iter()
+                .any(|(subset, _)| *subset == amount.dimension);
+            if amount.unit == "tokens" && !within_total {
                 total = total + GatewayCost::from_decimal(&amount.quantity);
             }
         }
     }
     Some(whole_units(&total))
+}
+
+/// The usage amounts of `totals`, which are keyed by dimension and unit.
+fn amounts(totals: BTreeMap<(String, String), GatewayCost>) -> Vec<GatewayUsageAmount> {
+    totals
+        .into_iter()
+        .map(|((dimension, unit), quantity)| GatewayUsageAmount {
+            dimension,
+            unit,
+            quantity: quantity.to_decimal(),
+        })
+        .collect()
 }
 
 /// Start of the UTC minute containing `at`.

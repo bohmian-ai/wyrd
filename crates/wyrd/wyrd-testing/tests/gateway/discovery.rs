@@ -97,6 +97,7 @@ async fn capability_pages_read_memory_from_authentication_to_answer() {
             .iter()
             .filter(|sql| !["BEGIN", "COMMIT", "ROLLBACK"].contains(&sql.trim()));
         assert_eq!(queries.count(), 2, "and no other query: {ran:#?}");
+        assert!(ran.len() <= 2 * 3, "each opens and ends once: {ran:#?}");
         ran.sort();
         cold_statements.push(ran);
     }

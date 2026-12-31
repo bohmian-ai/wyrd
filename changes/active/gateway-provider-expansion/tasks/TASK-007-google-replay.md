@@ -148,6 +148,22 @@ assembly only. Current Chat validation rejects its actual replay shape.
      `check:deps` were not rerun: no route, served schema, generated source or
      dependency changed.
 
+7. Remediation round 2. Reviewed `8a0b3cc7fb`, repaired code revision
+   `8728b5e77c`. Later commits change this file only.
+   - **F3, finish reasons.** Round 1 let a native stream recover when a `STOP`
+     followed a malformed reason. The relay now fails native and translated
+     Google streams at that event through one check, `Wire::malformed`.
+     `a_native_stream_fails_at_a_finish_reason_that_is_not_text` replaces the
+     round 1 native test: `null` and `123`, alone and followed by `STOP`, each
+     abort the transport, settle as failed without usage and relay nothing of
+     the later event. `broken_call_streams_never_finish` still covers Chat.
+   - **Falsification.** Removing the check failed both tests.
+   - **Checks.** All exit 0 on that content: `mise run dev:test -- wyrd-gateway
+     'all()'` (131 passed); Clippy `--all-targets --all-features -- -D warnings`
+     on `wyrd-gateway`; `fmt:check`, `lint:workspace:governance` and
+     `git diff --check origin/main HEAD`. As the review directed, Python and
+     the other lanes were not rerun; their round 1 results predate this change.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec wire and wyrd-gateway Google conversion

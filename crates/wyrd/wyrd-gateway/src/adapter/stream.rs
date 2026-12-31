@@ -467,6 +467,7 @@ pub(crate) fn relay(
         deadline,
         cancel,
         sender,
+        calls: memory.sibling(),
         memory,
         capture,
         last_byte: None,
@@ -480,8 +481,9 @@ pub(crate) fn relay(
 /// One stream relay: the caller's frame channel plus the bounds and stop
 /// signals every delivery honours.
 ///
-/// It owns the invariants shared by every step of a relay: each buffered event
-/// stays within `limit`, and every wait ends at `deadline`, on `cancel`, or when
+/// It owns the invariants shared by every step of a relay: each buffered event,
+/// and the tool-call text of one translated stream, stays within `limit`, and
+/// every wait ends at `deadline`, on `cancel`, or when
 /// the caller drops `sender`.
 struct Relay {
     /// Upstream wire protocol, which selects usage parsing and terminators.
@@ -498,6 +500,9 @@ struct Relay {
     sender: mpsc::Sender<Frame>,
     /// The call's empty memory charge; each frame is charged as a sibling.
     memory: ByteCharge,
+    /// Process memory charged for the tool-call text `frames` keeps until the
+    /// stream ends.
+    calls: ByteCharge,
     /// Selected response content kept for capture; `None` keeps nothing.
     capture: Option<StreamCapture>,
     /// When the last upstream body chunk arrived.
@@ -669,11 +674,8 @@ impl Relay {
                     if finished.is_none() {
                         finished = wire.terminal(&data, event.as_ref());
                     }
-                    if self
-                        .relay_event(&data, event, &mut merged, &mut out)
-                        .is_none()
-                    {
-                        return failed(Stop::Upstream, &decoder, &self.frames);
+                    if let Err(stop) = self.relay_event(&data, event, &mut merged, &mut out) {
+                        return failed(stop, &decoder, &self.frames);
                     }
                 }
             }
@@ -713,17 +715,23 @@ impl Relay {
     /// capture (a native non-JSON event other than a terminator drops it);
     /// their bytes are forwarded by the caller. Translated events add their
     /// usage and push each resulting Chat chunk frame onto `out`, keeping each
-    /// chunk for a selected capture.
+    /// chunk for a selected capture. The event's size is charged before it
+    /// translates, then reduced to the tool-call text kept to judge the
+    /// finished call.
     ///
-    /// Returns `None` when a translated event is not JSON, does not translate,
-    /// or yields a chunk that cannot be framed; the stream then fails upstream.
+    /// # Errors
+    ///
+    /// Returns [`Stop::Upstream`] when a translated event is not JSON, does not
+    /// translate, yields a chunk that cannot be framed, or could grow the kept
+    /// tool-call text past the event limit, and [`Stop::Memory`] when process
+    /// memory cannot hold the event.
     fn relay_event(
         &mut self,
         data: &str,
         event: Option<Value>,
         merged: &mut Map<String, Value>,
         out: &mut Vec<Vec<u8>>,
-    ) -> Option<()> {
+    ) -> Result<(), Stop> {
         let wire = self.wire;
         match (&mut self.frames, event) {
             (Frames::Native, Some(event)) => {
@@ -740,18 +748,28 @@ impl Relay {
                 }
             }
             (Frames::Chat(chat), Some(event)) => {
+                if chat.held().saturating_add(data.len()) > self.limit {
+                    return Err(Stop::Upstream);
+                }
+                // Decoded text is never longer than its JSON, so the event's
+                // size covers whatever of it the call state keeps.
+                self.calls
+                    .try_grow(u64::try_from(data.len()).unwrap_or(u64::MAX))
+                    .map_err(|_| Stop::Memory)?;
                 merge_usage(wire, &event, merged);
-                for chunk in wire.chat_chunks(chat, event)? {
-                    let frame = frame(&chunk)?;
+                for chunk in wire.chat_chunks(chat, event).ok_or(Stop::Upstream)? {
+                    let frame = frame(&chunk).ok_or(Stop::Upstream)?;
                     if let Some(capture) = &mut self.capture {
                         capture.push(serde_json::to_value(&chunk).ok(), frame.len());
                     }
                     out.push(frame);
                 }
+                let held = u64::try_from(chat.held()).unwrap_or(u64::MAX);
+                self.calls.shrink(self.calls.bytes().saturating_sub(held));
             }
-            (Frames::Chat(_), None) => return None,
+            (Frames::Chat(_), None) => return Err(Stop::Upstream),
         }
-        Some(())
+        Ok(())
     }
 
     /// Ends a stream whose terminator was delivered.

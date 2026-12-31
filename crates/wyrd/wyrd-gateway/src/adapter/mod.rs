@@ -36,7 +36,7 @@ use skald_spec::wire::anthropic_messages::AnthropicMessagesRequest;
 use skald_spec::wire::google_generate::GoogleGenerateContentRequest;
 use skald_spec::wire::jev::JevRequest;
 use skald_spec::wire::openai_chat::OpenAiChatResponse;
-use wyrd_spec::gateway::GatewayOperation;
+use wyrd_spec::gateway::{GatewayOperation, VerifiedCombination};
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
@@ -148,7 +148,9 @@ pub(crate) enum Target<'a> {
 /// Planning runs it for every candidate before admission, and [`prepare`]
 /// runs it again for the dispatched attempt, so both apply one set of rules.
 /// Native bodies are borrowed and translated bodies are checked through their
-/// borrowed projections, without building a target payload. The exception is a
+/// borrowed projections, without building a target payload. Tools stream
+/// through a translation only for a model the deployment has
+/// [verified](wyrd_spec::gateway::ProviderDeployment::verified) them on. The exception is a
 /// Chat Completions body for Jev: its last user message's text, joined first
 /// when split across parts, is decoded into owned [`jev::ChatQuestions`].
 ///
@@ -171,6 +173,7 @@ pub(crate) fn check<'a>(
     model: &'a ModelId,
     media: Option<&MediaRequest>,
 ) -> Result<Target<'a>, UnsupportedRequest> {
+    let tool_stream = deployment.verified(model, VerifiedCombination::StreamedChatTools);
     let model = model.as_str();
     media::validate(operation, media, body)?;
     if stream && !operation.streams() {
@@ -216,7 +219,7 @@ pub(crate) fn check<'a>(
             Ok(Target::Native(native(body, Some(model))?))
         }
         (Some(Wire::Anthropic), IngressDialect::OpenAi) => {
-            anthropic::check(&chat::view(body)?)?;
+            anthropic::check(&chat::view(body)?, tool_stream)?;
             Ok(Target::Anthropic)
         }
         (Some(Wire::Anthropic), IngressDialect::AnthropicMessages) => {

@@ -206,7 +206,7 @@ pub(crate) async fn attempt_mode(
 ///
 /// Panics when the attempt does not open an event stream or the stream ends
 /// unterminated.
-async fn streamed(
+pub(crate) async fn streamed(
     dispatch: &HttpProviderDispatch,
     ingress: IngressDialect,
     deployment: &PreparedDeployment,
@@ -947,7 +947,7 @@ async fn native_streams_relay_bytes_and_usage() {
 }
 
 /// Decodes the `data:` payloads of relayed frames.
-fn payloads(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn payloads(bytes: &[u8]) -> Vec<String> {
     String::from_utf8(bytes.to_vec())
         .expect("utf-8")
         .split("\n\n")
@@ -1544,6 +1544,62 @@ async fn a_frame_memory_cannot_hold_ends_the_stream_with_capacity() {
     assert!(
         relayed.contains("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
         "the capacity error is the terminal error: {relayed}"
+    );
+    assert_eq!(end.outcome, GatewayCallOutcome::Failed);
+    assert_eq!(ledger.used(), 0, "nothing stays charged");
+}
+
+/// Tool-call text a translated stream keeps is charged to the call, so
+/// arguments that outgrow process memory end the stream with the capacity
+/// error although every single frame would fit, and nothing stays charged.
+///
+/// # Panics
+///
+/// Panics when the stream does not open, finishes the call, or leaves bytes
+/// charged.
+#[tokio::test]
+async fn kept_tool_arguments_are_charged_until_the_stream_ends() {
+    let fragment = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": " ".repeat(1024)}});
+    let mut body = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"w\",\"input\":{}}}\n\n".to_owned();
+    body.push_str(&format!("data: {fragment}\n\n").repeat(256));
+    let (_, dispatch) = held_target("anthropic", served_stream(body).await);
+    let target = deployment(
+        "anthropic/claude-sonnet-4-6",
+        json!("anthropic"),
+        api_key("x-api-key"),
+    );
+    // Holds every frame the channel can queue, but not all 256 KiB of arguments.
+    let ledger = ByteLedger::new(128 * 1024);
+    let secret = ProviderSecret::new("key".to_owned().into());
+    let result = dispatch
+        .dispatch(ProviderAttempt {
+            call_id: GatewayCallId::from_uuid(uuid::Uuid::from_u128(0xabc)),
+            ordinal: NonZeroU32::MIN,
+            operation: GatewayOperation::ChatCompletions,
+            ingress: IngressDialect::OpenAi,
+            deployment: &target,
+            model: model_of(&target),
+            credential: Some(&secret),
+            body: &request(&json!({
+                "model": "m", "max_tokens": 5, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "w"}}],
+            })),
+            media: None,
+            batch: None,
+            stream: true,
+            capture: false,
+            deadline: later(),
+            cancel: &CancellationToken::new(),
+            memory: &ledger.empty_charge(),
+        })
+        .await;
+    let (relayed, aborted, end) = collect(result).await;
+    let relayed = String::from_utf8(relayed).expect("utf-8 frames");
+    assert!(!aborted, "the capacity error terminates the stream");
+    assert!(
+        relayed.contains("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
+        "{relayed}"
     );
     assert_eq!(end.outcome, GatewayCallOutcome::Failed);
     assert_eq!(ledger.used(), 0, "nothing stays charged");

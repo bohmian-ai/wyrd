@@ -1,5 +1,7 @@
 //! `OpenAI` Chat Completions translation to and from Anthropic Messages.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use skald_spec::wire::anthropic_messages::{
@@ -43,15 +45,23 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 /// Checks that a chat completion request has a faithful Anthropic Messages
 /// form, on its borrowed projection, without building it.
 ///
+/// `tool_stream` tells whether streamed function tools were verified on the
+/// target model. The verified turn is text only, so its other features stay
+/// refused while tools stream.
+///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] for streamed tools or obfuscation, `n > 1`,
-/// a temperature above 1, a missing output-token maximum (Anthropic requires
+/// Returns [`UnsupportedRequest`] for streamed tools the model was not verified
+/// on or combined with images or structured output, stream obfuscation, a tool
+/// history [`history`] rejects, `n > 1`, a temperature above 1, a missing output-token maximum (Anthropic requires
 /// one), penalties,
 /// seeds, log probabilities, audio or file parts, remote non-HTTP images,
 /// custom or strict tools, allowed-tools choices, `json_object` output, and
 /// any other member without an Anthropic equivalent.
-pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
+pub(crate) fn check(
+    chat: &OpenAiChatRequestView<'_>,
+    tool_stream: bool,
+) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -88,7 +98,11 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         top_logprobs,
         extra,
     } = settings;
-    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
+    // Whether tools may stream depends on the model, which is judged here.
+    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), false)?;
+    if *stream == Some(true) && tools.is_some() {
+        streamed_tools(tool_stream, messages, response_format.as_ref())?;
+    }
     chat::reject_present(
         ADAPTER,
         &[
@@ -125,6 +139,7 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"))?;
     }
+    history(messages, offset)?;
     chat::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
     chat::tool_choice(ADAPTER, tool_choice.as_ref())?;
     match response_format {
@@ -144,6 +159,102 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
             "response_format",
             "only a json_schema format with a schema and no description is supported by the anthropic adapter",
         )),
+    }
+}
+
+/// Checks that a request streaming tools targets a model it was `verified` on
+/// and asks for nothing outside the verified text turn.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `tools` for an unverified model, or a
+/// response format or content part other than text.
+fn streamed_tools(
+    verified: bool,
+    messages: &[OpenAiChatMessageView<'_>],
+    format: Option<&OpenAiResponseFormatView<'_>>,
+) -> Result<(), UnsupportedRequest> {
+    if !verified {
+        return Err(UnsupportedRequest::new(
+            "tools",
+            "streamed tools are not verified for this model on the anthropic adapter; \
+             send the request without `stream`",
+        ));
+    }
+    let refuse = |field: String| {
+        Err(UnsupportedRequest::new(
+            field,
+            "is not verified together with streamed tools on the anthropic adapter",
+        ))
+    };
+    if !matches!(format, None | Some(OpenAiResponseFormatView::Text)) {
+        return refuse("response_format".to_owned());
+    }
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(OpenAiMessageContentView::Parts(parts)) = &message.content
+            && let Some(part) = parts
+                .iter()
+                .position(|part| !matches!(part, OpenAiContentPartView::Text { .. }))
+        {
+            return refuse(format!("messages[{index}].content[{part}]"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the tool calls of the conversation, which starts at `offset`,
+/// and their results pair up as Anthropic requires.
+///
+/// Every call identifier is unique across the conversation, and each turn's
+/// calls are answered exactly once, in any order, by the tool messages right
+/// after it. Consecutive assistant messages form one turn.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming the assistant message whose call
+/// repeats an identifier or stays unanswered, or the tool message whose
+/// `tool_call_id` matches no waiting call.
+fn history(
+    messages: &[OpenAiChatMessageView<'_>],
+    offset: usize,
+) -> Result<(), UnsupportedRequest> {
+    let unanswered = |index: usize| {
+        UnsupportedRequest::new(
+            format!("messages[{index}].tool_calls"),
+            "every tool call must be answered by the tool messages right after it",
+        )
+    };
+    let mut seen = HashSet::new();
+    let mut waiting = HashSet::new();
+    let mut caller = offset;
+    let mut previous = "";
+    for (index, message) in messages.iter().enumerate().skip(offset) {
+        if message.role == "tool" {
+            if !message.tool_call_id.is_some_and(|id| waiting.remove(id)) {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_call_id"),
+                    "must match one unanswered tool call of the preceding assistant message",
+                ));
+            }
+        } else if !waiting.is_empty() && !(message.role == "assistant" && previous == "assistant") {
+            return Err(unanswered(caller));
+        }
+        for call in message.tool_calls.iter().flatten() {
+            if !seen.insert(call.id) {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_calls"),
+                    "repeats a tool call id used earlier in the conversation",
+                ));
+            }
+            waiting.insert(call.id);
+            caller = index;
+        }
+        previous = message.role;
+    }
+    if waiting.is_empty() {
+        Ok(())
+    } else {
+        Err(unanswered(caller))
     }
 }
 
@@ -391,11 +502,16 @@ fn translate_tools(tools: Vec<OpenAiTool>) -> Vec<AnthropicTool> {
         .collect()
 }
 
-/// Translates a checked tool choice and the parallel tool-call switch.
+/// Translates a checked tool choice and the parallel tool-call switch, which
+/// Anthropic does not accept beside `none`, where no call can happen anyway.
 ///
 /// Every translated choice is a JSON object, so adding the switch to it by
 /// member name cannot panic.
 fn choice(choice: Option<OpenAiChatToolChoice>, parallel: Option<bool>) -> Option<Value> {
+    let calls = !matches!(
+        choice,
+        Some(OpenAiChatToolChoice::Mode(OpenAiToolChoiceMode::None))
+    );
     let mut translated = match choice {
         Some(OpenAiChatToolChoice::Mode(mode)) => Some(json!({"type": match mode {
             OpenAiToolChoiceMode::None => "none",
@@ -407,7 +523,7 @@ fn choice(choice: Option<OpenAiChatToolChoice>, parallel: Option<bool>) -> Optio
         }
         _ => None,
     };
-    if parallel == Some(false) {
+    if parallel == Some(false) && calls {
         translated.get_or_insert_with(|| json!({"type": "auto"}))["disable_parallel_tool_use"] =
             Value::Bool(true);
     }
@@ -560,19 +676,30 @@ pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
     chat_usage(&AnthropicUsage::deserialize(object).ok()?)
 }
 
-/// Chat completion chunks of one stream `event`: text becomes content and the
-/// stop reason a finish reason, and the stream adopts the message id.
+/// Chat completion chunks of one stream `event`: text becomes content, a
+/// `tool_use` block one tool call whose JSON deltas are argument fragments, and
+/// the stream adopts the message id. The stop reason becomes the finish reason
+/// once `message_stop` confirms the answer ended.
 ///
-/// Pings and block or message boundaries yield nothing. Returns `None` for
-/// thinking, tool, citation, error, and unknown events, which have no
-/// representation.
+/// Blocks may interleave: each delta reaches the call its block `index` opened.
+/// Pings and text block boundaries yield nothing. Returns `None` for thinking,
+/// citation, error, and unknown events, which have no representation, and for a
+/// sequence no complete answer has: a reused block or call identifier, a delta
+/// for a block of another kind or one that ended, content after the stop
+/// reason, a stop reason [`ChatChunks::stop`] refuses, or an end without one.
 pub(crate) fn chunks(
     chat: &mut ChatChunks,
     mut event: Value,
 ) -> Option<Vec<OpenAiChatStreamChunk>> {
     let mut member = |name: &str| event.get_mut(name).map(Value::take);
     let kind = member("type")?;
-    let chunk = match kind.as_str()? {
+    let kind = kind.as_str()?;
+    if chat.is_stopped() && !matches!(kind, "message_stop" | "ping") {
+        return None;
+    }
+    let block = member("index").and_then(|index| index.as_u64());
+    let is_call = block.is_some_and(|block| chat.is_call(block));
+    let chunk = match kind {
         "message_start" => {
             if let Some(Value::String(id)) =
                 member("message").and_then(|mut message| message.get_mut("id").map(Value::take))
@@ -586,24 +713,38 @@ pub(crate) fn chunks(
                 text,
                 citations: None,
                 ..
-            } if text.is_empty() => return Some(Vec::new()),
-            AnthropicContentBlock::Text {
-                text,
-                citations: None,
-                ..
-            } => chat.chunk(0, Some(text), None)?,
+            } if !is_call => {
+                if text.is_empty() {
+                    return Some(Vec::new());
+                }
+                chat.chunk(0, Some(text), None)?
+            }
+            AnthropicContentBlock::ToolUse { id, name, input }
+                if input.as_object().is_some_and(Map::is_empty) =>
+            {
+                chat.open_call(block?, id, name)?
+            }
             _ => return None,
         },
         "content_block_delta" => match serde_json::from_value(member("delta")?).ok()? {
-            AnthropicDelta::TextDelta { text } => chat.chunk(0, Some(text), None)?,
+            AnthropicDelta::TextDelta { text } if !is_call => chat.chunk(0, Some(text), None)?,
+            AnthropicDelta::InputJsonDelta { partial_json } => {
+                chat.extend_call(block?, partial_json)?
+            }
             _ => return None,
         },
         "message_delta" => {
             let delta: AnthropicMessageDeltaFields =
                 serde_json::from_value(member("delta")?).ok()?;
-            chat.chunk(0, None, Some(finish(&delta.stop_reason?)?))?
+            chat.stop(finish(&delta.stop_reason?)?)?;
+            return Some(Vec::new());
         }
-        "content_block_stop" | "message_stop" | "ping" => return Some(Vec::new()),
+        "content_block_stop" => {
+            chat.close_call(block?)?;
+            return Some(Vec::new());
+        }
+        "message_stop" => return chat.finish(),
+        "ping" => return Some(Vec::new()),
         _ => return None,
     };
     Some(vec![chunk])

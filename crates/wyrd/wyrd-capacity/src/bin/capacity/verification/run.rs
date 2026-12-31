@@ -110,7 +110,7 @@ const HTTP_DURATION: &str = "wyrd_http_request_duration_seconds";
 /// The series of an answered direct `verify` request in [`HTTP_DURATION`].
 const EXECUTE_ANSWERED: [(&str, &str); 3] = [
     ("method", "POST"),
-    ("path", "/v1/verification/execute"),
+    ("path", "/v1/tenants/{tenantKey}/verification/execute"),
     ("status", "200"),
 ];
 
@@ -3729,9 +3729,9 @@ mod tests {
         wyrd_benchmark::install().expect("the benchmark recorder installs");
         let before = wyrd_benchmark::snapshot();
         for (path, status) in [
-            ("/v1/verification/execute", "200"),
-            ("/v1/verification/execute", "503"),
-            ("/v1/verification/submit", "200"),
+            ("/v1/tenants/{tenantKey}/verification/execute", "200"),
+            ("/v1/tenants/{tenantKey}/verification/execute", "503"),
+            ("/v1/tenants/{tenantKey}/verification/submit", "200"),
         ] {
             metrics::histogram!(super::HTTP_DURATION, "method" => "POST", "path" => path, "status" => status)
                 .record(0.000_3);

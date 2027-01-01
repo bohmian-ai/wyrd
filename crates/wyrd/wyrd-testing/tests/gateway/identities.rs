@@ -158,15 +158,16 @@ async fn store_new_identities(journey: &Journey) {
     conn.commit().await.expect("rows commit");
 }
 
-/// Configures a priced `openai` model and the tenant's own `deepseek`
-/// provider, both served by the journey's upstream.
+/// Configures a priced `openai` model and the tenant's own provider named
+/// `provider` serving `model`, both served by the journey's upstream.
 ///
 /// Each document is its own request, so dropping this midway keeps those
 /// already written; repeating it writes the same configuration.
 ///
 /// # Panics
 /// Panics when a write is refused.
-pub(crate) async fn configure(journey: &Journey) {
+pub(crate) async fn configure(journey: &Journey, provider: &str, model: &str) {
+    let own_secret = format!("sk-own-{provider}");
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -179,7 +180,7 @@ pub(crate) async fn configure(journey: &Journey) {
         .await;
     for (name, provider, secret) in [
         ("openai-key", "openai", PROVIDER_KEY),
-        ("own-key", "deepseek", "sk-own-deepseek"),
+        ("own-key", provider, &own_secret),
     ] {
         let credential = json!({"name": name, "provider": provider,
             "source": {"managed_secret": {"secret": secret}}});
@@ -190,7 +191,7 @@ pub(crate) async fn configure(journey: &Journey) {
     let own = json!({"openai_compatible": {"base_url": format!("{}/v1", journey.upstream.uri())}});
     for (name, adapter, key, model) in [
         ("openai", json!("openai"), "openai-key", "gpt-4o"),
-        ("acme-first", own, "own-key", "deepseek-flash"),
+        ("acme-first", own, "own-key", model),
     ] {
         let deployment = json!({"name": name, "adapter": adapter, "models": [model],
             "auth": {"bearer": {"credential": key}}});
@@ -378,7 +379,7 @@ async fn assert_unknown_refused(journey: &Journey) {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn new_identities_load_beside_a_working_tenant_and_accept_no_write() {
     let journey = Journey::start().await;
-    configure(&journey).await;
+    configure(&journey, "deepseek", "deepseek-flash").await;
     // Its five writes, so that none is later mistaken for the new rows.
     journey.settled(5).await;
     let before = listings(&journey, &journey.admin).await;

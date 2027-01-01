@@ -724,3 +724,166 @@ async fn deployment_document_applies_local_environment() {
     }
     server.shutdown().await.expect("test server shuts down");
 }
+
+/// Administration of `DeepSeek` through the built-in form of
+/// `wyrd gateway deployment put`, with the process environment each run gets.
+struct BuiltInPut<'a> {
+    /// Server the command administers.
+    endpoint: &'a str,
+    /// Administrator's access token.
+    token: &'a str,
+}
+
+impl BuiltInPut<'_> {
+    /// Process environment variable the command is told to read.
+    const VARIABLE: &'static str = "WYRD_JOURNEY_DEEPSEEK_KEY";
+
+    /// Puts deployment `name` serving `models` with `credential`, whose key is
+    /// `key` when given.
+    ///
+    /// # Panics
+    /// Panics when the command cannot run or its output discloses `key`.
+    fn run(&self, name: &str, models: &[&str], credential: &str, key: Option<&str>) -> Output {
+        let mut args = vec!["deployment", "put", name, "--adapter", "deepseek"];
+        for model in models {
+            args.extend(["--model", model]);
+        }
+        args.extend(["--credential", credential, "--api-key-env", Self::VARIABLE]);
+        let vars: Vec<_> = key.map(|key| (Self::VARIABLE, key)).into_iter().collect();
+        let output = gateway_env(self.endpoint, self.token, &args, &vars);
+        let shown = [&output.stdout[..], &output.stderr[..]].concat();
+        let shown = String::from_utf8_lossy(&shown);
+        assert!(
+            key.is_none_or(|key| key.trim().is_empty() || !shown.contains(key)),
+            "output discloses the key: {shown}"
+        );
+        output
+    }
+
+    /// Every stored credential, deployment and policy.
+    ///
+    /// # Panics
+    /// Panics when a read fails.
+    fn state(&self) -> Vec<Value> {
+        [
+            ["credential", "list"],
+            ["deployment", "list"],
+            ["governance-policy", "get"],
+            ["fallback-policy", "get"],
+        ]
+        .iter()
+        .map(|args| ok_json(&gateway(self.endpoint, self.token, args)))
+        .collect()
+    }
+}
+
+/// One command configures `DeepSeek` beside a tenant's own `deepseek`
+/// credential: a missing key, an invalid deployment, a credential the custom
+/// endpoint uses and a deployment name it holds are refused without changing
+/// anything, success stores only the redacted pair, and rotating keeps the
+/// access an administrator had restricted.
+///
+/// # Panics
+/// Panics when the server or admin cannot be prepared, output discloses the
+/// key, or stored state differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the serialized Postgres-backed CLI journey lane"]
+async fn built_in_deployment_is_put_without_a_document() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    let admin = server
+        .bootstrap_user("cli-built-in-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let token = admin.jwt().expect("admin jwt").to_owned();
+    let put = BuiltInPut {
+        endpoint: server.base_url().expect("server is bound"),
+        token: &token,
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let apply = |value: &Value| {
+        let file = document(dir.path(), "apply.json", value);
+        let args = ["deployment", "put", "--file", &file];
+        ok_json(&gateway(put.endpoint, put.token, &args))
+    };
+    apply(&json!({
+        "credentials": [{"name": "own-key", "provider": "deepseek",
+            "source": {"managed_secret": {"secret": "sk-own"}}}],
+        "deployments": [{"name": "deepseek-own",
+            "adapter": {"openai_compatible": {"base_url": "https://deepseek.acme.example/v1"}},
+            "auth": {"bearer": {"credential": "own-key"}}, "models": ["deepseek-flash"]}],
+    }));
+    let before = put.state();
+
+    let flash = &["deepseek-flash"][..];
+    let twice = &["deepseek-flash", "deepseek-flash"][..];
+    let key = Some("sk-deepseek-first");
+    for (name, models, credential, key, expected) in [
+        ("deepseek", flash, "deepseek-key", None, "unset or empty"),
+        (
+            "deepseek",
+            flash,
+            "deepseek-key",
+            Some(" "),
+            "unset or empty",
+        ),
+        (
+            "deepseek",
+            twice,
+            "deepseek-key",
+            key,
+            "must not list a model twice",
+        ),
+        (
+            "deepseek-own",
+            flash,
+            "deepseek-key",
+            key,
+            "use --file to change one",
+        ),
+        ("deepseek", flash, "own-key", key, "provider"),
+    ] {
+        let problem = problem(&put.run(name, models, credential, key));
+        assert!(problem.to_string().contains(expected), "{problem}");
+        assert_eq!(put.state(), before, "{expected}: nothing changed");
+    }
+
+    let applied = ok_json(&put.run("deepseek", flash, "deepseek-key", key));
+    let stored = json!({"name": "deepseek", "adapter": "deepseek", "access": "open",
+        "auth": {"bearer": {"credential": "deepseek-key"}}, "models": flash});
+    assert_eq!(applied["deployments"], json!([stored]));
+    assert_eq!(applied["credentials"][0]["provider"], "builtin:deepseek");
+    assert_eq!(applied["credentials"][0]["source"], "managed_secret");
+    let after = put.state();
+    let names = |state: &Value| -> Vec<Value> {
+        let items = state.as_array().expect("list").iter();
+        items.map(|item| item["name"].clone()).collect()
+    };
+    assert_eq!(names(&after[0]), ["deepseek-key", "own-key"]);
+    assert_eq!(names(&after[1]), ["deepseek", "deepseek-own"]);
+    assert_eq!(after[0][1], before[0][0], "the custom credential is kept");
+    assert_eq!(after[1][1], before[1][0], "the custom deployment is kept");
+    assert_eq!(after[2..], before[2..], "no price or policy is written");
+
+    let mut restricted = stored.clone();
+    restricted["access"] = json!("granted");
+    restricted["capabilities"] = json!(["chat_completions"]);
+    apply(&json!({"deployments": [restricted]}));
+    let rotated = ok_json(&put.run(
+        "deepseek",
+        flash,
+        "deepseek-key",
+        Some("sk-deepseek-second"),
+    ));
+    assert_eq!(rotated["name"], "deepseek-key");
+    let after = put.state();
+    assert_eq!(after[1][0], restricted, "rotation keeps the restriction");
+    let refused = problem(&put.run("deepseek", &["deepseek-other"], "deepseek-key", key));
+    assert!(
+        refused.to_string().contains("use --file to change one"),
+        "{refused}"
+    );
+    assert_eq!(put.state(), after, "a differing rerun changes nothing");
+    server.shutdown().await.expect("server shuts down");
+}

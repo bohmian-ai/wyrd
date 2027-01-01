@@ -121,3 +121,36 @@ SSE-framing defect (`bd02f91aa`) are closed with zero production server changes:
    exist and pass gzip integrity checks; `pprof` semantic inspection, `samply`
    CPU profiling, five-case `dist` Fast/Full sweeps, and unpaced Full readback
    remain deferred to Linux.
+
+## TASK-003 · Seven-case Verification sweep (Round 1)
+
+**FIX_REQUIRED** on `1de47a4fe..66867b167` (`vb/task-003`). Reviewed read-only
+by Astra 6.3 medium (`wyrd-task-review`) under the maintainer's explicit macOS
+implementation-only exception.
+
+Open blocking findings returned to the writer:
+1. **REQ-001, 006–008 (Entry 1):** Engine c64 tasks establish individual
+   deadlines without yielding on empty execution, letting tasks execute past
+   the window and misaligning throughput, scaling, and CPU accounting.
+2. **REQ-004, 007 (Entries 2, 5):** Mixed queued arrivals treat misses as a
+   performance goal instead of INVALID, omit the 5 ms queued start-lateness
+   validity check, record lateness before task spawn, and permit post-window
+   dispatch.
+3. **REQ-004, 007, 008 (Entries 2, 5):** Mixed backlog qualification accepts
+   sustained positive growth up to 1%, closing outstanding counts include
+   drain-only admissions, and summary queued throughput uses controller
+   duration instead of matching summed snapshot duration.
+4. **REQ-006, 009 (Entries 4, 7):** `--profile` is omitted from forwarded
+   case-to-plan arguments (disabling engine heap and SDK runtime profiling),
+   and `profile.rs` marks engine-only captures incomplete for lacking a server
+   PID.
+5. **REQ-004, 008, 012 (Entries 3, 5):** `sweep.rs::historical()` accepts an
+   incomplete Mixed reference without verifying host/workload/clock/source/rate/
+   confirmation provenance, and reads `benchmarks/verification-host` from the
+   working tree (allowing an untracked file on a "clean" tree).
+6. **REQ-002, 008, 012 (Entry 6):** Shared-rate reporting attributes an
+   arrival-only miss (driver delay) to the SDK and ignores driver saturation
+   occurring at the same rate as another SDK's failure.
+7. **AGENTS.md Rustdoc:** `vala-verify-bench/src/window.rs` documents task
+   panics as returned errors while calling `JoinSet::join_all` (which panics),
+   and `verification/run.rs:2992-3007` lacks `# Errors` documentation.

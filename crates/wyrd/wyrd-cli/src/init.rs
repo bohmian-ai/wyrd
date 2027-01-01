@@ -1695,6 +1695,11 @@ async fn stored_deployments(
 ///
 /// Returns `None` when no key is detected or the offer is declined.
 ///
+/// It only asks: nothing is sent or stored, so dropping it at a question, or an
+/// error at a later one, changes nothing and loses the answers given so far.
+/// Printed text stays on the terminal, and part of an answer may have been read
+/// from it. Calling it again asks every question from the start.
+///
 /// # Errors
 /// Returns terminal failures and an invalid resulting document.
 #[cfg(unix)]

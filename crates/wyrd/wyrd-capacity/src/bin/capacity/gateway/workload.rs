@@ -639,14 +639,16 @@ impl EventReader {
     }
 
     /// Consumes `bytes`, recording now in `arrivals` for each complete data
-    /// event carrying a choice.
+    /// event carrying a choice. An event is everything up to a blank line,
+    /// and its data lines joined by newlines are one payload.
     ///
     /// # Errors
     ///
     /// Returns why the stream is wrong: an in-band error, an event of
-    /// another call, a data line that is not JSON, a choice whose content or
-    /// finish is not the upstream's, or a frame out of order: choices up to
-    /// the one finishing with `stop`, one usage event, then `[DONE]`.
+    /// another call, a line that is not data, a payload that is not one JSON
+    /// value, a choice whose content or finish is not the upstream's, or a
+    /// frame out of order: choices up to the one finishing with `stop`, one
+    /// usage event, then `[DONE]`.
     pub fn push(
         &mut self,
         bytes: &[u8],
@@ -656,54 +658,55 @@ impl EventReader {
         while let Some(end) = self.pending.windows(2).position(|pair| pair == b"\n\n") {
             let event: Vec<u8> = self.pending.drain(..end + 2).collect();
             let text = std::str::from_utf8(&event).map_err(|_| "event is not UTF-8".to_owned())?;
-            for line in text.lines() {
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                if self.done {
-                    return Err("data after [DONE]".to_owned());
+            let data = text[..text.len() - 2]
+                .split('\n')
+                .map(|line| line.strip_prefix("data: "))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| "an event line that is not data".to_owned())?
+                .join("\n");
+            if self.done {
+                return Err("data after [DONE]".to_owned());
+            }
+            if data == "[DONE]" {
+                if !self.usage {
+                    return Err("[DONE] before the usage event".to_owned());
                 }
-                if data == "[DONE]" {
-                    if !self.usage {
-                        return Err("[DONE] before the usage event".to_owned());
+                self.done = true;
+                continue;
+            }
+            let frame: Value =
+                serde_json::from_str(&data).map_err(|_| "data is not JSON".to_owned())?;
+            if frame.get("error").is_some() {
+                return Err(format!("in-band error: {data}"));
+            }
+            if let Some(marker) = &self.marker
+                && frame["id"] != marker.as_str()
+            {
+                return Err("another call's stream event".to_owned());
+            }
+            let choices = frame["choices"].as_array().map(Vec::as_slice);
+            match choices {
+                Some([choice]) => {
+                    if self.finished {
+                        return Err("a choice after its `stop` finish".to_owned());
                     }
-                    self.done = true;
-                    continue;
-                }
-                let frame: Value =
-                    serde_json::from_str(data).map_err(|_| "data is not JSON".to_owned())?;
-                if frame.get("error").is_some() {
-                    return Err(format!("in-band error: {data}"));
-                }
-                if let Some(marker) = &self.marker
-                    && frame["id"] != marker.as_str()
-                {
-                    return Err("another call's stream event".to_owned());
-                }
-                let choices = frame["choices"].as_array().map(Vec::as_slice);
-                match choices {
-                    Some([choice]) => {
-                        if self.finished {
-                            return Err("a choice after its `stop` finish".to_owned());
-                        }
-                        if choice["delta"]["content"] != CHUNK_CONTENT {
-                            return Err("wrong stream chunk content".to_owned());
-                        }
-                        self.finished = choice["finish_reason"] == "stop";
-                        if !self.finished && !choice["finish_reason"].is_null() {
-                            return Err("a stream finish other than `stop`".to_owned());
-                        }
-                        self.chunks += 1;
-                        arrivals.push(Instant::now());
+                    if choice["delta"]["content"] != CHUNK_CONTENT {
+                        return Err("wrong stream chunk content".to_owned());
                     }
-                    Some([]) if frame["usage"]["total_tokens"].is_u64() => {
-                        if !self.finished || self.usage {
-                            return Err("a usage event out of order".to_owned());
-                        }
-                        self.usage = true;
+                    self.finished = choice["finish_reason"] == "stop";
+                    if !self.finished && !choice["finish_reason"].is_null() {
+                        return Err("a stream finish other than `stop`".to_owned());
                     }
-                    _ => return Err("an unexpected stream event".to_owned()),
+                    self.chunks += 1;
+                    arrivals.push(Instant::now());
                 }
+                Some([]) if frame["usage"]["total_tokens"].is_u64() => {
+                    if !self.finished || self.usage {
+                        return Err("a usage event out of order".to_owned());
+                    }
+                    self.usage = true;
+                }
+                _ => return Err("an unexpected stream event".to_owned()),
             }
         }
         Ok(())
@@ -876,6 +879,50 @@ mod tests {
         ] {
             assert_eq!(streamed(&frames), Outcome::Failed(problem.to_owned()));
         }
+    }
+
+    /// A valid stream that loses the blank line between any two of its
+    /// events, every data line kept in order, is wrong: the two are then one
+    /// event whose payload is neither. So is an event line that is not data.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a misframed stream is accepted.
+    #[test]
+    fn a_stream_missing_an_event_separator_is_wrong() {
+        let stream = gateway_upstream::chat_events(&marker(7), 4);
+        let judged = |stream: &str| {
+            let mut reader = EventReader::of(Some(&marker(7)));
+            match reader.push(stream.as_bytes(), &mut Vec::new()) {
+                Ok(()) => reader.finish(4),
+                Err(problem) => Outcome::Failed(problem),
+            }
+        };
+        assert_eq!(judged(&stream), Outcome::Answered);
+        let separators: Vec<usize> = stream
+            .match_indices("\n\ndata: ")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(separators.len(), 5);
+        for at in separators {
+            let mut merged = stream.clone();
+            merged.remove(at);
+            assert!(
+                merged
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .eq(stream.lines().filter(|line| !line.is_empty()))
+            );
+            assert_eq!(
+                judged(&merged),
+                Outcome::Failed("data is not JSON".to_owned()),
+                "separator at byte {at}"
+            );
+        }
+        assert_eq!(
+            judged(&stream.replacen("\n\ndata: ", "\ngarbage\n\ndata: ", 1)),
+            Outcome::Failed("an event line that is not data".to_owned())
+        );
     }
 
     /// The former buffered predicate, over a decoded value.

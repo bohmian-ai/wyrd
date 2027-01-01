@@ -217,3 +217,21 @@ Checks:
 | `cargo nextest run --locked -p wyrd-capacity -E 'test(profil)' --stress-count 15` | 15 of 15 iterations passed |
 | `cargo clippy --locked -p wyrd-capacity -p wyrd-dev-fixtures --all-targets -- -D warnings` | clean |
 | `cargo fmt --all --check`, `git diff --check` | clean |
+
+### Round 2 repair
+
+The stream check read each `data:` line as its own event, so a stream missing
+the blank line between two events still passed. `EventReader::push` in
+`gateway/workload.rs` now joins an event's data lines with newlines and
+validates them as one payload. It also refuses any event line that is not data.
+
+`a_stream_missing_an_event_separator_is_wrong` takes the fixture's own stream
+and removes each of its five separators in turn, keeping every data line, the
+marker and the order. Each is refused, as is a non-data line, and the unchanged
+stream passes.
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked -p wyrd-capacity --bin capacity -E 'test(gateway::workload)'` | 7 passed |
+| `cargo clippy --locked -p wyrd-capacity --all-targets -- -D warnings` | clean |
+| `cargo fmt --all --check`, `git diff --check` | clean |

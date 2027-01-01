@@ -2782,6 +2782,54 @@ def test_deepseek_refuses_what_it_cannot_honor_without_dispatch(
     assert upstream.deliveries == []
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_deepseek_calls_tied_to_stored_state_never_reach_any_supplier(
+    deepseek: tuple[WyrdTestServer, Receiver], stream: bool
+) -> None:
+    server, upstream = deepseek
+    deploy(server, "openai", models=["gpt-5.4"], secret=PAYERS["openai"])
+    responses = (
+        openai_client(server, server.access_token())
+        .with_options(default_headers=fallback_override(REVIEWED))
+        .responses
+    )
+    file = {"type": "input_file", "file_id": "file_1"}
+    call = {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"}
+    read = {"type": "function_call_output", "call_id": "call_1", "output": [file]}
+    tied: list[tuple[dict[str, Any], str]] = [
+        ({"extra_body": {"prompt_cache_options": {"comparison_response_id": "resp_1"}}}, "input"),
+        ({"input": [{"role": "user", "content": [file]}]}, "input"),
+        ({"input": [*MESSAGES, call, read]}, "input"),
+        *(
+            ({"input": [*MESSAGES, item]}, "input")
+            # DeepSeek ignores encrypted content, so reasoning with nothing else is lost.
+            for item in (*INCOMPLETE_REASONING, {**REASONING, "encrypted_content": "gAAA"})
+        ),
+        ({"input": [{"type": "item_reference", "id": "msg_1"}]}, "body"),
+        ({"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}, "tools[0]"),
+        ({"previous_response_id": "resp_1"}, "previous_response_id"),
+    ]
+    for state, field in tied:
+        request: dict[str, Any] = {"input": "hi", "store": False, **state, "stream": stream}
+        with pytest.raises(openai.BadRequestError) as refused:
+            responses.create(model=DEEPSEEK, **request)
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST", state
+        assert refused.value.param == field, state
+    assert upstream.deliveries == []
+
+    # The fallback was eligible: it serves a call that names nothing stored.
+    upstream.script("/responses", THROTTLED)
+    answer = responses_body(responses_message("hi"))
+    upstream.script(
+        "/v1/responses", events_answer(responses_events(answer)) if stream else json_answer(answer)
+    )
+    served: Any = responses.create(model=DEEPSEEK, input="hi", store=False, stream=stream)
+    if stream:
+        served = list(served)[-1].response
+    assert served.output_text == "hi"
+    assert [delivery.path for delivery in upstream.deliveries] == ["/responses", "/v1/responses"]
+
+
 @pytest.mark.parametrize("surface", ["chat", "responses"])
 def test_deepseek_error_reaches_the_caller_once(
     deepseek: tuple[WyrdTestServer, Receiver], surface: str

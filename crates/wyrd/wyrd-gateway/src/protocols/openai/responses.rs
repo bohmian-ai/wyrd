@@ -87,6 +87,16 @@ pub(crate) fn needs_stored(body: &RequestJson) -> bool {
     refers(body, item_refers)
 }
 
+/// [`needs_stored`] for a supplier that reads replayed reasoning only as plain
+/// text: reasoning needs its stored original unless it carries its
+/// [text](reasoning_readable). Encrypted content does not replace it, because
+/// such a supplier ignores that content.
+pub(crate) fn needs_stored_beyond_text(body: &RequestJson) -> bool {
+    refers(body, |item| {
+        item_names(item) || (kind(item) == "reasoning" && !reasoning_readable(item))
+    })
+}
+
 /// Whether a Responses `body` is tied to a provider account by what it
 /// continues, compares with or offers, or by an input item `tied` accepts.
 ///
@@ -114,7 +124,7 @@ fn continues(body: &RequestJson) -> bool {
 /// runs no tool, and returns its projection.
 ///
 /// A file or item such a body may still name inside its content is not judged
-/// here; [`needs_stored`] finds those.
+/// here; [`needs_stored`] and [`needs_stored_beyond_text`] find those.
 ///
 /// # Errors
 ///
@@ -297,6 +307,11 @@ fn says(object: &Object<'_>, name: &str) -> bool {
     object.get(name).is_some_and(|member| !member.silent())
 }
 
+/// Whether `object` has a member `name` holding text that is not blank.
+fn says_text(object: &Object<'_>, name: &str) -> bool {
+    matches!(object.get(name), Some(Member::Text(text)) if !text.trim().is_empty())
+}
+
 /// The `type` of an item, a part, a tool or a caller, empty when it gives none,
 /// as an easy input message may.
 fn kind<'o>(object: &'o Object<'_>) -> &'o str {
@@ -332,25 +347,42 @@ fn item_opaque(item: &Object<'_>) -> bool {
     matches!(kind(item), "reasoning" | "compaction")
 }
 
+/// Whether an input `item` needs something the provider account holds: what it
+/// [names](item_names), or the original of [unsealed](reasoning_unsealed)
+/// reasoning.
+fn item_refers(item: &Object<'_>) -> bool {
+    item_names(item) || reasoning_unsealed(item)
+}
+
+/// Whether an input `item` is reasoning without the encrypted content that
+/// replaces the stored original. A summary or a blank `encrypted_content`
+/// replaces nothing.
+fn reasoning_unsealed(item: &Object<'_>) -> bool {
+    kind(item) == "reasoning" && !says_text(item, "encrypted_content")
+}
+
+/// Whether a reasoning `item` carries its own text, in a `reasoning_text` part
+/// that is not blank. A summary is not that text.
+fn reasoning_readable(item: &Object<'_>) -> bool {
+    item.get("content")
+        .into_iter()
+        .flat_map(Member::objects)
+        .any(|part| kind(part) == "reasoning_text" && says_text(part, "text"))
+}
+
 /// Whether an input `item` names something the provider account holds: the
 /// program that made its call, an uploaded file, itself or in a
-/// [part](part_refers), another item, or reasoning without the encrypted content
-/// that replaces the stored original.
+/// [part](part_refers), or another item.
 ///
-/// A reasoning summary or a blank `encrypted_content` replaces nothing. An item
-/// reference may leave out its `type`, which an easy message may too, but only
-/// the message has a `role`. Identifiers that only label an item or pair a call
-/// with its result name nothing stored.
-fn item_refers(item: &Object<'_>) -> bool {
+/// An item reference may leave out its `type`, which an easy message may too,
+/// but only the message has a `role`. Identifiers that only label an item or
+/// pair a call with its result name nothing stored.
+fn item_names(item: &Object<'_>) -> bool {
     let program = item
         .get("caller")
         .and_then(Member::object)
         .is_some_and(|caller| kind(caller) == "program" && says(caller, "caller_id"));
     let stored = match kind(item) {
-        "reasoning" => !matches!(
-            item.get("encrypted_content"),
-            Some(Member::Text(sealed)) if !sealed.trim().is_empty()
-        ),
         "item_reference" => true,
         "" => says(item, "id") && !says(item, "role"),
         _ => false,

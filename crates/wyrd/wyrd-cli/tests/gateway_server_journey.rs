@@ -748,7 +748,7 @@ impl BuiltInPut<'_> {
         for model in models {
             args.extend(["--model", model]);
         }
-        args.extend(["--credential", credential, "--api-key-env", Self::VARIABLE]);
+        args.extend(["--key-name", credential, "--key-env", Self::VARIABLE]);
         let vars: Vec<_> = key.map(|key| (Self::VARIABLE, key)).into_iter().collect();
         let output = gateway_env(self.endpoint, self.token, &args, &vars);
         let shown = [&output.stdout[..], &output.stderr[..]].concat();

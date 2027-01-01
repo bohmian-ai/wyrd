@@ -100,7 +100,7 @@ pub enum DeploymentVerb {
     ///
     /// Without `--file`, configure one built-in provider from its key in a
     /// local environment variable: `put NAME --adapter ADAPTER --model MODEL
-    /// --credential CREDENTIAL --api-key-env VARIABLE`.
+    /// --key-name CREDENTIAL --key-env VARIABLE`.
     Put(DeploymentPutArgs),
     /// Read one deployment.
     Get(DeploymentNameArg),
@@ -169,12 +169,12 @@ pub struct BuiltInArgs {
     /// Exact provider model callers may address; repeat for more.
     #[arg(long = "model", value_name = "MODEL", required = true, value_parser = |raw: &str| ModelId::new(raw))]
     pub models: Vec<ModelId>,
-    /// Credential to create, or to rotate when it exists.
-    #[arg(long, value_parser = |raw: &str| ProviderCredentialName::new(raw))]
-    pub credential: ProviderCredentialName,
+    /// Name of the credential to create, or to rotate when it exists.
+    #[arg(long, value_name = "CREDENTIAL", value_parser = |raw: &str| ProviderCredentialName::new(raw))]
+    pub key_name: ProviderCredentialName,
     /// Name of the local environment variable holding the provider key.
     #[arg(long, value_name = "VARIABLE")]
-    pub api_key_env: String,
+    pub key_env: String,
 }
 
 /// A built-in provider this CLI can configure from one API key.
@@ -459,8 +459,8 @@ impl BuiltInArgs {
             .author(
                 self.name.clone(),
                 Some(self.models.clone()),
-                self.credential.clone(),
-                self.api_key_env.clone(),
+                self.key_name.clone(),
+                self.key_env.clone(),
             )
             .map_err(invalid)?;
         AuthoringApply {
@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn deployment_put_takes_a_document_or_one_built_in() {
         let built_in = "deepseek --adapter deepseek --model deepseek-flash \
-            --credential deepseek-key --api-key-env DEEPSEEK_API_KEY";
+            --key-name deepseek-key --key-env DEEPSEEK_API_KEY";
         for (args, accepted) in [
             ("--file a.json".to_owned(), true),
             (built_in.to_owned(), true),

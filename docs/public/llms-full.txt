@@ -5822,10 +5822,10 @@ With one provider key in an environment variable, a single command does both ste
 
 ```bash
 wyrd gateway deployment put deepseek --adapter deepseek --model deepseek-flash \
-  --credential deepseek-key --api-key-env DEEPSEEK_API_KEY
+  --key-name deepseek-key --key-env DEEPSEEK_API_KEY
 ```
 
-It prints the stored deployment, with the key redacted. `--api-key-env` takes the variable's name, so the key never appears in the command. Run it again after changing the variable to replace the key.
+It prints the stored deployment, with the key redacted. `--key-env` takes the variable's name, so the key never appears in the command. Run it again after changing the variable to replace the key.
 
 Then call `deepseek/deepseek-flash` from the OpenAI client in step 4, with Chat Completions or Responses. DeepSeek stores nothing, so send the full conversation each time:
 

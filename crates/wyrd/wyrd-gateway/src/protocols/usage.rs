@@ -159,8 +159,9 @@ struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 /// totals plus each nonzero subset of [`Wire::usage_subsets`].
 ///
 /// Usage is unknown when the object does not decode, when a subset exceeds the
-/// total it is part of, or when its input and output together overflow, which a chat completion's total cannot report
-/// either, so a caller and accounting always agree on whether usage is known.
+/// total it is part of, or when its input and output together overflow, which a
+/// chat completion's total cannot report either, so a caller and accounting
+/// always agree on whether usage is known.
 pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let Some(TokenCounts {
         input,

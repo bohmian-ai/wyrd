@@ -198,7 +198,7 @@ authorization. Report missing measurements as unverified.
 
 | Decision | Evidence when requested |
 |---|---|
-| Verification L1 | Follow the [seven finalized routine cases](../../active/verification-benchmarks/design/notes.md#seven-routine-cases). Report empty-engine speed, the shared SDK rate meeting client p99 < 2 ms and server p99 < 500 µs, durable completions at depth 64 and mixed performance under the same latency limits. |
+| Verification L1 | Follow the [seven routine cases](../../../benchmarks/README.md) ([completed record](../../completed/2027/verification-benchmarks.md)). Report empty-engine speed, the shared SDK rate meeting client p99 < 2 ms and server p99 < 500 µs, durable completions at depth 64 and mixed performance under the same latency limits. |
 | Standalone replay | Time to next action, bytes read and peak retained memory as depth and duplicate volume increase. |
 | Storage activation | Full clean VALID L1 verification sweep, including canonical fanout and per-SDK client p99 at 3,000 requests/s. Measure a single Assert and queued single-step and multi-step settlement separately where routine cases lack coverage. |
 | Retirement | Measure affected cleanup and retained reads. Reuse unchanged hosted results. |
@@ -230,17 +230,16 @@ lifecycle while evaluation and history stay fresh.
 
 ## Decision record
 
-The maintainer selected one [Verification and Gateway benchmark packet](../../active/verification-benchmarks/design/notes.md)
-covering both L1 suites, the [public Gateway comparison](../../active/verification-benchmarks/design/gateway.md#public-gateway-leaderboard)
-and L2 retirement. The [finalized acceptance boundary](../../active/verification-benchmarks/design/notes.md#integrated-acceptance)
-requires a local unranked leaderboard smoke on macOS arm64. Official
-measurements and publication follow separately on authorization.
+The maintainer completed the [Verification and Gateway benchmark packet](../../completed/2027/verification-benchmarks.md)
+covering both L1 suites, the public Gateway comparison
+and L2 retirement (PRs #355, #378, #380–#384 at `e98174461`). Official
+Linux measurements and publication follow separately on authorization.
 Establish a measured Verification baseline before change 5. Carry the
 Bifrost Fast/Full convention into verification. Follow the
-[mixed-load baseline](../../active/verification-benchmarks/design/notes.md#mixed-load-baseline)
+[benchmark guide](../../../benchmarks/README.md)
 to confirm the solo queue rate independently and hold mixed traffic fixed
-across builds. [Verify the harness on macOS arm64](../../active/verification-benchmarks/design/notes.md#task-acceptance-on-macos)
-and keep those results local. Reserve qualifying Verification history for
+across builds. Keep local macOS results out of history. Reserve qualifying
+Verification history for
 complete, clean, unprofiled VALID Full sweeps with a confirmed reference
 on the designated Linux benchmark host.
 Retire L2 execution across all engines. Compare only matching clocks and

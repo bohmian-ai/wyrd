@@ -27,6 +27,7 @@ use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 use wyrd_runtime::resources::ByteCharge;
 
 use anthropic::{AnthropicBetas, AnthropicStream};
+use google::GoogleStream;
 use openai::{ChatChunks, ResponseWriter};
 use usage::{TokenCounts, UsageSubsets};
 
@@ -166,6 +167,13 @@ impl Wire {
         }
     }
 
+    /// Whether a Chat Completions conversation is rebuilt message by message for
+    /// this protocol, so [`openai::chat::history`] must judge it first. A native
+    /// provider judges its own, and Jev reads only the last message.
+    pub(crate) const fn translates_history(self) -> bool {
+        matches!(self, Self::Anthropic | Self::Google)
+    }
+
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
     /// ends its stream with, or `None` when it is not the terminator. Jev and
     /// Decisions never stream.
@@ -177,6 +185,14 @@ impl Wire {
             Self::Google => google::terminal(event?),
             Self::Jev | Self::GoogleDecisions => None,
         }
+    }
+
+    /// Whether stream `event` breaks its protocol so that no later event can
+    /// complete the answer. Native and translated streams both fail on it.
+    /// Only Google's finish reasons need this: a native `OpenAI` or Anthropic
+    /// stream ends on an explicit terminator of its own.
+    pub(crate) fn malformed(self, event: &Value) -> bool {
+        matches!(self, Self::Google) && google::garbled_finish(event)
     }
 
     /// Whether one stream `event` carries answer content; role-only,
@@ -373,8 +389,8 @@ impl Translated {
 pub(crate) enum Translation {
     /// Anthropic Messages, whose events form an ordered lifecycle.
     Anthropic(AnthropicStream),
-    /// Google `GenerateContent`, whose events each stand alone.
-    Google(ChatChunks),
+    /// Google `GenerateContent`, whose events each carry whole parts.
+    Google(GoogleStream),
 }
 
 impl Translation {
@@ -395,7 +411,9 @@ impl Translation {
             (Wire::Anthropic, _) => Some(Self::Anthropic(AnthropicStream::new(
                 ChatChunks::for_body(body, id, model),
             ))),
-            (Wire::Google, _) => Some(Self::Google(ChatChunks::for_body(body, id, model))),
+            (Wire::Google, _) => Some(Self::Google(GoogleStream::new(ChatChunks::for_body(
+                body, id, model,
+            )))),
             (Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions, _) => None,
         }
     }
@@ -422,9 +440,10 @@ impl Translation {
     ) -> Result<Vec<Translated>, Untranslated> {
         match self {
             Self::Anthropic(stream) => stream.event(event, kept),
-            Self::Google(chat) => google::chunks(chat, event)
-                .map(|chunks| chunks.into_iter().map(Translated::Chat).collect())
-                .ok_or(Untranslated::Event),
+            Self::Google(stream) => {
+                let chunks = stream.event(event, kept)?;
+                Ok(chunks.into_iter().map(Translated::Chat).collect())
+            }
         }
     }
 
@@ -442,7 +461,7 @@ impl Translation {
     pub(crate) fn usage(&self, merged: &Value) -> Option<Translated> {
         match self {
             Self::Anthropic(stream) => stream.chat()?.usage(Wire::Anthropic, merged),
-            Self::Google(chat) => chat.usage(Wire::Google, merged),
+            Self::Google(stream) => stream.chat().usage(Wire::Google, merged),
         }
         .map(Translated::Chat)
     }

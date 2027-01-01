@@ -743,7 +743,8 @@ impl Relay {
     ///
     /// # Errors
     ///
-    /// Returns [`Stop::Upstream`] when a translated event is not JSON, does not
+    /// Returns [`Stop::Upstream`] when an event is [`Wire::malformed`], whatever
+    /// would follow it, and when a translated event is not JSON, does not
     /// translate, yields an event that cannot be framed, or would make the
     /// translation keep more than its bound, and [`Stop::Memory`] when process
     /// memory cannot hold what it keeps.
@@ -754,6 +755,9 @@ impl Relay {
         merged: &mut Map<String, Value>,
     ) -> Result<Vec<Vec<u8>>, Stop> {
         let wire = self.wire;
+        if event.as_ref().is_some_and(|event| wire.malformed(event)) {
+            return Err(Stop::Upstream);
+        }
         let events = match (&mut self.frames, event) {
             (Frames::Native, event) => {
                 if let Some(event) = &event {

@@ -647,6 +647,8 @@ async fn history_pairs_every_call_with_one_result() {
         .collect();
     assert_eq!(json!(blocks), json!(["a", "b", "a", "b"]));
 
+    let mut signed = calls(&["a"]);
+    signed["tool_calls"][0]["extra_content"] = json!({"google": {"thought_signature": "c2ln"}});
     for (messages, field) in [
         (
             json!([user, calls(&["a", "a"]), result("a")]),
@@ -669,6 +671,10 @@ async fn history_pairs_every_call_with_one_result() {
             "messages[1].tool_calls",
         ),
         (json!([user, calls(&["a"])]), "messages[1].tool_calls"),
+        (
+            json!([user, signed, result("a")]),
+            "messages[1].tool_calls[0].extra_content",
+        ),
     ] {
         assert_eq!(refused(&turn(messages)).await, field);
     }

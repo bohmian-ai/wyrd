@@ -19,8 +19,8 @@ use skald_spec::wire::borrowed::IgnoredObject;
 use skald_spec::wire::openai_chat::{
     OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest, OpenAiChatRequestView,
     OpenAiChatToolChoiceView, OpenAiContentPart, OpenAiContentPartView, OpenAiImageUrlView,
-    OpenAiMessageContent, OpenAiMessageContentView, OpenAiStop, OpenAiStreamOptionsView,
-    OpenAiToolCall, OpenAiToolCallView, OpenAiToolView,
+    OpenAiMessageContent, OpenAiMessageContentView, OpenAiResponseFormatView, OpenAiStop,
+    OpenAiStreamOptionsView, OpenAiToolCall, OpenAiToolView,
 };
 
 use crate::protocols::UnsupportedRequest;
@@ -54,30 +54,65 @@ fn not_chat(error: serde_json::Error) -> UnsupportedRequest {
     )
 }
 
-/// Rejects what a translated stream cannot represent faithfully: obfuscation
-/// padding and streamed tool calls.
+/// Rejects the obfuscation padding no translated stream carries.
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] naming `stream_options.include_obfuscation`
-/// or `tools`.
+/// Returns [`UnsupportedRequest`] naming `stream_options.include_obfuscation`.
 pub(crate) fn streamable(
     adapter: &str,
-    stream: Option<bool>,
     options: Option<&OpenAiStreamOptionsView<'_>>,
-    tools: bool,
 ) -> Result<(), UnsupportedRequest> {
-    let streaming = stream == Some(true);
     reject_present(
         adapter,
-        &[
-            (
-                "stream_options.include_obfuscation",
-                options.is_some_and(|options| options.include_obfuscation == Some(true)),
-            ),
-            ("tools", streaming && tools),
-        ],
+        &[(
+            "stream_options.include_obfuscation",
+            options.is_some_and(|options| options.include_obfuscation == Some(true)),
+        )],
     )
+}
+
+/// Checks that a request streaming tools targets a model it was `verified` on
+/// and asks for nothing outside the verified text turn.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `tools` for an unverified model, or a
+/// response format or content part other than text.
+pub(crate) fn streamed_tools(
+    adapter: &str,
+    verified: bool,
+    messages: &[OpenAiChatMessageView<'_>],
+    format: Option<&OpenAiResponseFormatView<'_>>,
+) -> Result<(), UnsupportedRequest> {
+    if !verified {
+        return Err(UnsupportedRequest::new(
+            "tools",
+            format!(
+                "streamed tools are not verified for this model on the {adapter} adapter; \
+                 send the request without `stream`"
+            ),
+        ));
+    }
+    let refuse = |field: String| {
+        Err(UnsupportedRequest::new(
+            field,
+            format!("is not verified together with streamed tools on the {adapter} adapter"),
+        ))
+    };
+    if !matches!(format, None | Some(OpenAiResponseFormatView::Text)) {
+        return refuse("response_format".to_owned());
+    }
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(OpenAiMessageContentView::Parts(parts)) = &message.content
+            && let Some(part) = parts
+                .iter()
+                .position(|part| !matches!(part, OpenAiContentPartView::Text { .. }))
+        {
+            return refuse(format!("messages[{index}].content[{part}]"));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects every present member of `checks`, named by field.
@@ -563,6 +598,11 @@ enum ToolCall<'a> {
         /// The function called.
         #[serde(borrow)]
         function: Object<CalledFunction<'a>>,
+        /// Position a streamed call had, which a client may send back.
+        index: Option<u64>,
+        /// Another provider's members, checked for shape only and never read.
+        #[serde(borrow, rename = "extra_content")]
+        _extra_content: Option<Object<ProviderMembers<'a>>>,
     },
     /// A custom tool called with free text, which only `OpenAI` represents.
     Custom {
@@ -579,7 +619,7 @@ impl ToolCall<'_> {
     /// Identifier and tool name of this call.
     fn identity(&self) -> (&str, &str) {
         match self {
-            Self::Function { id, function } => (id, &function.0.name),
+            Self::Function { id, function, .. } => (id, &function.0.name),
             Self::Custom { id, custom } => (id, &custom.0.name),
         }
     }
@@ -590,6 +630,17 @@ impl ToolCall<'_> {
         match self {
             Self::Function { function, .. } => replayable(&function.0.arguments),
             Self::Custom { .. } => true,
+        }
+    }
+
+    /// Whether this call may stand at `position` among its message's calls: a
+    /// call that names an index names its own place.
+    fn stands_at(&self, position: usize) -> bool {
+        match self {
+            Self::Function {
+                index: Some(index), ..
+            } => usize::try_from(*index) == Ok(position),
+            Self::Function { index: None, .. } | Self::Custom { .. } => true,
         }
     }
 }
@@ -604,6 +655,33 @@ struct CalledFunction<'a> {
     /// Its arguments as JSON text.
     #[serde(borrow)]
     arguments: Cow<'a, str>,
+    /// Only `null`, which `OpenAI`'s Python client adds when it replays a call.
+    #[serde(rename = "parsed_arguments")]
+    _parsed_arguments: Option<Unparsed>,
+}
+
+/// The parsed arguments no replayed call may carry. It has no value, so an
+/// `Option` of it reads only `null`; `()` would also read an empty object here,
+/// because [`ToolCall`] is decoded from buffered content.
+#[derive(serde::Deserialize)]
+enum Unparsed {}
+
+/// The members another provider needs back with a [`ToolCall`].
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderMembers<'a> {
+    /// Google's members.
+    #[serde(borrow, rename = "google")]
+    _google: Object<GoogleMembers<'a>>,
+}
+
+/// Google's members of a [`ToolCall`].
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleMembers<'a> {
+    /// The opaque signature of the call, never read here.
+    #[serde(borrow, rename = "thought_signature")]
+    _thought_signature: Cow<'a, str>,
 }
 
 /// The custom tool of a [`ToolCall`].
@@ -626,9 +704,10 @@ impl HistoryMessage<'_> {
     ///
     /// Returns [`UnsupportedRequest`] naming the message's `role` when Chat
     /// Completions has no such role, what [`Self::check_content`] returns, its
-    /// `tool_call_id` when its role is not `tool`, and its `tool_calls` for
+    /// `tool_call_id` when its role is not `tool`, its `tool_calls` for
     /// arguments [`replayable`] refuses, an empty list beside no text, or any
-    /// list when its role is not `assistant`.
+    /// list when its role is not `assistant`, and the `index` of a call that
+    /// stands elsewhere among the message's calls.
     fn check(&self, index: usize) -> Result<(), UnsupportedRequest> {
         self.check_content(index)?;
         if self.tool_call_id.is_some() && self.role != "tool" {
@@ -640,6 +719,16 @@ impl HistoryMessage<'_> {
         let Some(calls) = &self.tool_calls else {
             return Ok(());
         };
+        let moved = calls
+            .iter()
+            .enumerate()
+            .position(|(position, Object(call))| !call.stands_at(position));
+        if let Some(call) = moved {
+            return Err(UnsupportedRequest::new(
+                format!("messages[{index}].tool_calls[{call}].index"),
+                "must be the call's position in the message",
+            ));
+        }
         let reason = if self.role != "assistant" {
             "belong to an assistant message only"
         } else if calls.is_empty() && !self.content.as_ref().is_some_and(|content| content.text) {
@@ -921,30 +1010,12 @@ impl<'a> Pairing<'a> {
     }
 }
 
-/// Checks a tool call: a function whose arguments [`replayable`] accepts,
-/// checked without building them.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] for a non-function call or arguments that
-/// cannot be replayed.
-pub(crate) fn arguments(
-    call: &OpenAiToolCallView<'_>,
-    field: &str,
-) -> Result<(), UnsupportedRequest> {
-    if call.kind == "function" && replayable(call.function.arguments) {
-        Ok(())
-    } else {
-        Err(not_replayable(field))
-    }
-}
-
 /// Decoded arguments of `call`, for the target being built.
 ///
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] for arguments that are not a JSON object,
-/// which [`arguments`] rejects first.
+/// which [`history`] rejects first.
 pub(crate) fn arguments_value(call: &OpenAiToolCall) -> Result<Value, UnsupportedRequest> {
     object(&call.function.arguments).ok_or_else(|| not_replayable("messages"))
 }

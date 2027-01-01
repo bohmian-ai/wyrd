@@ -8,7 +8,6 @@ use skald_spec::{
     wire::openai_chat::{
         OpenAiChatChoice, OpenAiChatMessage, OpenAiChatRequest, OpenAiChatResponse,
         OpenAiChatSettings, OpenAiMessageContent, OpenAiResponseFormat, OpenAiToolCall,
-        OpenAiToolFunctionCall,
     },
 };
 
@@ -89,14 +88,11 @@ pub(crate) fn openai_tool_call_response(name: &str, args: serde_json::Value) -> 
                 role: "assistant".to_owned(),
                 content: None,
                 name: None,
-                tool_calls: Some(vec![OpenAiToolCall {
-                    id: "call_1".to_owned(),
-                    kind: "function".to_owned(),
-                    function: OpenAiToolFunctionCall {
-                        name: name.to_owned(),
-                        arguments: args.to_string(),
-                    },
-                }]),
+                tool_calls: Some(vec![OpenAiToolCall::function(
+                    "call_1".to_owned(),
+                    name.to_owned(),
+                    args.to_string(),
+                )]),
                 tool_call_id: None,
                 refusal: None,
                 annotations: Vec::new(),

@@ -166,6 +166,8 @@ fn busy_and_pending_calls() -> ProviderResponse {
         id: id.to_owned(),
         kind: "function".to_owned(),
         function: routed(name, json!({})),
+        index: None,
+        extra_content: None,
     };
     ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
         id: "resp_tools".to_owned(),

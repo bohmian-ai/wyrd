@@ -16,7 +16,6 @@ use skald_prompt::{OpenAiChatOptions, Prompt, ResponseFormat, openai_chat};
 use skald_runtime::{MockProvider, ProviderRegistry};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiMessageContent, OpenAiToolCall,
-    OpenAiToolFunctionCall,
 };
 use skald_spec::{ProviderName, ProviderResponse};
 use tokio::time::Instant;
@@ -909,13 +908,12 @@ pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderRes
         calls
             .iter()
             .enumerate()
-            .map(|(index, (tool, args))| OpenAiToolCall {
-                id: format!("call_{index}"),
-                kind: "function".to_owned(),
-                function: OpenAiToolFunctionCall {
-                    name: "wyrd_tool".to_owned(),
-                    arguments: json!({"tool": tool, "arguments": args}).to_string(),
-                },
+            .map(|(index, (tool, args))| {
+                OpenAiToolCall::function(
+                    format!("call_{index}"),
+                    "wyrd_tool".to_owned(),
+                    json!({"tool": tool, "arguments": args}).to_string(),
+                )
             })
             .collect()
     });

@@ -1323,6 +1323,47 @@ fn an_assistant_message_says_one_thing() {
     }
 }
 
+/// A call `OpenAI`'s Python client assembled is valid with the members it adds,
+/// and any other content of those members is refused.
+///
+/// # Panics
+///
+/// Panics when a verdict differs.
+#[test]
+fn members_of_a_replayed_call_are_judged_by_shape_and_position() {
+    let user = json!({"role": "user", "content": "hi"});
+    let asked = |call: &Value| json!({"role": "assistant", "content": null, "tool_calls": [call]});
+    let result = json!({"role": "tool", "tool_call_id": "a", "content": "3 C"});
+    // What OpenAI's Python client adds when it replays a call it assembled.
+    let mut assembled = function_call("a", "{\"city\":\"Oslo\"}");
+    assembled["index"] = json!(0);
+    assembled["function"]["parsed_arguments"] = Value::Null;
+    assembled["extra_content"] = json!({"google": {"thought_signature": "c2ln"}});
+    assert_verdict(&json!([user, asked(&assembled), result]), "");
+    let with = |member: &str, value: Value| {
+        let mut call = assembled.clone();
+        *call.pointer_mut(member).expect("member") = value;
+        call
+    };
+    for index in [1, u64::MAX] {
+        assert_verdict(
+            &json!([user, asked(&with("/index", json!(index))), result]),
+            "messages[1].tool_calls[0].index",
+        );
+    }
+    for broken in [
+        with("/index", json!(-1)),
+        with("/function/parsed_arguments", json!({})),
+        with("/extra_content/google", json!({})),
+        with("/extra_content/google", json!(["c2ln"])),
+    ] {
+        assert_verdict(
+            &json!([user, asked(&broken), result]),
+            "messages[1].tool_calls",
+        );
+    }
+}
+
 /// Tool members are judged on their own role, shape, arguments and pairing. A
 /// custom call is valid beside them and hides nothing in a later message.
 #[test]
@@ -1338,12 +1379,9 @@ fn tool_members_are_judged_by_role_shape_and_pairing() {
     }
     let mut named = function_call("a", "{}");
     named["function"]["name"] = json!("");
-    let mut indexed = call.clone();
-    indexed["index"] = json!(0);
     for broken in [
         function_call("", "{}"),
         named,
-        indexed,
         function_call("a", ""),
         function_call("a", "[]"),
         function_call("a", "{\"city\":"),

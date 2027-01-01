@@ -1,10 +1,10 @@
 //! Provider-native tool-use and tool-result helper constructors.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use skald_spec::wire::anthropic_messages::{AnthropicContentBlock, AnthropicToolResultContent};
 use skald_spec::wire::google_generate::{GoogleFunctionCall, GoogleFunctionResponse, GooglePart};
-use skald_spec::wire::openai_chat::{
-    OpenAiChatMessage, OpenAiMessageContent, OpenAiToolCall, OpenAiToolFunctionCall,
-};
+use skald_spec::wire::openai_chat::{OpenAiChatMessage, OpenAiMessageContent, OpenAiToolCall};
 
 /// Creates an OpenAI assistant tool call payload.
 pub fn openai_function_tool_call(
@@ -12,14 +12,7 @@ pub fn openai_function_tool_call(
     name: impl Into<String>,
     arguments: serde_json::Value,
 ) -> OpenAiToolCall {
-    OpenAiToolCall {
-        id: id.into(),
-        kind: "function".to_owned(),
-        function: OpenAiToolFunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }
+    OpenAiToolCall::function(id, name, arguments.to_string())
 }
 
 /// Creates an OpenAI tool-result chat message.

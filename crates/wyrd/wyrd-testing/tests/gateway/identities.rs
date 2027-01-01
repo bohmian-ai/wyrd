@@ -12,11 +12,7 @@ use wiremock::{Mock, ResponseTemplate};
 use crate::harness::{Journey, PROVIDER_KEY, chat};
 
 /// Each adapter with the exact model a later release serves on it.
-const ADAPTERS: [(&str, &str); 3] = [
-    ("grok", "grok-4.7"),
-    ("mistral", "mistral-large-4-0"),
-    ("meta", "muse-spark-1.3"),
-];
+const ADAPTERS: [(&str, &str); 1] = [("grok", "grok-4.7")];
 
 /// Sends one administration request as the tenant's administrator, returning
 /// its status and text.
@@ -264,10 +260,19 @@ async fn assert_read_back(journey: &Journey) {
         assert_eq!(deployment["models"], json!([model]));
     }
     let [credentials, deployments] = stored(journey).await;
-    assert_eq!(credentials.as_array().map(Vec::len), Some(5));
-    assert_eq!(deployments.as_array().map(Vec::len), Some(5));
+    assert_eq!(
+        credentials.as_array().map(Vec::len),
+        Some(2 + ADAPTERS.len())
+    );
+    assert_eq!(
+        deployments.as_array().map(Vec::len),
+        Some(2 + ADAPTERS.len())
+    );
     let view = read(journey, "views/deployments").await;
-    assert_eq!(view["deployments"].as_array().map(Vec::len), Some(5));
+    assert_eq!(
+        view["deployments"].as_array().map(Vec::len),
+        Some(2 + ADAPTERS.len())
+    );
     let pricing = read(journey, "views/pricing").await;
     for model in pricing["models"].as_array().expect("models") {
         let price = &model["analytics"]["rates"][0]["price"];

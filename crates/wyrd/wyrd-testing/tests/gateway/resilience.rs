@@ -552,15 +552,26 @@ async fn gateway_cache_remote_preparation() {
     );
 }
 
-/// Serves only a price catalog valuing `gpt-4o` and `deepseek-flash` input at
-/// `input_mtok` from `prices`, so each value is a distinct revision. Cached
-/// `deepseek-flash` input always costs 1.
+/// Serves only a price catalog valuing the input of `gpt-4o` and of the
+/// `DeepSeek`, Mistral and Meta models at `input_mtok` from `prices`, so each
+/// value is a distinct revision. Cached input of the last three always costs 1,
+/// and Google lists a model of Meta's name at 900.
 pub(crate) async fn serve_prices(prices: &MockServer, input_mtok: u32) {
     let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
         {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
          "prices": {"input_mtok": input_mtok, "output_mtok": 15}}
     ]}, {"id": "deepseek", "name": "DeepSeek", "api_pattern": "x", "models": [
         {"id": "deepseek-flash", "match": {"equals": "deepseek-flash"},
+         "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
+    ]}, {"id": "google", "name": "Google", "api_pattern": "x", "models": [
+        {"id": "muse-spark-1.3", "match": {"equals": "muse-spark-1.3"},
+         "prices": {"input_mtok": 900, "output_mtok": 900}}
+    ]}, {"id": "meta", "name": "Meta", "api_pattern": "x", "models": [
+        {"id": "muse-spark-1.3", "match": {"equals": "muse-spark-1.3"},
+         "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 25}}
+    ]}, {"id": "mistral", "name": "Mistral", "api_pattern": "x", "models": [
+        {"id": "mistral-large-4",
+         "match": {"or": [{"equals": "mistral-large-4"}, {"equals": "mistral-large-4-0"}]},
          "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
     ]}]);
     prices.reset().await;

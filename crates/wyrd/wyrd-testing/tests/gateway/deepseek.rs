@@ -358,11 +358,11 @@ async fn built_in_and_custom_deepseek_stay_apart() {
     assert_eq!(call(&journey, &journey.admin, OWN).await, StatusCode::OK);
 }
 
-/// Calls one `DeepSeek` route for `model` as the administrator.
+/// Calls `route` for `model` as the administrator.
 ///
 /// # Panics
 /// Panics when the call cannot be sent or is refused.
-async fn answered(journey: &Journey, route: &str, model: &str) {
+pub(crate) async fn answered(journey: &Journey, route: &str, model: &str) {
     let bearer = [("authorization", format!("Bearer {}", journey.admin))];
     let body = match route {
         "/v1/responses" => json!({"model": model, "input": "hi", "max_output_tokens": 16}),
@@ -409,7 +409,7 @@ async fn input_prices(journey: &Journey) -> [Value; 2] {
 
 /// The governance document valuing nothing itself, with a report-only budget
 /// and `unknown` for calls of unknown cost.
-fn governed(unknown: &str) -> Value {
+pub(crate) fn governed(unknown: &str) -> Value {
     json!({"limits": [], "pricing": [], "unknown_cost": unknown,
         "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
             "amount": "100", "currency": "USD"}]})

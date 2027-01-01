@@ -1,3 +1,4 @@
+mod chat_suppliers;
 mod compatible;
 use wyrd_testing::gateway_harness as harness;
 mod deepseek;

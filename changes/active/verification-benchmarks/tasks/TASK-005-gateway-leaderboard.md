@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-015, REQ-016, REQ-017, REQ-018, REQ-019]

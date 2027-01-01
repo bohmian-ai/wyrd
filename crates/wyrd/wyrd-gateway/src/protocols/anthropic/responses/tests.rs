@@ -149,6 +149,7 @@ async fn a_replayed_turn_translates_to_messages_and_back() {
     else {
         panic!("translated response expected, got {result:?}");
     };
+    assert_eq!(sent.recorded(), (GatewayCallOutcome::Succeeded, None));
     let mut response = parsed(&sent);
     assert!(response["created_at"].take().is_u64());
     assert_eq!(
@@ -183,7 +184,8 @@ async fn a_replayed_turn_translates_to_messages_and_back() {
 }
 
 /// An answer the provider cut short is an incomplete response ending in an
-/// incomplete item, never a completed one.
+/// incomplete item, never a completed one. The attempt is no success either, and
+/// still reports the usage it bills.
 #[tokio::test]
 async fn a_cut_answer_is_incomplete() {
     for (reason, detail) in [
@@ -193,9 +195,16 @@ async fn a_cut_answer_is_incomplete() {
         let server = MockServer::start().await;
         let content = json!([{"type": "text", "text": "Ne"}]);
         let result = buffered(&server, &turn(&json!({})), content, reason).await;
-        let AttemptResult::Completed { body, .. } = result else {
+        let AttemptResult::Completed { body, usage, .. } = result else {
             panic!("response expected, got {result:?}");
         };
+        let recorded = (GatewayCallOutcome::Failed, Some(FailureClass::AfterOutput));
+        assert_eq!(body.recorded(), recorded);
+        let cached = [
+            ("cache_read_input_tokens", 2),
+            ("cache_write_input_tokens", 3),
+        ];
+        assert_eq!(usage.normalized, Some(tokens_with(15, 4, &cached)));
         let response = parsed(&body);
         assert_eq!(response["status"], "incomplete");
         assert_eq!(response["incomplete_details"], json!({"reason": detail}));

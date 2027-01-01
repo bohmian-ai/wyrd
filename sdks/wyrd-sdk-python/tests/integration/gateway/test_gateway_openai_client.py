@@ -20,6 +20,7 @@ from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
 from ...upstream import (
+    ANTHROPIC_MESSAGE,
     IMAGE_BYTES,
     IMAGE_DIGEST,
     Answer,
@@ -1314,13 +1315,26 @@ def test_unfinished_stateless_responses_never_complete(
         Answer(anthropic_sse(bounded)),
         Answer(unfinished_tool_events(), ending="cut"),
         Answer(json.dumps(refusal), status=400, content_type="application/json"),
+        *(
+            Answer(
+                json.dumps({**ANTHROPIC_MESSAGE, "stop_reason": reason}),
+                content_type="application/json",
+            )
+            for reason in ("max_tokens", "refusal")
+        ),
     )
 
     cut: list[Any] = list(client.responses.create(**STATELESS, input="hi", stream=True))
     lost: list[Any] = list(client.responses.create(**STATELESS, input="hi", stream=True))
     with pytest.raises(openai.BadRequestError) as refused:
         client.responses.create(**STATELESS, input="hi")
+    whole = [client.responses.create(**STATELESS, input="hi") for _ in range(2)]
 
+    for answer, reason in zip(whole, ("max_output_tokens", "content_filter"), strict=True):
+        assert (answer.status, answer.output_text) == ("incomplete", "hi")
+        assert answer.incomplete_details is not None and answer.usage is not None
+        assert answer.incomplete_details.reason == reason
+        assert (answer.usage.input_tokens, answer.usage.output_tokens) == (5, 3)
     assert "".join(e.delta for e in cut if e.type == "response.output_text.delta") == "hi"
     assert cut[-1].type == "response.incomplete"
     assert cut[-1].response.incomplete_details.reason == "max_output_tokens"
@@ -1338,6 +1352,8 @@ def test_unfinished_stateless_responses_never_complete(
         ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
         ("failed", set(), 1),
         ("failed", set(), 1),
+        ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
+        ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
     ]
 
 
@@ -1409,17 +1425,26 @@ def test_provider_held_response_state_never_moves_to_another_target(
     )
     token = server.access_token()
     client = openai_client(server, token)
-    upstream.script("/v1/responses", THROTTLED, THROTTLED, THROTTLED)
     turn: dict[str, Any] = {**STATELESS, "model": "openai/gpt-4o", "input": "hi"}
+    file = {"type": "input_file", "file_id": "file_1"}
+    held: list[dict[str, Any]] = [
+        {"previous_response_id": "resp_1"},
+        {"input": [file]},
+        {"input": [{"role": "user", "content": [file]}]},
+        {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]},
+    ]
+    upstream.script("/v1/responses", *[THROTTLED] * (len(held) + 2))
 
-    with pytest.raises(openai.RateLimitError):
-        client.responses.create(**turn, previous_response_id="resp_1")
-    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/responses"]
-    assert upstream.deliveries[0].body["previous_response_id"] == "resp_1"
+    for count, state in enumerate(held, start=1):
+        with pytest.raises(openai.RateLimitError):
+            client.responses.create(**{**turn, **state})
+        assert [d.path for d in upstream.deliveries] == ["/v1/responses"] * count
+        sent = upstream.deliveries[-1].body
+        assert {name: sent[name] for name in state} == state
 
     # The same turn holding its whole conversation does move.
     assert client.responses.create(**turn).output_text == "hi"
-    assert [delivery.path for delivery in upstream.deliveries[1:]] == [
+    assert [delivery.path for delivery in upstream.deliveries[len(held) :]] == [
         "/v1/responses",
         "/v1/responses",
         "/v1/messages",

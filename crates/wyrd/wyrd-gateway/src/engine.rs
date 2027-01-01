@@ -101,43 +101,67 @@ pub struct ProviderAttempt<'a> {
 /// relays its text unchanged. It keeps the reader's allocation, spare
 /// capacity included, rather than shrinking the answer into a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsonAnswer(String);
+pub struct JsonAnswer {
+    /// The JSON text.
+    text: String,
+    /// Whether the text is a translated response the provider cut short.
+    incomplete: bool,
+}
 
 impl JsonAnswer {
     /// Takes answer `text` that a full JSON decode of the adapter accepted,
     /// trimming the surrounding whitespace a [`RawValue`] would not keep.
     pub(crate) fn validated(text: String) -> Self {
         let value = text.trim_matches([' ', '\t', '\n', '\r']);
-        if value.len() == text.len() {
-            Self(text)
+        let text = if value.len() == text.len() {
+            text
         } else {
-            Self(value.into())
+            value.into()
+        };
+        Self {
+            text,
+            incomplete: false,
+        }
+    }
+
+    /// Marks this translated response as cut short by the provider, at its
+    /// output limit or by a refusal. The caller receives it and its usage bills,
+    /// yet the attempt and the call are recorded as failed, as the same answer
+    /// streamed is. A native answer's own status is not read, so it is never
+    /// marked.
+    pub(crate) fn cut_short(self) -> Self {
+        Self {
+            incomplete: true,
+            ..self
         }
     }
 
     /// The JSON text.
     #[must_use]
     pub fn get(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     /// The bytes the text's allocation holds, spare capacity included: what
     /// retaining the answer actually costs.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.text.capacity()
     }
 
     /// Moves the JSON text out.
     #[must_use]
     pub fn into_string(self) -> String {
-        self.0
+        self.text
     }
 }
 
 impl From<Box<RawValue>> for JsonAnswer {
     fn from(raw: Box<RawValue>) -> Self {
-        Self(Box::<str>::from(raw).into_string())
+        Self {
+            text: Box::<str>::from(raw).into_string(),
+            incomplete: false,
+        }
     }
 }
 
@@ -173,6 +197,20 @@ impl ResponseBody {
     #[must_use]
     pub const fn is_stream(&self) -> bool {
         matches!(self, Self::Events(_) | Self::MediaStream { .. })
+    }
+
+    /// How the attempt this answers is recorded, as its outcome and failure
+    /// class: failed when the answer was [cut short](JsonAnswer::cut_short), and
+    /// otherwise successful, provisionally for a stream.
+    pub(crate) const fn recorded(&self) -> (GatewayCallOutcome, Option<FailureClass>) {
+        if let Self::Json(JsonAnswer {
+            incomplete: true, ..
+        }) = self
+        {
+            (GatewayCallOutcome::Failed, Some(FailureClass::AfterOutput))
+        } else {
+            (GatewayCallOutcome::Succeeded, None)
+        }
     }
 }
 
@@ -398,7 +436,8 @@ pub enum FailureClass {
     Upstream,
     /// The provider rejected the request; another attempt would too.
     Rejected,
-    /// Response content already reached the caller.
+    /// The caller has response content: a stream that ended without success, or
+    /// an answer the provider cut short.
     AfterOutput,
     /// The provider never received the request because the deployment's
     /// managed secret awaits background preparation after a key-service
@@ -544,7 +583,8 @@ pub struct AttemptRecord {
 pub struct CallExecution {
     /// Call outcome.
     pub outcome: GatewayCallOutcome,
-    /// Response of the completing attempt.
+    /// Response of the completing attempt. A `Failed` call has one when the
+    /// provider cut that answer short.
     pub response: Option<ResponseBody>,
     /// Model that produced the response.
     pub resolved: Option<ModelRef>,
@@ -834,13 +874,11 @@ impl GatewayEngine {
                     usage,
                     capture,
                 }) => {
-                    if !body.is_stream() {
-                        span.record("outcome", outcome_name(GatewayCallOutcome::Succeeded));
-                    }
+                    let (outcome, failure) = record_answer(&span, &body);
                     self.health.record_success(input.tenant, &deployment.name);
-                    attempts.push(record(GatewayCallOutcome::Succeeded, None, true, usage));
+                    attempts.push(record(outcome, failure, true, usage));
                     return finish(
-                        GatewayCallOutcome::Succeeded,
+                        outcome,
                         attempts,
                         Some((body, candidate.model.clone(), capture)),
                         None,
@@ -1110,6 +1148,23 @@ fn record_interrupted(span: &tracing::Span, outcome: GatewayCallOutcome) {
     }
 }
 
+/// Records on its `span` how an attempt answered with `body` ended, and returns
+/// what [`ResponseBody::recorded`] does. A stream's owner records the span once
+/// the stream ends.
+fn record_answer(
+    span: &tracing::Span,
+    body: &ResponseBody,
+) -> (GatewayCallOutcome, Option<FailureClass>) {
+    let (outcome, failure) = body.recorded();
+    if !body.is_stream() {
+        span.record("outcome", outcome_name(outcome));
+    }
+    if let Some(class) = failure {
+        span.record("failure_class", class.label());
+    }
+    (outcome, failure)
+}
+
 /// Records a failed attempt of `class`: one provider-failure metric and the
 /// `Failed` outcome with its failure class on `span`.
 fn record_failure(span: &tracing::Span, class: FailureClass) {
@@ -1299,6 +1354,48 @@ mod tests {
             .iter()
             .map(|a| (a.deployment.as_str().to_owned(), a.outcome, a.billable))
             .collect()
+    }
+
+    /// An incomplete answer ends the call as failed without another attempt, and
+    /// still reaches the caller with its usage billed and its deployment healthy.
+    ///
+    /// # Panics
+    /// Panics when the call is recorded, answered or retried otherwise.
+    #[tokio::test]
+    async fn an_incomplete_answer_is_returned_and_recorded_as_failed() {
+        let AttemptResult::Completed {
+            body: ResponseBody::Json(body),
+            usage: billed,
+            capture,
+        } = completed()
+        else {
+            unreachable!("the fixture completes with JSON");
+        };
+        let answer = AttemptResult::Completed {
+            body: ResponseBody::Json(body.cut_short()),
+            usage: billed.clone(),
+            capture,
+        };
+        let dispatch = playing(vec![Step::Return(answer), Step::Return(completed())]);
+        let engine = engine(dispatch);
+
+        let execution = run(
+            &engine,
+            &snapshot(),
+            GatewayOperation::ChatCompletions,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(execution.outcome, GatewayCallOutcome::Failed);
+        assert!(execution.response.is_some() && execution.resolved.is_some());
+        let [attempt] = &execution.attempts[..] else {
+            panic!("one attempt expected: {:?}", execution.attempts);
+        };
+        assert_eq!(attempt.outcome, GatewayCallOutcome::Failed);
+        assert_eq!(attempt.failure, Some(FailureClass::AfterOutput));
+        assert_eq!((attempt.billable, &attempt.usage), (true, &billed));
     }
 
     /// Upstream failures of an idempotent call move through deployments and

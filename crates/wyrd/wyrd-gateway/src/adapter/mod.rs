@@ -421,7 +421,13 @@ pub(crate) fn complete(
             );
             if let Caller::Responses(body) = caller {
                 let writer = ResponseWriter::for_body(body, id.to_owned(), model);
-                return translated(usage, anthropic::responses::response(native, &writer));
+                let response = anthropic::responses::response(native, &writer);
+                let completed = response
+                    .as_ref()
+                    .is_none_or(|response| response["status"] == "completed");
+                let (body, usage, decoded) = translated(usage, response)?;
+                let body = if completed { body } else { body.cut_short() };
+                return Ok((body, usage, decoded));
             }
             translated(usage, anthropic::response(native, model))
         }
@@ -440,9 +446,7 @@ pub(crate) fn complete(
             if matches!(caller, Caller::Chat) {
                 return translated(usage, jev::chat_response(&answer, id));
             }
-            to_raw_value(&answer)
-                .map(|body| (body.into(), usage.clone(), None))
-                .map_err(|_| Unmapped::Unrepresentable(usage))
+            translated(usage, Some(answer))
         }
         _ => Err(Unmapped::Unrepresentable(AttemptUsage::default())),
     }

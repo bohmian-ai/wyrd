@@ -587,7 +587,8 @@ impl ProviderDeployment {
     /// Rejects a deployment this release may not store, or whose model
     /// allowlist or capabilities are invalid.
     ///
-    /// The adapter must be [enabled](ProviderAdapter::enabled).
+    /// The adapter must be [enabled](ProviderAdapter::enabled), and `DeepSeek`
+    /// authenticated by bearer, the only way it reads a key.
     /// A present `models` list must be nonempty and unique, and a present
     /// `capabilities` set nonempty with every operation one the adapter
     /// [serves](ProviderAdapter::serves). Credential existence, tenancy, and
@@ -596,13 +597,21 @@ impl ProviderDeployment {
     ///
     /// # Errors
     ///
-    /// Returns [`GatewayContractError`] naming `adapter`, `models` or
+    /// Returns [`GatewayContractError`] naming `adapter`, `auth`, `models` or
     /// `capabilities` for the violated rule.
     pub fn validate(&self) -> Result<(), GatewayContractError> {
         if !self.adapter.enabled() {
             return Err(GatewayContractError::new(
                 "adapter",
                 "is a built-in provider this release does not enable",
+            ));
+        }
+        if matches!(self.adapter, ProviderAdapter::DeepSeek)
+            && !matches!(self.auth, ProviderAuth::Bearer { .. })
+        {
+            return Err(GatewayContractError::new(
+                "auth",
+                "must be a bearer credential, the only key DeepSeek reads",
             ));
         }
         if let Some(models) = &self.models {
@@ -1032,6 +1041,12 @@ mod tests {
             "auth": {"bearer": {"credential": "a-key"}}, "access": "open"});
         let built_in = decode(document.clone());
         built_in.validate().expect("the built-in is written");
+        let header = json!({"api_key_header": {"header": "x-api-key", "credential": "a-key"}});
+        for auth in [header, json!("none")] {
+            let other = json!({"name": "deepseek", "adapter": "deepseek", "auth": auth});
+            let refused = decode(other).validate().expect_err("only a bearer is read");
+            assert_eq!(refused.field, "auth");
+        }
         assert_eq!(serde_json::to_value(&built_in).expect("encodes"), document);
         let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
         let own = decode(json!({"name": "own", "adapter": compatible, "auth": "none"}));

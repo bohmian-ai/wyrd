@@ -38,6 +38,7 @@ expression: "common::google_response(skald_spec::wire::google_generate::GoogleFi
   "usage_metadata": {
     "prompt_token_count": 8,
     "candidates_token_count": 5,
+    "tool_use_prompt_token_count": 0,
     "total_token_count": 13,
     "cached_content_token_count": 2,
     "thoughts_token_count": 1

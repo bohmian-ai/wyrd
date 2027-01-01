@@ -4,10 +4,9 @@
 //! This module owns the order an Anthropic answer's events come in: the relay
 //! hands it every event and never reads one itself.
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use skald_spec::wire::anthropic_messages::{
-    AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields, AnthropicUsage,
+    AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields,
 };
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoiceDelta, OpenAiToolCallDelta, OpenAiToolFunctionCallDelta,
@@ -16,6 +15,7 @@ use skald_spec::wire::openai_chat::{
 use super::finish;
 use super::responses::StreamedItems;
 use crate::protocols::openai::{ChatChunks, ResponseWriter, chat};
+use crate::protocols::usage::TokenCounts;
 use crate::protocols::{Retained, Translated, Untranslated};
 
 /// Where a stream stands between its `message_start` and its last chunk.
@@ -181,7 +181,7 @@ impl AnthropicStream {
     }
 
     /// The next events a stream owes its caller after `message_stop`, with the
-    /// usage its events `merged`, or none before `message_stop` and once all are
+    /// accepted `counts` of its usage, or none before `message_stop` and once all are
     /// taken.
     ///
     /// Chat receives an empty argument object for each completed call that
@@ -190,14 +190,12 @@ impl AnthropicStream {
     ///
     /// Each call builds one chunk, or one item's events, so the caller delivers
     /// them before the next exist.
-    pub(crate) fn tail(&mut self, merged: &Value) -> Vec<Translated> {
+    pub(crate) fn tail(&mut self, counts: Option<&TokenCounts>) -> Vec<Translated> {
         let Phase::Ending(reason) = self.phase else {
             return Vec::new();
         };
         if let Writer::Responses(items) = &mut self.writer {
-            let usage = AnthropicUsage::deserialize(merged)
-                .map_or(Value::Null, |usage| super::responses::usage(&usage));
-            let (events, last) = items.tail(reason, usage, &self.calls);
+            let (events, last) = items.tail(reason, counts, &self.calls);
             if last {
                 self.phase = Phase::Finished;
             }

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::wire::common::TokenUsage;
+use crate::wire::common::{TokenUsage, present};
 
 /// Most questions one request may ask.
 pub const GOOGLE_DECISIONS_MAX_QUESTIONS: usize = 1_000;
@@ -282,9 +282,14 @@ pub struct GoogleDecisionsUsage {
     pub input_tokens_by_modality: Vec<GoogleDecisionsModalityTokens>,
     /// Output tokens; always zero today.
     pub total_output_tokens: u64,
-    /// Input plus output tokens.
-    #[serde(default)]
-    pub total_tokens: u64,
+    /// Input plus output tokens, or `None` when not reported; it may not be
+    /// `null`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_tokens: Option<u64>,
 }
 
 /// Input tokens of one modality.
@@ -623,9 +628,7 @@ mod tests {
     /// including Jev's criteria fields, which are not Google's.
     #[test]
     fn bad_forms_and_bounds_are_rejected() {
-        let noul = json!({"q": {"type": "noul", "instructions": "x"}});
-        let with = |input: Value, questions: Value| json!({"model": "gemini-decision-1", "input": input, "questions": questions});
-        let ask = |questions: Value| with(json!("context"), questions);
+        let ask = |questions: Value| json!({"model": "gemini-decision-1", "input": "context", "questions": questions});
         let options: Map<String, Value> = (0..256).map(|i| (format!("o{i}"), json!("d"))).collect();
         let many: Map<String, Value> = (0..1001)
             .map(|i| {
@@ -678,6 +681,19 @@ mod tests {
                 ask(json!({"q": {"type": "score", "instructions": "x", "criteria": ["a", ""]}})),
                 "levels must be non-empty",
             ),
+        ] {
+            let error = checked(body).expect_err(needle);
+            assert!(error.contains(needle), "{error} should mention {needle}");
+        }
+    }
+
+    /// Bad inputs and members Google does not take fail with the offending
+    /// member named.
+    #[test]
+    fn bad_inputs_and_members_are_rejected() {
+        let noul = json!({"q": {"type": "noul", "instructions": "x"}});
+        let with = |input: Value, questions: Value| json!({"model": "gemini-decision-1", "input": input, "questions": questions});
+        for (body, needle) in [
             (
                 with(
                     json!({"type": "image", "uri": "gs://bucket/a.png", "mime_type": "image/png"}),

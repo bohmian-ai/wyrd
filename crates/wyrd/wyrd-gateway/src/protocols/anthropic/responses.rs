@@ -7,7 +7,7 @@
 use serde_json::{Map, Value, json};
 use skald_spec::wire::anthropic_messages::{
     AnthropicContentBlock, AnthropicMessage, AnthropicMessagesRequest, AnthropicMessagesResponse,
-    AnthropicMessagesSettings, AnthropicSystem, AnthropicToolResultContent, AnthropicUsage,
+    AnthropicMessagesSettings, AnthropicSystem, AnthropicToolResultContent,
 };
 use skald_spec::wire::openai_responses::{
     OpenAiEasyMessageContent, OpenAiFunctionCallOutputView, OpenAiResponseContentPart,
@@ -20,8 +20,9 @@ use skald_spec::wire::openai_responses::{
 };
 
 use super::stream::StreamedCall;
-use super::{ADAPTER, MAX_TEMPERATURE, finish, function_tool, input_tokens, say, sequential, text};
+use super::{ADAPTER, MAX_TEMPERATURE, finish, function_tool, say, sequential, text};
 use crate::protocols::openai::{ResponseWriter, chat, responses};
+use crate::protocols::usage::TokenCounts;
 use crate::protocols::{Retained, UnsupportedRequest, Untranslated};
 use crate::request::RequestJson;
 
@@ -475,7 +476,9 @@ fn choice(choice: OpenAiResponsesToolChoice) -> Option<Value> {
     }
 }
 
-/// Translates an Anthropic answer into the response `writer` names.
+/// Translates an Anthropic answer into the response `writer` names, reporting
+/// its accepted `counts`, or null usage without any. `native`'s own usage is not
+/// read.
 ///
 /// Each nonempty text block and each `tool_use` block becomes one output item,
 /// in order. An answer cut short is `incomplete`, and so is its last item.
@@ -484,6 +487,7 @@ fn choice(choice: OpenAiResponsesToolChoice) -> Option<Value> {
 /// missing stop reason, none of which a response represents here.
 pub(crate) fn response(
     native: AnthropicMessagesResponse,
+    counts: Option<&TokenCounts>,
     writer: &ResponseWriter,
 ) -> Option<Value> {
     let finish = finish(&native.stop_reason?)?;
@@ -509,26 +513,12 @@ pub(crate) fn response(
     if let Some(last) = output.last_mut() {
         last["status"] = json!(responses::status(finish));
     }
-    Some(writer.response(Some(finish), output, usage(&native.usage)))
+    Some(writer.response(Some(finish), output, usage(counts)))
 }
 
-/// Responses usage of Anthropic token counts: cache tokens count toward input,
-/// with reads and writes reported apart. Null when a total overflows.
-pub(super) fn usage(usage: &AnthropicUsage) -> Value {
-    let totals = input_tokens(usage)
-        .and_then(|input| Some((input, input.checked_add(usage.output_tokens)?)));
-    totals.map_or(Value::Null, |(input, total)| {
-        json!({
-            "input_tokens": input,
-            "input_tokens_details": {
-                "cached_tokens": usage.cache_read_input_tokens,
-                "cache_write_tokens": usage.cache_creation_input_tokens,
-            },
-            "output_tokens": usage.output_tokens,
-            "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": total,
-        })
-    })
+/// Responses usage of accepted `counts`, null without any.
+fn usage(counts: Option<&TokenCounts>) -> Value {
+    counts.map_or(Value::Null, TokenCounts::responses)
 }
 
 /// The output items of one streamed answer, written as Responses events.
@@ -686,11 +676,11 @@ impl StreamedItems {
 
     /// The next events owed once the answer ended with the Chat Completions
     /// `finish` reason: those closing one more item, or else the finished
-    /// response with its `usage`, and whether that was the last.
+    /// response with its accepted `counts`, and whether that was the last.
     pub(super) fn tail(
         &mut self,
         finish: &str,
-        usage: Value,
+        counts: Option<&TokenCounts>,
         calls: &[StreamedCall],
     ) -> (Vec<Value>, bool) {
         let open = self.items.iter().position(|item| item.status.is_none());
@@ -700,7 +690,7 @@ impl StreamedItems {
         let output = (0..self.items.len())
             .filter_map(|index| self.item(index, calls))
             .collect();
-        (vec![self.writer.ended(finish, output, usage)], true)
+        (vec![self.writer.ended(finish, output, usage(counts))], true)
     }
 
     /// Closes the item at `index` with `status`. A completed call that streamed

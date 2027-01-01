@@ -685,6 +685,15 @@ fn event(parts: &Value, finish: Option<&str>) -> Value {
 ///
 /// Panics when the stream does not open or end with `[DONE]`.
 async fn turn(sent: &[Value]) -> (Vec<Value>, StreamEnd) {
+    turn_asking(sent, &json!({})).await
+}
+
+/// Streams the turn [`turn`] does for a request with `extra` members.
+///
+/// # Panics
+///
+/// Panics when the stream does not open or end with `[DONE]`.
+async fn turn_asking(sent: &[Value], extra: &Value) -> (Vec<Value>, StreamEnd) {
     let mut body = String::new();
     for event in sent {
         write!(body, "data: {event}\r\n\r\n").expect("a string accepts every write");
@@ -696,7 +705,7 @@ async fn turn(sent: &[Value]) -> (Vec<Value>, StreamEnd) {
         IngressDialect::OpenAi,
         &verified(),
         "key",
-        &tool_turn(&json!({})),
+        &tool_turn(extra),
     )
     .await;
     let mut frames = payloads(&bytes);
@@ -775,6 +784,59 @@ async fn interleaved_calls_keep_their_own_identity_and_signature() {
     );
     let (chunks, _) = turn(&[cut]).await;
     assert_eq!(chunks[0]["choices"][0]["finish_reason"], "length");
+}
+
+/// A caller who asks for usage gets a usage chunk exactly when accounting has
+/// usage. Usage Google leaves out, or sends malformed on any event, costs
+/// neither the answer nor its finish, and is not reported as zero.
+///
+/// # Panics
+///
+/// Panics when the answer is lost or the two usages disagree.
+#[tokio::test]
+async fn a_streamed_usage_chunk_needs_accepted_usage() {
+    let counted = json!({"promptTokenCount": 10, "candidatesTokenCount": 9});
+    for (first, last, known) in [
+        (None, Some(counted.clone()), true),
+        (Some(json!([10, 9])), Some(counted.clone()), true),
+        (None, None, false),
+        (None, Some(json!({})), false),
+        (Some(counted.clone()), Some(json!("19")), false),
+        (Some(counted), Some(json!({"totalTokenCount": null})), false),
+    ] {
+        let mut sent = [
+            event(&json!([{"text": "h"}]), None),
+            event(&json!([{"text": "i"}]), Some("STOP")),
+        ];
+        for (event, usage) in sent.iter_mut().zip([&first, &last]) {
+            let members = event.as_object_mut().expect("object");
+            members.remove("usageMetadata");
+            members.extend(
+                usage
+                    .clone()
+                    .map(|usage| ("usageMetadata".to_owned(), usage)),
+            );
+        }
+        let asked = json!({"stream_options": {"include_usage": true}});
+        let (chunks, end) = turn_asking(&sent, &asked).await;
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "hi", "{sent:?}");
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop", "{sent:?}");
+        assert_eq!(end.outcome, GatewayCallOutcome::Succeeded, "{sent:?}");
+        assert_eq!(
+            end.usage.normalized,
+            known.then(|| tokens(10, 9)),
+            "{sent:?}"
+        );
+        let reported: Vec<&Value> = chunks[2..].iter().map(|chunk| &chunk["usage"]).collect();
+        assert_eq!(reported.len(), usize::from(known), "{sent:?}");
+        for usage in reported {
+            assert_eq!(usage["total_tokens"], 19, "{sent:?}");
+        }
+    }
 }
 
 /// A stream that ends early, repeats or garbles a call, or names a choice twice

@@ -238,6 +238,8 @@ pub enum GatewayInputModality {
 pub enum GatewayCacheControl {
     /// Anthropic `cache_control` markers on content blocks.
     CacheControlMarkers,
+    /// `OpenAI` `prompt_cache_key`.
+    PromptCacheKey,
 }
 
 /// One request feature a combination is made of.
@@ -274,9 +276,16 @@ pub enum GatewayFeature {
     StoredOutput,
     /// `store: false`, with the whole conversation sent in every request.
     StatelessReplay,
-    /// `response_format`, or Responses `text.format`, of type `json_object`.
+    /// Any JSON object: `response_format`, or Responses `text.format`, of type
+    /// `json_object`.
     JsonObject,
-    /// `response_format`, or Responses `text.format`, of type `json_schema`.
+    /// Output under a JSON Schema: `response_format`, or Responses
+    /// `text.format`, of type `json_schema`. A request translated for another
+    /// supplier is refused, naming the keyword, when that supplier would not
+    /// enforce its schema as written. Closed objects with required scalar
+    /// properties and string enums are always accepted where the feature is.
+    /// Anthropic does not guarantee the capitalization of enum values on
+    /// `claude-sonnet-4-6`, so compare them there without regard to case.
     JsonSchema,
     /// `reasoning_effort`, or Responses `reasoning`.
     ReasoningEffort,

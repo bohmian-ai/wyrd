@@ -4,14 +4,15 @@
 //! A caller's `OpenAI` body reaches an `OpenAI`-protocol provider unchanged,
 //! so this module checks requests and reads answers without rebuilding either.
 //! [`chat`] also reads a Chat Completions request for the protocols that
-//! translate it, and [`ChatChunks`] writes their streams back. [`responses`]
-//! does both for a Responses request.
+//! translate it, [`schema`] the JSON Schema it carries, and [`ChatChunks`] writes
+//! their streams back. [`responses`] reads and writes a Responses request's.
 
 pub(crate) mod batch;
 pub(crate) mod chat;
 pub(crate) mod embeddings;
 pub(crate) mod media;
 pub(crate) mod responses;
+pub(crate) mod schema;
 mod stream;
 mod usage;
 
@@ -28,7 +29,9 @@ pub(crate) use stream::{
     ChatChunks, DONE_FRAME, chat_error_frame, chat_terminal, event_usage, has_content,
     responses_error_frame, responses_terminal,
 };
-pub(crate) use usage::{USAGE_SUBSETS, counts};
+pub(crate) use usage::{
+    CHAT_USAGE_MEMBERS, RESPONSES_USAGE_MEMBERS, chat_counts, embedding_counts, responses_counts,
+};
 
 /// Checks a native `body` of `operation` before it passes through. Only
 /// Embeddings bodies have bounds to check; the provider judges the rest.

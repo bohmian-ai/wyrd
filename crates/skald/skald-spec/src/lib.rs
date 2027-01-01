@@ -2,6 +2,8 @@
 //!
 //! Pure Rust. No IO. No async. No PyO3. No HTTP clients.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 pub mod adapter;
 pub mod authoring;
 pub mod context;
@@ -299,7 +301,8 @@ pub(crate) mod common {
             usage_metadata: Some(GoogleUsageMetadata {
                 prompt_token_count: 8,
                 candidates_token_count: 5,
-                total_token_count: 13,
+                total_token_count: Some(13),
+                tool_use_prompt_token_count: 0,
                 cached_content_token_count: 2,
                 thoughts_token_count: 1,
             }),

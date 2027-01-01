@@ -309,6 +309,23 @@ async fn streamed_items_keep_their_order_identifiers_and_arguments() {
     assert_eq!(relay.usage.normalized, Some(tokens_with(10, 9, &[])));
 }
 
+/// Streamed usage that cannot be accepted leaves both the finished response
+/// and accounting without usage, and never costs the caller the answer.
+#[tokio::test]
+async fn unaccepted_streamed_usage_is_null_in_the_finished_response() {
+    let mut last = stop("end_turn");
+    last["usage"] = json!({"output_tokens": "9"});
+    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}});
+    let (events, relay) = stream(&[text(0), delta, end(0), last], true).await;
+    let finished = events.last().expect("terminal");
+    assert_eq!(finished["type"], "response.completed");
+    let response = &finished["response"];
+    assert_eq!(response["output"][0]["content"][0]["text"], "Hi");
+    assert_eq!(response["usage"], Value::Null);
+    assert_eq!(relay.outcome, GatewayCallOutcome::Succeeded);
+    assert_eq!(relay.usage.normalized, None);
+}
+
 /// A stream the provider cut at its limit or refused ends incomplete and
 /// failed, with the usage it reported, and the call it cut is never closed as
 /// one the caller may run.

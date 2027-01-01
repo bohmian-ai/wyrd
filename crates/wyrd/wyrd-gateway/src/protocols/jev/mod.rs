@@ -22,7 +22,7 @@ use skald_spec::wire::openai_chat::{
 
 use super::UnsupportedRequest;
 use super::openai::chat;
-use super::usage::{TokenCounts, typed};
+use super::usage::{TokenCounts, TokenSubsets, typed};
 use crate::request::RequestJson;
 
 /// Jev request carried in a chat message's text: the typed request without
@@ -139,25 +139,31 @@ fn text<'a>(content: &OpenAiMessageContentView<'a>) -> Option<Cow<'a, str>> {
     }
 }
 
-/// Returns a Jev `answer` as a Chat Completion named `id`.
+/// Decodes a `systemone` `answer` whose usage was already read and was
+/// `counted` or not. Usage that was not is left out, so it never costs the
+/// caller the answer.
+///
+/// # Errors
+///
+/// Returns the decode error of anything else that is not a Jev answer.
+pub(crate) fn answer(mut answer: Value, counted: bool) -> serde_json::Result<JevResponse> {
+    if !counted && let Some(members) = answer.as_object_mut() {
+        members.remove("usage");
+    }
+    serde_json::from_value(answer)
+}
+
+/// Returns a Jev `answer` as a Chat Completion named `id` reporting `usage`.
 ///
 /// The sole assistant message carries the JSON text of the whole typed
-/// answer; the envelope names the model that answered. Jev usage maps to
-/// `prompt_tokens` and `completion_tokens` and stays absent when Jev omits
-/// it. Returns `None` when the answer does not serialize or its token total
-/// overflows.
-pub(crate) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChatResponse> {
+/// answer; the envelope names the model that answered. Returns `None` when the
+/// answer does not serialize.
+pub(crate) fn chat_response(
+    answer: &JevResponse,
+    usage: Option<OpenAiUsage>,
+    id: &str,
+) -> Option<OpenAiChatResponse> {
     let content = serde_json::to_string(answer).ok()?;
-    let usage = match &answer.usage {
-        Some(usage) => Some(OpenAiUsage {
-            prompt_tokens: usage.input_tokens,
-            completion_tokens: usage.output_tokens,
-            total_tokens: usage.input_tokens.checked_add(usage.output_tokens)?,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
-        }),
-        None => None,
-    };
     Some(OpenAiChatResponse {
         id: id.to_owned(),
         object: "chat.completion".to_owned(),
@@ -179,13 +185,17 @@ pub(crate) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChat
     })
 }
 
-/// Token totals of a Jev usage `object`, or `None` when it does not decode.
+/// Token counts of a Jev usage `object`, or `None` when it does not decode or
+/// overflows.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
-    typed::<JevUsage>(object).map(|(usage, json)| TokenCounts {
-        input: usage.input_tokens,
-        output: Some(usage.output_tokens),
+    let (usage, json) = typed::<JevUsage>(object)?;
+    TokenCounts::new(
+        usage.input_tokens,
+        Some(usage.output_tokens),
+        None,
+        TokenSubsets::default(),
         json,
-    })
+    )
 }
 
 /// The provider's message in a Jev error `body`, if it carries one.

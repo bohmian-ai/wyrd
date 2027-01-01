@@ -7,6 +7,18 @@ use serde_json::{Map, Value};
 
 use crate::wire::borrowed::{Borrowed, IgnoredObject};
 
+/// Decodes a member that was sent, so `null` is refused like any other value
+/// that is not a `T` and only an omitted member reads as `None`.
+///
+/// # Errors
+///
+/// Returns the deserializer's error for a value that is not a `T`.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Reduced finish reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

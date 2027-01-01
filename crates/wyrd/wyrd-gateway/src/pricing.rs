@@ -295,7 +295,7 @@ impl<'a> PricedModel<'a> {
 }
 
 /// The parent dimension `dimension` counts a part of, if it is a subset.
-fn subset_parent(dimension: &str) -> Option<&'static str> {
+pub(crate) fn subset_parent(dimension: &str) -> Option<&'static str> {
     GATEWAY_USAGE_SUBSETS
         .iter()
         .find(|(subset, _)| *subset == dimension)

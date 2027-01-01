@@ -173,7 +173,7 @@ impl CallPlan {
     /// matter of representation: it refuses the call as [`Self::check_history`]
     /// describes instead of moving it to a fallback.
     ///
-    /// A Responses body that refers to state its provider holds is first
+    /// A Responses body that refers to anything its provider holds is first
     /// [pinned](Self::pin) to the requested deployment: no other one has that
     /// state, so a fallback could only fail or answer without it.
     ///
@@ -190,7 +190,11 @@ impl CallPlan {
         media: Option<&MediaRequest>,
     ) -> Result<(), UnsupportedRequest> {
         let operation = self.operation;
-        if operation == GatewayOperation::Responses && responses::holds_state(body) {
+        // Without another candidate there is nothing to read the body for.
+        if operation == GatewayOperation::Responses
+            && self.candidates.iter().any(|c| c.model != self.requested)
+            && responses::holds_state(body)
+        {
             self.pin(&self.requested.deployment.clone());
         }
         // One verdict on the history serves every candidate.
@@ -664,6 +668,40 @@ mod tests {
                 (Ok(()), vec![native[0].clone()])
             );
             assert_eq!(retained(claude, state), (Err(member.to_owned()), vec![]));
+        }
+        let file = json!({"type": "input_file", "file_id": "file_1"});
+        let output = |parts: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
+        let reasoning = |extra: &str| json!({"input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": extra}, {"role": "user", "content": "hi"}]});
+        let tool = |tool: Value| json!({"tools": [tool]});
+        let mut stored = reasoning("");
+        stored["input"][0]["encrypted_content"] = Value::Null;
+        for state in [
+            json!({"input": [file]}),
+            json!({"input": [{"role": "user", "content": [file]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a \"b\""}, file]}]}),
+            output(json!([file])),
+            stored,
+            tool(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
+            tool(json!({"type": "code_interpreter", "container": "cntr_1"})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_1"]}}),
+            ),
+        ] {
+            let kept = retained("chat/gpt-4o", state.clone());
+            assert_eq!(kept, (Ok(()), vec![native[0].clone()]), "{state}");
+            assert_eq!(retained(claude, state.clone()).1, [""; 0], "{state}");
+        }
+        for held_by_none in [
+            json!({"input": [{"role": "user", "content": "file_id"}]}),
+            output(json!([{"type": "input_text", "text": "3 C"}])),
+            reasoning("gAAA"),
+            tool(json!({"type": "file_search", "vector_store_ids": []})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
+            ),
+        ] {
+            let (_, kept) = retained("chat/gpt-4o", held_by_none.clone());
+            assert!(kept.contains(&native[1]), "{held_by_none}: {kept:?}");
         }
         let (kept, candidates) = retained("chat/gpt-4o", json!({"previous_response_id": null}));
         assert_eq!((kept, candidates.len()), (Ok(()), 3));

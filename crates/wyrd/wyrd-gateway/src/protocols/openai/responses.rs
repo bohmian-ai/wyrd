@@ -6,6 +6,7 @@
 //! contract reads past, and the writer. What a target makes of a request stays
 //! in the target's own protocol module.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -20,8 +21,8 @@ use super::chat::{Pairing, Unpaired, now};
 use crate::protocols::{Retained, UnsupportedRequest, Untranslated};
 use crate::request::RequestJson;
 
-/// Members that make a call continue or use state one provider account holds,
-/// which no other deployment can serve.
+/// Members that make a call continue a conversation, or use a prompt, one
+/// provider account holds.
 const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 
 /// Request members a response object repeats, each with the value it reports
@@ -62,8 +63,23 @@ fn not_responses(error: serde_json::Error) -> UnsupportedRequest {
     UnsupportedRequest::new("body", format!("is not a valid Responses request: {error}"))
 }
 
-/// Whether a Responses `body` refers to state its requested provider holds.
+/// Whether a Responses `body` refers to anything its requested provider account
+/// holds, which no other deployment can serve: a conversation it
+/// [continues](continues), an uploaded file, a vector store, a code container,
+/// or a reasoning item sent by identifier without its content.
+///
+/// A body whose lists cannot be read counts as referring to such state, so the
+/// requested deployment alone judges it.
 pub(crate) fn holds_state(body: &RequestJson) -> bool {
+    continues(body)
+        || body
+            .view::<Members<'_>>()
+            .map_or(true, |members| members.refer_to_state())
+}
+
+/// Whether a Responses `body` continues a conversation, or uses a prompt, its
+/// requested provider holds, so that earlier turns are not in the body.
+fn continues(body: &RequestJson) -> bool {
     PROVIDER_STATE
         .iter()
         .any(|name| body.member(name).is_some_and(|member| !member.is_null()))
@@ -72,15 +88,15 @@ pub(crate) fn holds_state(body: &RequestJson) -> bool {
 /// Checks that the function calls and results a Responses `body` replays pair
 /// up, as [`Pairing`] requires.
 ///
-/// A body that refers to provider state is left alone: its earlier calls are
-/// not in it.
+/// A body that [`continues`] a conversation the provider holds is left alone:
+/// its earlier calls are not in it.
 ///
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming the call or result item at fault, and
 /// what [`view`] returns.
 pub(crate) fn history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-    if holds_state(body) {
+    if continues(body) {
         return Ok(());
     }
     let OpenAiResponsesInputView::Items(items) = view(body)?.input else {
@@ -145,33 +161,91 @@ const TOOL_MEMBERS: [&str; 5] = ["type", "name", "description", "parameters", "s
 
 /// The object lists of a Responses body, read by member name only.
 #[derive(Deserialize)]
-struct Members {
+struct Members<'a> {
     /// The conversation.
-    input: Member,
+    #[serde(borrow)]
+    input: Member<'a>,
     /// The offered tools.
-    #[serde(default)]
-    tools: Option<Member>,
+    #[serde(borrow, default)]
+    tools: Option<Member<'a>>,
 }
 
-/// What one member holds, as far as finding a dropped member needs.
+/// The members of one JSON object by name.
+type Object<'a> = BTreeMap<Cow<'a, str>, Member<'a>>;
+
+/// What one member holds, as far as finding a dropped member or a reference to
+/// provider state needs.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Member {
+enum Member<'a> {
     /// Null, which says nothing.
     Null(()),
+    /// Text, borrowed unless it was written with escapes.
+    Text(#[serde(borrow)] Cow<'a, str>),
     /// A list of objects. An empty one, such as an answer's `annotations`,
     /// says nothing.
-    Objects(Vec<BTreeMap<String, Member>>),
+    Objects(#[serde(borrow)] Vec<Object<'a>>),
+    /// One object.
+    Object(#[serde(borrow)] Object<'a>),
     /// Anything else.
     Other(IgnoredAny),
 }
 
-impl Member {
+/// Whether `object` has a member `name` that says something.
+fn says(object: &Object<'_>, name: &str) -> bool {
+    object.get(name).is_some_and(|member| !member.silent())
+}
+
+impl Members<'_> {
+    /// Whether an item, a part of one, or a tool refers to something the
+    /// provider holds.
+    fn refer_to_state(&self) -> bool {
+        self.input.objects().iter().any(item_refers)
+            || self.tools.iter().flat_map(Member::objects).any(tool_refers)
+    }
+}
+
+/// Whether an input `item` refers to something the provider holds: an uploaded
+/// file, in the item or in one of its parts, or reasoning named by identifier
+/// without the encrypted content that would let another account read it.
+fn item_refers(item: &Object<'_>) -> bool {
+    let reasoning = matches!(item.get("type"), Some(Member::Text(kind)) if kind == "reasoning");
+    says(item, "file_id")
+        || (reasoning && says(item, "id") && !says(item, "encrypted_content"))
+        || ["content", "output"]
+            .iter()
+            .filter_map(|name| item.get(*name))
+            .flat_map(Member::objects)
+            .any(|part| says(part, "file_id"))
+}
+
+/// Whether a `tool` refers to something the provider holds: vector stores to
+/// search, or a code container, named or to be given uploaded files. A container
+/// the provider is to create refers to nothing.
+fn tool_refers(tool: &Object<'_>) -> bool {
+    let container = match tool.get("container") {
+        Some(Member::Text(_)) => true,
+        Some(Member::Object(container)) => says(container, "file_ids"),
+        _ => false,
+    };
+    container || says(tool, "vector_store_ids")
+}
+
+impl<'a> Member<'a> {
+    /// Whether this member says nothing: null or an empty list.
+    fn silent(&self) -> bool {
+        match self {
+            Self::Null(()) => true,
+            Self::Objects(objects) => objects.is_empty(),
+            Self::Text(_) | Self::Object(_) | Self::Other(_) => false,
+        }
+    }
+
     /// The listed objects, or none.
-    fn objects(&self) -> &[BTreeMap<String, Self>] {
+    fn objects(&self) -> &[Object<'a>] {
         match self {
             Self::Objects(objects) => objects,
-            Self::Null(()) | Self::Other(_) => &[],
+            _ => &[],
         }
     }
 
@@ -182,14 +256,9 @@ impl Member {
             .iter()
             .enumerate()
             .find_map(|(index, object)| {
-                let (name, _) = object.iter().find(|(name, member)| {
-                    let silent = match member {
-                        Self::Null(()) => true,
-                        Self::Objects(objects) => objects.is_empty(),
-                        Self::Other(_) => false,
-                    };
-                    !silent && !known.contains(&name.as_str())
-                })?;
+                let (name, _) = object
+                    .iter()
+                    .find(|(name, member)| !member.silent() && !known.contains(&name.as_ref()))?;
                 Some(format!("{list}[{index}].{name}"))
             })
     }

@@ -68,9 +68,12 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 ## Execution record
 
 **Pinned reader-only build: `017b2df068ca3eb827faf4bb9b6d1e82900ce9ca`.**
-Base and older build: `83719c25a08f9103bc653cd33ef874b097718dd0`, which is merged. Commits after
-the pinned one change this file only. If the branch is squashed, pin the merge
-commit instead and rerun the lane on it: the lane needs a commit it can check out.
+Base and older build: `83719c25a08f9103bc653cd33ef874b097718dd0`, which is merged.
+After the pinned commit, `6c2a39062f35aa82501d6a6eb00aae6516f3d3c1` changes only
+doc comments in `wyrd-server-gateway/src/service.rs` and the other commits change
+this file only, so the tested cutover code is unchanged. If the branch is
+squashed, pin the merge commit instead and rerun the lane on it: the lane needs a
+commit it can check out.
 
 - **Design.** `wyrd-spec` owns one list of reserved identities and one of those
   this release only reads. The write documents' own `validate` refuses the
@@ -132,7 +135,9 @@ commit instead and rerun the lane on it: the lane needs a commit it can check ou
   team deployment page.
 - **Rustdoc.** `put_credential`, `prepare_credential` and `pricing_view` state
   their cancellation and retry behavior, including that a credential commit
-  precedes cache warming.
+  precedes cache warming. `6c2a39062f` corrects the retry text: only a managed
+  secret is sealed again, and a repeat sets `rotated_at` only when the
+  credential is already stored.
 - **Commands on `017b2df068`, base `83719c25a0`, all exit 0.** `dev:test` for
   `wyrd-spec` gateway (27) and `wyrd-gateway` (131); `wyrd-server-gateway --lib`
   under Postgres (117); `test:gateway:native` (34 Rust including `identities::`,
@@ -140,6 +145,11 @@ commit instead and rerun the lane on it: the lane needs a commit it can check ou
   `wyrd-server-gateway` and `wyrd-testing`, all targets and features;
   `fmt:check`, `lint:workspace:governance`, `py:lints`, `docs:check`,
   `git diff --check origin/main HEAD`.
+- **Commands on `6c2a39062f`, all exit 0.** `fmt:check`, Clippy `-D warnings` on
+  `wyrd-server-gateway` with all targets and features,
+  `lint:workspace:governance` (base `83719c25a0`) and
+  `git diff --check origin/main HEAD`. No behavior changed, so no behavioral or
+  cutover run was repeated.
 - **Commands before the merge, not rerun.** On `1ff94ad365`: workspace `lints`,
   `codegen:check`. On `70a21e277e`: `test_gateway_admin.py` (11),
   `test:principals:integration`, `check:deps`. Earlier: `py:typecheck`,

@@ -25,6 +25,13 @@ use crate::request::RequestJson;
 /// provider account holds.
 const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 
+/// Members of an item or a tool, at any depth, that name something one provider
+/// account holds: uploaded files, vector stores, or a private MCP tunnel.
+///
+/// An MCP `connector_id` is not one: it names a public service, reached with
+/// the caller's own authorization.
+const HELD: [&str; 4] = ["file_id", "file_ids", "vector_store_ids", "tunnel_id"];
+
 /// Request members a response object repeats, each with the value it reports
 /// when the caller gave none.
 const REPEATED: [(&str, &str); 6] = [
@@ -65,13 +72,17 @@ fn not_responses(error: serde_json::Error) -> UnsupportedRequest {
 
 /// Whether a Responses `body` refers to anything its requested provider account
 /// holds, which no other deployment can serve: a conversation it
-/// [continues](continues), an uploaded file, a vector store, a code container,
-/// or a reasoning item sent by identifier without its content.
+/// [continues](continues), a response it compares prompt caching with, an
+/// uploaded file, a vector store, a code container, an MCP tunnel, or a
+/// reasoning item sent by identifier without its content.
 ///
 /// A body whose lists cannot be read counts as referring to such state, so the
 /// requested deployment alone judges it.
 pub(crate) fn holds_state(body: &RequestJson) -> bool {
     continues(body)
+        || body
+            .member("prompt_cache_options")
+            .is_some_and(|options| !options["comparison_response_id"].is_null())
         || body
             .view::<Members<'_>>()
             .map_or(true, |members| members.refer_to_state())
@@ -205,30 +216,35 @@ impl Members<'_> {
     }
 }
 
-/// Whether an input `item` refers to something the provider holds: an uploaded
-/// file, in the item or in one of its parts, or reasoning named by identifier
-/// without the encrypted content that would let another account read it.
+/// Whether an input `item` refers to something the provider holds: anything it
+/// [names](names_held), or reasoning sent by identifier without the encrypted
+/// content that stands for it.
 fn item_refers(item: &Object<'_>) -> bool {
     let reasoning = matches!(item.get("type"), Some(Member::Text(kind)) if kind == "reasoning");
-    says(item, "file_id")
-        || (reasoning && says(item, "id") && !says(item, "encrypted_content"))
-        || ["content", "output"]
-            .iter()
-            .filter_map(|name| item.get(*name))
-            .flat_map(Member::objects)
-            .any(|part| says(part, "file_id"))
+    names_held(item) || (reasoning && says(item, "id") && !says(item, "encrypted_content"))
 }
 
-/// Whether a `tool` refers to something the provider holds: vector stores to
-/// search, or a code container, named or to be given uploaded files. A container
-/// the provider is to create refers to nothing.
+/// Whether a `tool` refers to something the provider holds: anything it
+/// [names](names_held), or a code container given by its identifier. A
+/// container the provider is to create refers to nothing by itself.
 fn tool_refers(tool: &Object<'_>) -> bool {
-    let container = match tool.get("container") {
-        Some(Member::Text(_)) => true,
-        Some(Member::Object(container)) => says(container, "file_ids"),
-        _ => false,
-    };
-    container || says(tool, "vector_store_ids")
+    names_held(tool) || matches!(tool.get("container"), Some(Member::Text(_)))
+}
+
+/// Whether `object`, or an object at any depth in it, has one of the
+/// [`HELD`] members.
+///
+/// A function's `parameters` are skipped: they are the caller's own schema,
+/// whose property names refer to nothing.
+fn names_held(object: &Object<'_>) -> bool {
+    HELD.iter().any(|name| says(object, name))
+        || object
+            .iter()
+            .filter(|(name, _)| *name != "parameters")
+            .any(|(_, member)| match member {
+                Member::Object(inner) => names_held(inner),
+                _ => member.objects().iter().any(names_held),
+            })
 }
 
 impl<'a> Member<'a> {

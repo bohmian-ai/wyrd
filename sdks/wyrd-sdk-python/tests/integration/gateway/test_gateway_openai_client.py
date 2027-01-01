@@ -1409,7 +1409,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
 ) -> None:
     server, upstream = tool_backends
     # A second account that could serve the call, had it not referred to the first's state.
-    deploy(server, "openai", name="spare", models=["gpt-4o"], secret=PAYERS["openai"])
+    deploy(server, "openai", name="spare", models=["gpt-4o"], secret="sk-spare-payer")
     Gateway(client_of(server)).put_fallback_policy(
         {
             "rules": [
@@ -1423,8 +1423,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
             ]
         }
     )
-    token = server.access_token()
-    client = openai_client(server, token)
+    client = openai_client(server, server.access_token())
     turn: dict[str, Any] = {**STATELESS, "model": "openai/gpt-4o", "input": "hi"}
     file = {"type": "input_file", "file_id": "file_1"}
     held: list[dict[str, Any]] = [
@@ -1432,24 +1431,32 @@ def test_provider_held_response_state_never_moves_to_another_target(
         {"input": [file]},
         {"input": [{"role": "user", "content": [file]}]},
         {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]},
+        {"tools": [{"type": "image_generation", "input_image_mask": {"file_id": "file_1"}}]},
     ]
     upstream.script("/v1/responses", *[THROTTLED] * (len(held) + 2))
+    requested = ("/v1/responses", f"Bearer {PAYERS['openai']}", None)
+
+    def sent_to() -> list[tuple[str, str | None, str | None]]:
+        """Each delivery's path and the credentials of the account it reached."""
+        return [
+            (d.path, d.headers.get("authorization"), d.headers.get("x-api-key"))
+            for d in upstream.deliveries
+        ]
 
     for count, state in enumerate(held, start=1):
         with pytest.raises(openai.RateLimitError):
             client.responses.create(**{**turn, **state})
-        assert [d.path for d in upstream.deliveries] == ["/v1/responses"] * count
+        assert sent_to() == [requested] * count
         sent = upstream.deliveries[-1].body
         assert {name: sent[name] for name in state} == state
 
     # The same turn holding its whole conversation does move.
     assert client.responses.create(**turn).output_text == "hi"
-    assert [delivery.path for delivery in upstream.deliveries[len(held) :]] == [
-        "/v1/responses",
-        "/v1/responses",
-        "/v1/messages",
+    assert sent_to()[len(held) :] == [
+        requested,
+        ("/v1/responses", "Bearer sk-spare-payer", None),
+        ("/v1/messages", None, PAYERS["anthropic"]),
     ]
-    assert_payers(upstream, token)
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(

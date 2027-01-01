@@ -686,6 +686,12 @@ mod tests {
             tool(
                 json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_1"]}}),
             ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"file_id": "file_1"}})),
+            tool(
+                json!({"type": "mcp", "server_label": "s", "server_url": "", "tunnel_id": "tunnel_1"}),
+            ),
+            json!({"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}]}]}),
+            json!({"prompt_cache_options": {"comparison_response_id": "resp_1"}}),
         ] {
             let kept = retained("chat/gpt-4o", state.clone());
             assert_eq!(kept, (Ok(()), vec![native[0].clone()]), "{state}");
@@ -699,6 +705,11 @@ mod tests {
             tool(
                 json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
             ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"image_url": "data:"}})),
+            tool(
+                json!({"type": "function", "name": "w", "parameters": {"properties": {"file_id": {"type": "string"}}}}),
+            ),
+            json!({"prompt_cache_options": {"mode": "explicit"}}),
         ] {
             let (_, kept) = retained("chat/gpt-4o", held_by_none.clone());
             assert!(kept.contains(&native[1]), "{held_by_none}: {kept:?}");

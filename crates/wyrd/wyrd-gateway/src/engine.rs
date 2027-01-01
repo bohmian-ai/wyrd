@@ -157,6 +157,11 @@ impl JsonAnswer {
 }
 
 impl From<Box<RawValue>> for JsonAnswer {
+    /// Takes `raw` unchanged, without copying its text, as a complete answer.
+    ///
+    /// Raw JSON does not tell whether the provider cut the answer short, and it
+    /// is not read to find out. Only the adapter that translated an answer
+    /// knows, and it then calls [`JsonAnswer::cut_short`].
     fn from(raw: Box<RawValue>) -> Self {
         Self {
             text: Box::<str>::from(raw).into_string(),

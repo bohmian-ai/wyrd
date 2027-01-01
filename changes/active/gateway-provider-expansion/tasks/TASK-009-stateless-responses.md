@@ -53,8 +53,9 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 ## Execution record
 
-Original base `08f60d687f`; `main` at `83719c25a0` is merged in `13b69b466b`.
-Tested code revision `3e10e30d1e`; the later commit changes this file only.
+Original base `08f60d687f`; `main` at `25287f079e`, with TASK-003, is merged in
+`b0972006ee` without conflicts. Tested code revision `937586cca8`; the later
+commit changes this file only.
 
 - **Design.** Responses converts to Messages directly, in
   `wyrd-gateway/src/protocols/anthropic/responses.rs`. `Wire::dialects` still
@@ -89,8 +90,10 @@ Tested code revision `3e10e30d1e`; the later commit changes this file only.
   checks code, field and no delivery. Unit tests hold the longer list.
   `test_provider_held_response_state_never_moves_to_another_target` throttles
   calls naming `previous_response_id`, a file as an item, a file in a message,
-  and a vector store, beside a second capable OpenAI account: each is sent once.
-  The same call without a reference moves on, to Anthropic.
+  a vector store, and an image mask, beside a second capable OpenAI account with
+  its own key: each is sent once, paid by the requested account's key. The same
+  call without a reference goes to the first account, the second, then Anthropic,
+  each with its own key.
 - **Item 4.** Open. The Grok and DeepSeek storage checks need TASK-004 and
   TASK-005, so they run at integrated review. The existing OpenAI native
   journeys pass unchanged.
@@ -114,7 +117,31 @@ Tested code revision `3e10e30d1e`; the later commit changes this file only.
   the two unit tests and the two journeys that cover them failed: the
   calls moved to the second account, and the cut answers were recorded as
   succeeded.
-- **Commands on `3e10e30d1e`, all exit 0.** `mise run test:ingress:journey` (the
+- **Review round 2, state references.** Every request type of the installed
+  `openai` 3.14.1 was walked for members naming provider state and compared with
+  what the Skald contract lets through. Four more now pin a call: an image mask's
+  `file_id`, a file cited in a replayed answer's annotations, an MCP `tunnel_id`,
+  and `prompt_cache_options.comparison_response_id`. One walk finds the named
+  members at any depth and skips a function's `parameters`, the caller's own
+  schema. Not pinned: an MCP `connector_id`, which names a public service.
+  Refused at ingress, so never routed: item references, shell tools with their
+  containers and skills, and computer screenshots.
+- **Review round 2, falsification.** Against the extension built before the
+  repair, the journey failed on the image mask alone: the call moved to the
+  second account.
+- **Review round 2, journey order.** A fifth failure in a row starts the
+  documented deployment cooldown, so the call that may move now runs first. The
+  image mask call is then sent while its account is cooling down, and stays.
+- **Commands on `937586cca8`, all exit 0.** `mise run dev:test -- wyrd-gateway
+  'all()'` (143) and `-- wyrd-spec 'all()'` (851); `mise run ui:build:spa` and
+  `mise run py:setup`, then `test_gateway_openai_client.py` (47, run as three
+  parts, each under its own Postgres); Clippy with `-D warnings` on all targets
+  of both crates; `fmt:check`; `lint:workspace:governance` on `25287f079e`;
+  `docs:check`; `py:lints`; `py:typecheck`; `git diff --check origin/main HEAD`.
+  The extension was built at `d53b797b9a`; only the Python test changed after it.
+  The ingress journey was not rerun, because `adapter/stream.rs` is unchanged
+  since `3e10e30d1e`.
+- **Commands on `3e10e30d1e`, before the second merge, all exit 0.** `mise run test:ingress:journey` (the
   Rust, Python and TypeScript traffic and trust controls, and both
   stream-disconnect tests); `test_gateway_openai_client.py` under Postgres on the
   rebuilt extension (47, with the cases of TASK-001, 002, 007 and 011);
@@ -124,12 +151,12 @@ Tested code revision `3e10e30d1e`; the later commit changes this file only.
   Postgres; `mise run lints`; `fmt:check`; `lint:workspace:governance` on
   `83719c25a0`; `check:deps`; `codegen:check`; `docs:check`; `py:lints`;
   `py:typecheck`; `git diff --check origin/main HEAD`.
-- **Commands before the merge, all exit 0.** On `17bc0a24c8`:
+- **Commands before the first merge, all exit 0.** On `17bc0a24c8`:
   `py:test:gateway:journey:inner` (118) under Postgres and
   `test:principals:integration` (185 in 13 test runs, plus 2 migration checks).
-  Neither the merge nor the repairs changed a served schema.
+  The repairs changed no served schema.
 - **Baseline.** No base comparison was needed: no required check still fails.
-  Two gate failures were fixed on the way: Clippy's line cap on a new test, and
+  Two gate failures were fixed on the way: Clippy's line cap on new tests, and
   governance on test files an earlier form of the repair had touched.
 - **Not run.** TypeScript, Vault, CLI and MCP gateway journeys; live suppliers.
   Backpressure and cancellation reuse TASK-001's evidence for the shared relay.

@@ -26,6 +26,9 @@ from ...upstream import (
     Receiver,
     anthropic_events,
     anthropic_sse,
+    responses_answer,
+    responses_events,
+    responses_message,
 )
 from ..support import client_of
 from .support import (
@@ -1444,3 +1447,328 @@ def test_embedding_and_image_evidence_reaches_bifrost(
     assert usage([by_operation["embeddings"]]) == {("input_tokens", "6")}
     [ref] = by_operation["images"]["payload_object_refs"]
     assert (ref["digest"], ref["size_bytes"]) == (IMAGE_DIGEST, len(IMAGE_BYTES))
+
+
+DEEPSEEK = "deepseek/deepseek-flash"
+DEEPSEEK_KEY = "sk-deepseek-payer"
+DEEPSEEK_CHAT_USAGE = {
+    "prompt_tokens": 30,
+    "completion_tokens": 12,
+    "total_tokens": 42,
+    "prompt_cache_hit_tokens": 20,
+    "prompt_cache_miss_tokens": 10,
+    "prompt_tokens_details": {"cached_tokens": 20},
+    "completion_tokens_details": {"reasoning_tokens": 7},
+}
+"""A cached, reasoning Chat turn, as DeepSeek reports it."""
+DEEPSEEK_RESPONSES_USAGE = {
+    "input_tokens": 30,
+    "input_tokens_details": {"cached_tokens": 20},
+    "output_tokens": 12,
+    "output_tokens_details": {"reasoning_tokens": 7},
+    "total_tokens": 42,
+}
+"""The same turn, as DeepSeek reports it on Responses."""
+DEEPSEEK_SETTLED = {
+    ("input_tokens", "30"),
+    ("cache_read_input_tokens", "20"),
+    ("output_tokens", "12"),
+    ("reasoning_output_tokens", "7"),
+}
+"""What Wyrd records for that turn on either route."""
+THOUGHT = "Ask about Oslo."
+
+
+@pytest.fixture
+def deepseek(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> tuple[WyrdTestServer, Receiver]:
+    """A server whose only model is DeepSeek's, with metadata capture."""
+    server, upstream = gateway_server
+    deploy(server, "deepseek", models=["deepseek-flash"], secret=DEEPSEEK_KEY)
+    Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+    return server, upstream
+
+
+def deepseek_chat(message: dict[str, Any], finish: str, *, stream: bool) -> Answer:
+    """One DeepSeek Chat answer of ``message``; a streamed one splits each text in two."""
+    head = {"id": "c", "created": 1, "model": "deepseek-flash"}
+    if not stream:
+        answer = {
+            **head,
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", **message}, "finish_reason": finish}
+            ],
+            "usage": DEEPSEEK_CHAT_USAGE,
+        }
+        return Answer(json.dumps(answer), content_type="application/json")
+    deltas: list[dict[str, Any]] = [{"role": "assistant", "content": ""}]
+    for name in ("reasoning_content", "content"):
+        if text := message.get(name):
+            deltas += [{name: text[:3]}, {name: text[3:]}]
+    for index, call in enumerate(message.get("tool_calls", [])):
+        arguments = call["function"]["arguments"]
+        opened = {**call["function"], "arguments": arguments[:4]}
+        deltas += [
+            {"tool_calls": [{**call, "index": index, "function": opened}]},
+            {"tool_calls": [{"index": index, "function": {"arguments": arguments[4:]}}]},
+        ]
+    chunks: list[dict[str, Any]] = [
+        {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in deltas
+    ]
+    # DeepSeek reports usage on the chunk that finishes, not on one of its own.
+    last = {"index": 0, "delta": {"content": ""}, "finish_reason": finish}
+    chunks.append({"choices": [last], "usage": DEEPSEEK_CHAT_USAGE})
+    frames = [json.dumps({**head, "object": "chat.completion.chunk", **c}) for c in chunks]
+    return Answer("".join(f"data: {frame}\n\n" for frame in [*frames, "[DONE]"]))
+
+
+def ask_chat(client: openai.OpenAI, *, stream: bool, **request: Any) -> tuple[Any, str, Any]:
+    """The assistant message, finish reason and usage of one Chat tool turn."""
+    options: dict[str, Any] = {
+        "model": DEEPSEEK,
+        "max_completion_tokens": 64,
+        "tools": [WEATHER_TOOL],
+        **request,
+    }
+    if not stream:
+        completion = client.chat.completions.create(**options)
+        [choice] = completion.choices
+        return choice.message.model_dump(exclude_none=True), choice.finish_reason, completion.usage
+    message: dict[str, Any] = {"role": "assistant", "content": "", "reasoning_content": ""}
+    finish, reported = "", None
+    for chunk in client.chat.completions.create(**options, stream=True):
+        [choice] = chunk.choices
+        delta = choice.delta.model_dump(exclude_none=True)
+        for name in ("content", "reasoning_content"):
+            message[name] += delta.get(name, "")
+        for part in delta.get("tool_calls", []):
+            called = message.setdefault("tool_calls", [])
+            if part["index"] == len(called):
+                called.append({name: part[name] for name in ("id", "type", "function")})
+            else:
+                called[part["index"]]["function"]["arguments"] += part["function"]["arguments"]
+        finish, reported = choice.finish_reason or finish, chunk.usage or reported
+    return message, finish, reported
+
+
+def assert_deepseek_requests(upstream: Receiver, path: str, token: str) -> None:
+    """Both turns reached ``path`` stripped of the deployment and of ``store``, with only the supplier key."""
+    assert [delivery.path for delivery in upstream.deliveries] == [path] * 2
+    assert_upstream_credentials(upstream, "authorization", f"Bearer {DEEPSEEK_KEY}", token)
+    for delivery in upstream.deliveries:
+        assert delivery.body["model"] == "deepseek-flash"
+        assert "store" not in delivery.body
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_openai_client_finishes_a_deepseek_chat_tool_turn(
+    deepseek: tuple[WyrdTestServer, Receiver], stream: bool
+) -> None:
+    server, upstream = deepseek
+    called = [
+        {
+            "id": f"call_{city.lower()}",
+            "type": "function",
+            "function": {"name": "weather", "arguments": json.dumps({"city": city})},
+        }
+        for city in ("Oslo", "Bergen")
+    ]
+    upstream.script(
+        "/chat/completions",
+        deepseek_chat(
+            {"content": "", "reasoning_content": THOUGHT, "tool_calls": called},
+            "tool_calls",
+            stream=stream,
+        ),
+        deepseek_chat(
+            {"content": "3 C and 7 C.", "reasoning_content": "Done."}, "stop", stream=stream
+        ),
+    )
+    token = server.access_token()
+    client = openai_client(server, token)
+
+    turn, finish, first = ask_chat(client, stream=stream, messages=MESSAGES, store=False)
+    assert (turn["reasoning_content"], turn["tool_calls"], finish) == (
+        THOUGHT,
+        called,
+        "tool_calls",
+    )
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": weather(**json.loads(call["function"]["arguments"])),
+        }
+        for call in turn["tool_calls"]
+    ]
+    history = [*MESSAGES, turn, *results]
+    answer, finish, second = ask_chat(client, stream=stream, messages=history)
+
+    assert (answer["content"], finish) == ("3 C and 7 C.", "stop")
+    for reported in (first, second):
+        assert (reported.prompt_tokens, reported.completion_tokens) == (30, 12)
+        assert reported.prompt_tokens_details.cached_tokens == 20
+    assert_deepseek_requests(upstream, "/chat/completions", token)
+    assert upstream.deliveries[0].body["tools"] == [WEATHER_TOOL]
+    # DeepSeek refuses a replayed tool turn that lost its reasoning.
+    assert upstream.deliveries[1].body["messages"] == history
+    rows = calls(server, "operation = 'chat_completions'", "outcome, streaming, usage")
+    assert [(r["outcome"], r["streaming"], usage([r])) for r in rows] == [
+        ("succeeded", stream, DEEPSEEK_SETTLED)
+    ] * 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_openai_client_finishes_a_stateless_deepseek_responses_tool_turn(
+    deepseek: tuple[WyrdTestServer, Receiver], stream: bool
+) -> None:
+    server, upstream = deepseek
+    called = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "lookup",
+        "arguments": '{"id":"7"}',
+        "status": "completed",
+    }
+    for output in (called, responses_message("Found it.")):
+        answer = responses_answer("deepseek-flash", [output], DEEPSEEK_RESPONSES_USAGE)
+        # DeepSeek ends a Responses stream with its terminal event, without ``[DONE]``.
+        frames = (
+            f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in responses_events(answer)
+        )
+        upstream.script(
+            "/responses",
+            Answer("".join(frames))
+            if stream
+            else Answer(json.dumps(answer), content_type="application/json"),
+        )
+    token = server.access_token()
+    client = openai_client(server, token)
+    tools: list[Any] = [LOOKUP]
+
+    def ask(history: list[Any], **options: Any) -> Any:
+        request: dict[str, Any] = {
+            "model": DEEPSEEK,
+            "input": history,
+            "tools": tools,
+            **options,
+        }
+        if not stream:
+            return client.responses.create(**request)
+        with client.responses.stream(**request) as events:
+            return events.get_final_response()
+
+    first = ask(MESSAGES, store=False)
+    [call] = [item for item in first.output if item.type == "function_call"]
+    assert (call.call_id, call.name, json.loads(call.arguments)) == (
+        "call_1",
+        "lookup",
+        {"id": "7"},
+    )
+    thought = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": THOUGHT}],
+    }
+    result = {"type": "function_call_output", "call_id": call.call_id, "output": "record 7"}
+    history = [*MESSAGES, thought, called, result]
+    second = ask(history)
+
+    assert (second.status, second.output_text) == ("completed", "Found it.")
+    for reported in (first.usage, second.usage):
+        assert (reported.input_tokens, reported.output_tokens) == (30, 12)
+        assert reported.input_tokens_details.cached_tokens == 20
+    assert_deepseek_requests(upstream, "/responses", token)
+    assert upstream.deliveries[0].body["tools"] == tools
+    assert upstream.deliveries[1].body["input"] == history
+    rows = calls(server, "operation = 'responses'", "outcome, streaming, usage")
+    assert [(r["outcome"], r["streaming"], usage([r])) for r in rows] == [
+        ("succeeded", stream, DEEPSEEK_SETTLED)
+    ] * 2
+
+
+def test_failed_deepseek_response_is_not_recorded_as_a_success(
+    deepseek: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = deepseek
+    failure = {"code": "server_error", "message": "the model stopped"}
+    for status in ("failed", "incomplete"):
+        answer = {
+            **responses_answer("deepseek-flash", [], DEEPSEEK_RESPONSES_USAGE),
+            "status": status,
+            "error": failure if status == "failed" else None,
+        }
+        event = {"type": f"response.{status}", "response": answer, "sequence_number": 1}
+        upstream.script(
+            "/responses", Answer(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n")
+        )
+    client = openai_client(server, server.access_token())
+
+    for status in ("failed", "incomplete"):
+        events = list(client.responses.create(model=DEEPSEEK, input="hi", stream=True))
+        assert [event.type for event in events] == [f"response.{status}"]
+
+    rows = calls(server, "operation = 'responses'", "outcome, attempt_count, usage")
+    assert [(r["outcome"], r["attempt_count"], usage([r])) for r in rows] == [
+        ("failed", 1, DEEPSEEK_SETTLED)
+    ] * 2
+
+
+@pytest.mark.parametrize(
+    ("surface", "options", "field"),
+    [
+        ("chat", {"store": True}, "store"),
+        ("responses", {"store": True}, "store"),
+        ("responses", {"previous_response_id": "resp_1"}, "previous_response_id"),
+        ("responses", {"conversation": "conv_1"}, "conversation"),
+        ("responses", {"background": True}, "background"),
+        ("responses", {"tools": [{"type": "web_search"}]}, "body"),
+        ("responses", {"tools": [namespace([LOOKUP])]}, "tools"),
+        ("embeddings", {}, ""),
+    ],
+)
+def test_deepseek_refuses_what_it_cannot_honor_without_dispatch(
+    deepseek: tuple[WyrdTestServer, Receiver],
+    surface: str,
+    options: dict[str, Any],
+    field: str,
+) -> None:
+    server, upstream = deepseek
+    client = openai_client(server, server.access_token())
+
+    with pytest.raises(openai.APIStatusError) as refused:
+        if surface == "chat":
+            client.chat.completions.create(model=DEEPSEEK, messages=MESSAGES, **options)
+        elif surface == "responses":
+            client.responses.create(model=DEEPSEEK, input="hi", **options)
+        else:
+            client.embeddings.create(model=DEEPSEEK, input="hi")
+
+    assert 400 <= refused.value.status_code < 500
+    assert field in refused.value.message
+    assert upstream.deliveries == []
+
+
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+def test_deepseek_error_reaches_the_caller_once(
+    deepseek: tuple[WyrdTestServer, Receiver], surface: str
+) -> None:
+    server, upstream = deepseek
+    body = {"error": {"message": "reasoning_content is missing", "type": "invalid_request_error"}}
+    path = {"chat": "/chat/completions", "responses": "/responses"}[surface]
+    upstream.script(path, Answer(json.dumps(body), status=400, content_type="application/json"))
+    client = openai_client(server, server.access_token())
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        if surface == "chat":
+            client.chat.completions.create(model=DEEPSEEK, messages=MESSAGES)
+        else:
+            client.responses.create(model=DEEPSEEK, input="hi")
+
+    assert "reasoning_content is missing" in refused.value.message
+    assert DEEPSEEK_KEY not in refused.value.response.text
+    assert [delivery.path for delivery in upstream.deliveries] == [path]

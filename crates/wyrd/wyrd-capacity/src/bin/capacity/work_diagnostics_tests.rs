@@ -2162,6 +2162,7 @@ fn runtime_evidence_populates_four_memory_families_and_verifies_shutdown_zero() 
             gauge("cached", 32.0, 128.0),
             gauge("pinned", 8.0, 16.0),
         ],
+        held: BTreeMap::new(),
         dropped: 0,
         invalid_labels: 0,
     };

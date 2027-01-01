@@ -778,6 +778,7 @@ impl Workload for Overhead {
     /// server started.
     async fn outstanding(
         &mut self,
+        _left: Duration,
     ) -> std::result::Result<Option<serde_json::Value>, ExperimentError> {
         match &self.server {
             Some(server) => server
@@ -1062,6 +1063,7 @@ mod tests {
             series: Vec::new(),
             scans: Vec::new(),
             metrics,
+            held: std::collections::BTreeMap::new(),
             dropped: 0,
             invalid_labels: 0,
         }

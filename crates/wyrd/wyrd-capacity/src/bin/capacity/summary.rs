@@ -351,6 +351,15 @@ impl Headline {
     /// The readings `case`'s row shows, from the summary design.
     fn of(category: Category, family: &str, case: &str) -> Self {
         match (category, family) {
+            (Category::Verification, _) if case.starts_with("queued-") => Self {
+                work: "verifications",
+                unit: "verifications/s",
+                noun: "verification",
+                cpu: ("ms/verification", 1e3),
+                latency: "commit_p99_ms",
+                label: "submission to commit",
+                input: Input::None,
+            },
             (Category::Verification, _) => Self {
                 work: "verifications",
                 unit: "verifications/s",
@@ -601,7 +610,12 @@ fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
         fixed(throughput, 1, headline.unit),
         fixed(per_unit, 3, headline.cpu.0),
     ];
-    if category == Category::Verification {
+    if category == Category::Verification && headline.latency == "commit_p99_ms" {
+        row.extend([
+            "n/a: queued".to_owned(),
+            format!("{}: {latency}", headline.label),
+        ]);
+    } else if category == Category::Verification {
         row.extend([latency, interval(&aggregate.reading("client_p99_ms"))]);
     } else {
         row.push(format!("{}: {latency}", headline.label));
@@ -639,8 +653,8 @@ fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
     row
 }
 
-/// The Target cell: each applicable performance target of the case's step,
-/// judged on its aggregate, as `id: outcome`; `none` when it has none.
+/// The Target cell: each applicable performance goal of the case's step,
+/// judged in every window, as `id: outcome`; `none` when it has none.
 /// Previous performance targets are inapplicable to L1 cases, so a case
 /// declaring one still reads `none` rather than implying it applies.
 fn target(record: &Record) -> String {
@@ -652,7 +666,7 @@ fn target(record: &Record) -> String {
         .filter(|judgment| {
             judgment.applicable
                 && record.criteria.criteria.iter().any(|criterion| {
-                    criterion.id == judgment.criterion && criterion.rule.over == Over::Median
+                    criterion.id == judgment.criterion && criterion.rule.over != Over::Every
                 })
         })
         .filter_map(|judgment| {
@@ -774,7 +788,7 @@ pub fn render_sweep(
 /// interval starts and stops, so a pasted table reads on its own.
 fn glossary(category: Option<Category>) -> String {
     let mut lines: Vec<&str> = vec![
-        "- **Case**: the exact selector. Its suffix is the load: `c<N>` is N closed-loop clients, each sending its next request only once the previous one is answered; `r<N>` is an open-loop schedule of N requests per second at 64 clients.",
+        "- **Case**: the exact selector. Its suffix is the load: `c<N>` is N closed-loop clients, each sending its next request only once the previous one is answered; `r<N>` is an open-loop schedule of N requests per second at 64 clients; `d<N>` keeps N queued executions outstanding, each replaced once its completion is durable.",
     ];
     if category == Some(Category::BifrostReads) {
         lines.push(
@@ -790,7 +804,7 @@ fn glossary(category: Option<Category>) -> String {
     match category {
         Some(Category::Verification) => lines.extend([
             "- **Server overhead p99**: per direct verification, the server's time from the request's HTTP arrival until the execution finished (`verification.direct`), less the time spent inside its Verifier blocks: what Wyrd adds around the Verifier's own work. Network and client time are excluded.",
-            "- **Client round trip p99**: per direct verification, the caller's time from immediately before the SDK's public `verify` call until its decoded result returns: SDK serialization, transport, the whole server execution including the Verifier, and decoding. Compare the `rust`, `python` and `typescript` `r3000` cases here: they run at one shared rate, so this is where each SDK's cost shows.",
+            "- **Client round trip p99**: per direct verification, the caller's time from immediately before the SDK's public `verify` call until its decoded result returns: SDK serialization, transport, the whole server execution including the Verifier, and decoding. Compare the `rust`, `python` and `typescript` `r3000` cases here: they run at one shared rate, so this is where each SDK's cost shows. A `queued-` case shows its *submission to commit* p99 here instead: the server's time from admitting an execution until its completion committed; its throughput counts only completions committed inside the windows.",
         ]),
         Some(Category::Gateway) => lines.push(
             "- **Headline latency**, *added overhead p99*: per model call, the server's time from handler entry until the answer is handed off (a buffered response, or a stream's first bytes), less the time the call waited on the model provider: what the gateway adds on top of the provider. Network and client time are excluded.",
@@ -811,7 +825,7 @@ fn glossary(category: Option<Category>) -> String {
         None => {}
     }
     lines.extend([
-        "- **Target**: `none`: earlier performance targets do not apply to L1 cases.",
+        "- **Target**: each current performance goal, judged strictly in every window: `met` when all of them meet it, `missed` when one does not, `unsettled` when a reading cannot tell. A missed goal leaves the case VALID. `none`: the case has no goal; earlier performance targets do not apply to L1 cases.",
         "- **Record**: the case record beside the sweep record; `capacity report <record>` shows its full evidence.",
     ]);
     match category {

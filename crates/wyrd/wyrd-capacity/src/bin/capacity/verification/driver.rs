@@ -542,6 +542,32 @@ mod tests {
         assert_eq!(Language::Rust.role().name(), "driver");
     }
 
+    /// A paced window tells the driver the step's exact rate, and a closed
+    /// one tells it none.
+    ///
+    /// # Panics
+    /// Panics when the scripted driver, which answers the rate it was sent
+    /// as its call's due time, was sent another.
+    #[tokio::test]
+    async fn drivers_are_sent_the_rate_they_pace() {
+        let ready = json!({ "ready": { "language": "python", "pid": 1 } });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                r#"read config; echo '{ready}'; while read run; do rate=$(echo "$run" | sed 's/.*"rate":\([a-z0-9]*\).*/\1/'); echo '{{"done":{{"calls":[{{"sequence":0,"returned_ns":1,"ready_ns":1,"late":false,"due_ns":'"$rate"'}}]}}}}'; done"#
+            ),
+        ]);
+        let mut driver = ForeignDriver::spawn(command, &json!({}), 64)
+            .await
+            .expect("the driver starts");
+        for rate in [Some(2_000), Some(4_000), None] {
+            let window = driver.run(64, 1.0, rate).await.expect("answers");
+            assert_eq!(window.calls[0].due_ns, rate);
+        }
+        driver.stop().await.expect("the driver exits cleanly");
+    }
+
     /// Proves a foreign driver reports its identity first, refuses windows
     /// with no client or more clients than applications, and then reports
     /// every call of an accepted window.

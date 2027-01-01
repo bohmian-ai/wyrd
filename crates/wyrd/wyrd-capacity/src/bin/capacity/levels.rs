@@ -113,7 +113,7 @@ pub fn base(engine: Engine, context: &Context<'_>) -> Result<Declaration, String
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
     let build = json!({
-        "profile": "release",
+        "profile": server.parent().and_then(Path::file_name).map(|name| name.to_string_lossy()),
         "rustflags": "-C force-frame-pointers=yes",
         "debug": "line-tables-only",
         "compiler": compiler,

@@ -162,6 +162,17 @@ def timed(
     return result, outcome, returned, clock() - sent
 
 
+def sleep_until(due: int) -> None:
+    """Sleep until ``due`` on the monotonic clock, waking at most about half a millisecond late.
+
+    An operating system may wake a sleeper late by a share of the sleep it asked for: macOS adds up
+    to half, 10 ms on a 21 ms gap. Sleeping two thirds of what remains keeps that slack before
+    ``due``, so only the last sleep, under a millisecond, can pass it.
+    """
+    while (wait := due - time.monotonic_ns()) > 0:
+        time.sleep((wait if wait < 1_000_000 else wait * 2 / 3) / 1e9)
+
+
 class Driver:
     """The benchmark's loaded applications and prestarted worker threads."""
 
@@ -234,9 +245,7 @@ class Driver:
                     due = opened + (index + k * clients) * 1_000_000_000 // rate
                     if due >= stop:
                         break
-                    wait = due - time.monotonic_ns()
-                    if wait > 0:
-                        time.sleep(wait / 1e9)
+                    sleep_until(due)
                     woke = max(0, time.monotonic_ns() - due)
                 elif time.monotonic_ns() >= stop:
                     break

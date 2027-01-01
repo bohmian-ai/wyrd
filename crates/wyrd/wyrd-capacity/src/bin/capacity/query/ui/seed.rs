@@ -22,7 +22,7 @@ use super::answer::Answer;
 use super::fixture::Journey;
 use crate::gateway::workload::{Caller, CapturePolicy, Shape, Tenant as GatewayTenant, call, http};
 use crate::verification::workload::{
-    ASSERT_VERIFIER, Tenant as VerificationTenant, context, failing,
+    ASSERT_VERIFIER, Bound, Tenant as VerificationTenant, context, failing,
 };
 
 /// Calls or verifications in flight at once while seeding.
@@ -105,7 +105,7 @@ pub async fn seed(
         &logs.join("tenants"),
         1,
         None,
-        false,
+        Bound::default(),
     ))
     .await?;
     let caller = Caller::new(http()?, &gateway.keys[0])?;

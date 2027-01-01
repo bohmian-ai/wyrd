@@ -877,6 +877,31 @@ async fn l1_smoke_verification() {
     assert_eq!(case.left_behind(), Vec::<String>::new());
 }
 
+/// The queued canonical Agent case answers VALID, which its criteria allow
+/// only when the server credited each accepted execution exactly once, the
+/// provider held exactly two exchanges and one code call for each of its two
+/// Agents, and the readback found its one Assert and both Agents' results.
+///
+/// `mise run test:benchmark:l1` after `mise run bench:build`, with Docker.
+///
+/// # Panics
+///
+/// Panics when the case is not VALID, a record is missing, or cleanup is
+/// not confirmed.
+#[tokio::test]
+#[ignore = "needs the release server and driver from `mise run bench:build` and Docker"]
+async fn l1_smoke_queued_agent() {
+    let case = SmokeCase::run(Category::Verification, "queued-verify-d64").await;
+    assert_eq!(case.status, CaseStatus::Valid, "{:?}", case.reasons);
+    assert!(
+        case.recorded(),
+        "{:?}\n{}",
+        case.record.as_ref().err(),
+        case.table
+    );
+    assert_eq!(case.left_behind(), Vec::<String>::new());
+}
+
 /// A buffered Gateway case with metadata capture answers VALID, with its
 /// records kept and cleanup confirmed.
 ///

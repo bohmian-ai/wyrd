@@ -144,7 +144,7 @@ function load(configuration) {
 }
 
 /** Runs `clients` callers for `seconds`, closed loop or paced at `rate`: every call, those in flight at the stop included, and the recorder around them. */
-async function run(configuration, states, clients, seconds, rate) {
+export async function run(configuration, states, clients, seconds, rate) {
   if (clients < 1 || clients > states.length) {
     throw new Error(`${clients} clients exceed the ${states.length} loaded applications`);
   }

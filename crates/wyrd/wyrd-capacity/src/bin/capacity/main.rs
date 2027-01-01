@@ -269,13 +269,13 @@ mod tests {
     use crate::{gateway, query, verification};
 
     /// The host the test declarations measure on.
-    const HOST: &str = "AMD Ryzen 9 9950X 16-Core Processor, 32 CPU / 91 GiB, linux";
+    pub(crate) const HOST: &str = "AMD Ryzen 9 9950X 16-Core Processor, 32 CPU / 91 GiB, linux";
 
     /// Another host, whose records never calibrate an L2 rate on [`HOST`].
     const OTHER_HOST: &str = "Apple M4 Max, 16 CPU / 64 GiB, macos";
 
     /// Adjusts a repetition the scripted workload returns.
-    type Script = Box<dyn FnMut(&Step, Phase, &mut Repetition) + Send>;
+    pub(crate) type Script = Box<dyn FnMut(&Step, Phase, &mut Repetition) + Send>;
 
     /// The repository root that holds `benchmarks/`.
     fn repository() -> PathBuf {
@@ -297,7 +297,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the engine refuses the arguments.
-    fn declare(
+    pub(crate) fn declare(
         engine: Engine,
         level: Level,
         rest: &[&str],
@@ -436,7 +436,10 @@ mod tests {
 
     /// Runs `declaration` through the shared lifecycle on a quiet host with
     /// `script`, returning the record and the workload's calls.
-    async fn execute(declaration: Declaration, script: Script) -> (Record, Vec<(String, Phase)>) {
+    pub(crate) async fn execute(
+        declaration: Declaration,
+        script: Script,
+    ) -> (Record, Vec<(String, Phase)>) {
         let calls = Arc::default();
         let mut workload = Scripted {
             declaration: declaration.clone(),
@@ -488,7 +491,7 @@ mod tests {
             .find(|criterion| criterion.id == id)
             .expect("declared criterion");
         match criterion.rule.over {
-            Over::Median => (Some(Outcome::Missed), Verdict::Valid),
+            Over::Median | Over::Each => (Some(Outcome::Missed), Verdict::Valid),
             Over::Every => (Some(Outcome::Invalid), Verdict::Invalid),
         }
     }
@@ -1027,8 +1030,8 @@ mod tests {
 
     /// Previous performance targets apply in neither ordinary nor profiled
     /// sweeps: a case whose pooled p99 would miss the old overhead target
-    /// keeps that target inapplicable in both, its row's Target cell reads
-    /// `none`, and the profiled sweep marks its mode and every VALID row
+    /// keeps that target inapplicable in both, its row's Target cell names
+    /// only the current goal it misses, and the profiled sweep marks its mode and every VALID row
     /// diagnostic while its case report keeps the profile's capture notes.
     ///
     /// # Panics
@@ -1092,14 +1095,16 @@ mod tests {
             "{printed}"
         );
         assert!(
-            row.ends_with("| none | 01-direct-verify-direct-verify-c64.json |"),
+            row.ends_with(
+                "| agent-overhead-p99: missed | 01-direct-verify-direct-verify-c64.json |"
+            ),
             "{row}"
         );
         let target = |record: &crate::summary::CaseRecord| {
             record.record.as_ref().expect("record").steps[0]
                 .criteria
                 .iter()
-                .filter(|judgment| judgment.criterion.contains("overhead"))
+                .filter(|judgment| judgment.criterion == "overhead-p99")
                 .map(|judgment| {
                     (
                         judgment.criterion.clone(),

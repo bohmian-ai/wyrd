@@ -24,6 +24,10 @@ cat >"$temp_dir/bin/docker" <<'DOCKER'
 set -Eeuo pipefail
 log="${FAKE_DOCKER_LOG:?}"
 printf '%s\n' "$*" >>"$log"
+if ((${#TMPDIR} > 64)); then
+  echo "docker cannot bind its plugin socket under a TMPDIR this long" >&2
+  exit 2
+fi
 if [[ " $* " == *" exec "* ]]; then
   cat >"${FAKE_PSQL_STDIN:?}"
   if [[ ${FAKE_PSQL_FAIL:-0} == 1 ]]; then exit 19; fi
@@ -75,6 +79,10 @@ setup_sql="$root/scripts/postgres/test-database-setup.sql"
 tail -c "$(wc -c <"$setup_sql")" "$FAKE_PSQL_STDIN" | cmp -s - "$setup_sql" || { echo "container psql did not receive the database setup on stdin" >&2; exit 1; }
 assert_not_contains "$FAKE_DOCKER_LOG" "docker ps"
 assert_not_contains "$FAKE_DOCKER_LOG" "docker rm"
+
+long_tmpdir="$temp_dir/$(printf 'd%.0s' $(seq 1 100))"
+mkdir "$long_tmpdir"
+TMPDIR="$long_tmpdir" "$wrapper" -- bash -c '[[ $TMPDIR == "$1" ]]' _ "$long_tmpdir"
 
 set +e
 "$wrapper" -- bash -c 'exit 37'

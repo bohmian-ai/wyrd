@@ -151,6 +151,10 @@ pub enum ReleaseServerError {
     /// The server or an operator subcommand misbehaved.
     #[error("{0}")]
     Server(String),
+    /// A benchmark control route outlasted the server's request timeout. The
+    /// server keeps running the transition, and a retry waits for it.
+    #[error("{0}")]
+    TimedOut(String),
 }
 
 impl From<&str> for ReleaseServerError {
@@ -562,9 +566,12 @@ impl LocalServer {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(ReleaseServerError::Server(format!(
-                "POST {path} returned {status}: {text}"
-            )));
+            let message = format!("POST {path} returned {status}: {text}");
+            return Err(if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+                ReleaseServerError::TimedOut(message)
+            } else {
+                ReleaseServerError::Server(message)
+            });
         }
         Ok(response.json().await?)
     }
@@ -587,7 +594,9 @@ impl LocalServer {
     /// Stages, claims, and publishes every Scribe row on this server.
     ///
     /// # Errors
-    /// Returns an error if the benchmark control route fails or is absent.
+    /// Returns [`ReleaseServerError::TimedOut`] when the publication outlasts
+    /// the server's request timeout, and another error if the benchmark
+    /// control route fails or is absent.
     pub async fn publish_scribe(&self) -> Result<u64> {
         #[derive(serde::Deserialize)]
         struct Published {
@@ -777,6 +786,26 @@ impl LocalServer {
     pub async fn timings(&self) -> Result<wyrd_benchmark::BenchmarkSnapshot> {
         let url = format!("http://127.0.0.1:{}/benchmark/snapshot", metrics_port());
         Ok(reqwest::get(url).await?.error_for_status()?.json().await?)
+    }
+
+    /// The timings of `boundary` recorded since the server started, read
+    /// through `http` once they exceed `after` or a second passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint does not answer 200 with a count.
+    pub async fn recorded(
+        &self,
+        http: &reqwest::Client,
+        boundary: &str,
+        after: u64,
+    ) -> Result<u64> {
+        let url = format!(
+            "http://127.0.0.1:{}/benchmark/recorded?boundary={boundary}&after={after}",
+            metrics_port()
+        );
+        let answer = http.get(url).send().await?.error_for_status()?;
+        Ok(answer.json().await?)
     }
 
     /// The loopback URL a `bench` build serves its heap profile at, which
@@ -1188,6 +1217,7 @@ mod tests {
             series: Vec::new(),
             scans: Vec::new(),
             metrics,
+            held: std::collections::BTreeMap::new(),
             dropped,
             invalid_labels: 0,
         }

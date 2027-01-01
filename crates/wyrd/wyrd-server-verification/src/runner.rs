@@ -750,9 +750,16 @@ impl VerifierRunner {
     ) -> Result<Settled, SqlError> {
         let lease = run.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
+        #[cfg(feature = "bench")]
+        let mut completed = None;
         let outcome = match settlement {
             ClaimSettlement::Complete(completion) => {
-                applied(completion.settle(&mut conn).await?, Settled::Completed)
+                let settlement = completion.settle(&mut conn).await?;
+                #[cfg(feature = "bench")]
+                {
+                    completed = Some((lease.execution_id, settlement));
+                }
+                applied(settlement, Settled::Completed)
             }
             ClaimSettlement::Requeue(Requeue::Retry(error)) => {
                 tracing::warn!(
@@ -804,6 +811,8 @@ impl VerifierRunner {
             }
         };
         conn.commit().await?;
+        #[cfg(feature = "bench")]
+        super::telemetry::record_commit(completed);
         Ok(outcome)
     }
 

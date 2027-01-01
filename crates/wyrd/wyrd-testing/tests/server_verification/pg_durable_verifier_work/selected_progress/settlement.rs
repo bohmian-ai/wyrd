@@ -404,3 +404,181 @@ async fn a_completion_whose_reply_is_lost_settles_once() {
     assert_eq!(site.row(execution).await.result_id, done.result_id);
     site.server.shutdown().await.expect("the server stops");
 }
+
+/// The benchmark boundary a queued win is credited to.
+#[cfg(feature = "bench")]
+const COMMITTED: &str = "verification.queued.committed";
+
+/// Completions the server credited to a benchmark since `opened`.
+///
+/// # Panics
+/// Panics when the two snapshots are not of one process, or a win was
+/// credited that nobody saw admitted.
+#[cfg(feature = "bench")]
+fn credited(opened: &wyrd_benchmark::BenchmarkSnapshot) -> u64 {
+    let interval = wyrd_benchmark::snapshot()
+        .since(opened)
+        .expect("one process");
+    assert_eq!(interval.dropped, 0, "every win was seen admitted");
+    interval
+        .series
+        .iter()
+        .filter(|series| series.boundary == COMMITTED)
+        .map(|series| series.count)
+        .sum()
+}
+
+/// A benchmark credits a queued execution once, when its win commits. One
+/// accepted and held at its commit past the end of a window earns that window
+/// nothing and is credited when released, before its history is published. A
+/// rolled-back commit and a completion that lost to a cancellation earn
+/// nothing. A win whose reply is lost keeps its one credit when the claim
+/// settles it again, and a win committed alone, without the group commit, is
+/// credited too.
+///
+/// # Panics
+/// Panics when any of these is credited early, twice, or not at all.
+#[cfg(feature = "bench")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_benchmark_credits_each_committed_win_once() {
+    wyrd_server::app::metrics::MetricsBackend::install(true)
+        .expect("the benchmark backend installs first");
+    let capture = StatementCapture::installed(&["verification.settle"]);
+    let site = Site::start(agent_turn).await;
+    let completed = async |execution| site.until(execution, |row| row.status == "completed").await;
+    let opened = wyrd_benchmark::snapshot();
+
+    let execution = site.submit_to(&site.assertion).await;
+    let gate = site.hold().await;
+    let worker = site.worker();
+    let backend = site.held().await;
+    assert_eq!(credited(&opened), 0, "accepted and judged, not committed");
+    sqlx::query("SELECT pg_terminate_backend($1, 5000)")
+        .bind(backend)
+        .execute(&site.pool)
+        .await
+        .expect("the batch rolls back");
+    site.held().await;
+    assert_eq!(credited(&opened), 0, "a rollback earns nothing");
+    worker.fault.interrupt();
+    gate.rollback().await.expect("the retry commits");
+    completed(execution).await;
+    assert_eq!(credited(&opened), 1, "credited before it is published");
+    worker.fault.resume();
+    site.cleared(execution).await;
+
+    let execution = site.submit_to(&site.assertion).await;
+    let gate = site.hold().await;
+    site.held().await;
+    site.cancel(execution).await;
+    gate.rollback().await.expect("the late success proceeds");
+    worker.stop().await;
+    assert_eq!(credited(&opened), 1, "a lost race earns nothing");
+
+    let worker = site.worker();
+    worker.crash.lose_next_completion_reply();
+    let _ = capture.take_touching(&["complete_verifier_executions"]);
+    let execution = site.submit_to(&site.assertion).await;
+    completed(execution).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while capture
+        .take_touching(&["complete_verifier_executions"])
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lost reply is never settled again"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!worker.crash.awaits_completion_reply(), "a reply was lost");
+    worker.stop().await;
+    assert_eq!(credited(&opened), 2, "the replay adds nothing");
+
+    let worker = site.worker();
+    worker.crash.crash_next_completion_flush();
+    let execution = site.submit_to(&site.assertion).await;
+    completed(execution).await;
+    worker.stop().await;
+    assert_eq!(credited(&opened), 3, "a win committed alone counts");
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// Wins the group commit holds past the end of a benchmark window belong to
+/// the window they commit in. Every one of them is outstanding for the whole
+/// window that waits and earns it nothing; the next window is credited each
+/// exactly once, and a window opened after the commits gains nothing when
+/// their history is published later.
+///
+/// # Panics
+/// Panics when the commits never share a transaction, or a win is credited
+/// to another window, twice, or not at all.
+#[cfg(feature = "bench")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_wins_are_credited_to_the_window_they_commit_in() {
+    /// Enough to leave a queue behind every flusher, so some must share one.
+    const WINS: u32 = 16;
+    wyrd_server::app::metrics::MetricsBackend::install(true)
+        .expect("the benchmark backend installs first");
+    let site = Site::start(agent_turn).await;
+    let gate = site.hold().await;
+    let mut executions = Vec::new();
+    for _ in 0..WINS {
+        executions.push(site.submit_to(&site.assertion).await);
+    }
+    let worker = site.worker();
+    for execution in &executions {
+        site.until(*execution, |row| row.status == "running").await;
+    }
+    site.held().await;
+
+    let waiting = wyrd_benchmark::snapshot();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let committing = wyrd_benchmark::snapshot();
+    let held = committing.since(&waiting).expect("one process");
+    assert!(
+        held.series
+            .iter()
+            .all(|series| series.boundary != COMMITTED)
+    );
+    let outstanding = held.held.get(COMMITTED).copied().expect("held work");
+    let whole = held.nanos * u64::from(WINS);
+    assert!(
+        outstanding.abs_diff(whole) < 1_000_000,
+        "all {WINS} were outstanding for the whole window: {outstanding} of {whole} ns"
+    );
+
+    worker.fault.interrupt();
+    gate.rollback().await.expect("the commits proceed");
+    for execution in &executions {
+        site.until(*execution, |row| row.status == "completed")
+            .await;
+    }
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while credited(&committing) < u64::from(WINS) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a committed win is never credited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let transactions: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT xmin::text) FROM wyrd.verification_queue")
+            .fetch_one(&site.pool)
+            .await
+            .expect("the queue reads");
+    assert!(
+        transactions < i64::from(WINS),
+        "{WINS} wins took {transactions} transactions, so none was grouped"
+    );
+
+    let committed = wyrd_benchmark::snapshot();
+    worker.fault.resume();
+    for execution in &executions {
+        site.cleared(*execution).await;
+    }
+    worker.stop().await;
+    assert_eq!(credited(&committing), u64::from(WINS), "each win once");
+    assert_eq!(credited(&committed), 0, "publication earns nothing");
+    site.server.shutdown().await.expect("the server stops");
+}

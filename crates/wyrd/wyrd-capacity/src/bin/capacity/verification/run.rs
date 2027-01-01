@@ -36,28 +36,32 @@ use wyrd_capacity::capacity::{
     release_binary,
 };
 use wyrd_capacity::experiment::{
-    ExperimentError, Level, Phase, Reading, Repetition, Role, Step, Workload,
+    DRIVER_CORES, ExperimentError, Level, Phase, Reading, Repetition, Role, Step, Workload,
 };
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing, Reply};
 use wyrd_capacity::profile::{ProfileMode, ProfileNote};
-use wyrd_capacity::release_server::{LocalServer, Metrics, PeakSampler, SERVER_URL};
-use wyrd_client::WyrdClient;
+use wyrd_capacity::release_server::{
+    LocalServer, Metrics, PeakSampler, ReleaseServerError, SERVER_URL,
+};
+use wyrd_client::Bifrost;
 use wyrd_client::state::WyrdState;
 use wyrd_client::transport::trace::with_benchmark_labels;
-use wyrd_client::verify::Execution;
+use wyrd_client::verify::Submission;
 use wyrd_spec::card::agent::BuiltinTool;
+use wyrd_spec::card::verifier::Check;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{
-    RequirementOutcome, ToolRecipient, VerificationDetails, VerificationOutcome, VerificationResult,
+    RequirementDetails, RequirementOutcome, ToolRecipient, VerificationOutcome, VerificationResult,
 };
 
 use crate::gateway::run::{PHASE_SECONDS, WAIT_SECONDS, WAITS};
 use crate::verification::driver::{Call, ForeignDriver, Language, unsequenced};
+use crate::verification::reconcile::{Identities, Owed, reconcile};
 use crate::verification::workload::{
-    AGENTS, ASSERT_VERIFIER, Application, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
-    JUDGE_VERIFIER, Tenant, canonical_context, context, failing,
+    AGENTS, ASSERT_VERIFIER, Application, Bound, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
+    JUDGE_VERIFIER, Ledger, SINGLE_VERIFIER, Tenant, canonical_context, connect, context, failing,
 };
 use crate::verification::{
     ADMISSION_REFUSAL, APPLICATIONS, BACKLOG_LIMIT_SECONDS, CLIENTS, OVERHEAD_LIMIT_MS,
@@ -93,6 +97,25 @@ const COMPLETED: &str = "completed";
 
 /// The benchmark case of a direct `verify`.
 const DIRECT_CASE: &str = "direct-verify";
+
+/// The server timing boundary of one direct execution whose Agents called a
+/// model or a tool, the union of those calls excluded.
+const AGENT_TIMING: &str = "verification.agent";
+
+/// The server timing boundary of one queued execution, from its admission
+/// until its winning completion committed.
+const COMMITTED: &str = "verification.queued.committed";
+
+/// The outer HTTP middleware's request duration, from arrival until the
+/// encoded response was handed off.
+const HTTP_DURATION: &str = "wyrd_http_request_duration_seconds";
+
+/// The series of an answered direct `verify` request in [`HTTP_DURATION`].
+const EXECUTE_ANSWERED: [(&str, &str); 3] = [
+    ("method", "POST"),
+    ("path", "/v1/tenants/{tenantKey}/verification/execute"),
+    ("status", "200"),
+];
 
 /// The benchmark case of a direct `verify` of the judge Verifier, whose
 /// Agent check makes one local model call.
@@ -206,6 +229,10 @@ pub const FIXTURE_ROOTS: [(&str, bool, &[&str]); 1] = [(FIXTURE_ROOT, false, &["
 /// Why an assertion step has no local provider observations.
 const NO_PROVIDER: &str = "an assertion check calls no provider";
 
+/// Why a queued step judges no verdict as it runs.
+const READ_BACK: &str =
+    "inapplicable: a queued verdict is judged by the complete readback after the last window";
+
 /// Why a step other than the canonical one has no per-request ledger.
 const NOT_CANONICAL: &str = "only the canonical workload's Agents run code";
 
@@ -213,12 +240,9 @@ const NOT_CANONICAL: &str = "only the canonical workload's Agents run code";
 /// a stable error code nor an execution and outcome.
 const INCOMPLETE_REPORT: &str = "incomplete-driver-report";
 
-/// Acknowledged canonical executions per repetition whose details are read
-/// back after the window to prove their tool records.
-const DETAILS_SAMPLE: usize = 8;
-
-/// The refusal of a details read before the execution's records are visible.
-const NOT_VISIBLE: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
+/// How long before the drain allowance ends the readback stops, so what it
+/// found is still recorded.
+const READBACK_MARGIN: Duration = Duration::from_secs(3);
 
 /// The server's nested Agent envelopes of a direct execution: each
 /// diagnostic observation, its `verification.direct` part, and whether the
@@ -261,7 +285,9 @@ const COMPONENT_ROWS: usize = 15;
 
 /// Which public call an arrival makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
+    /// The single-Assert Verifier: one `equals` check of a 2 KiB input.
+    Assert,
     /// `observe.verify` of the assertion Verifier: direct execution, judged
     /// before it answers.
     Verify,
@@ -280,17 +306,18 @@ impl Op {
     /// The benchmark case the call declares.
     const fn case(self) -> &'static str {
         match self {
-            Self::Verify | Self::Canonical => DIRECT_CASE,
+            Self::Assert | Self::Verify | Self::Canonical => DIRECT_CASE,
             Self::Judge => MODEL_CASE,
             Self::Submit => QUEUED_CASE,
         }
     }
 
-    /// The direct call `step` declares: [`Self::Judge`] for a `model`
-    /// check, [`Self::Canonical`] for a `canonical` one, else
-    /// [`Self::Verify`].
+    /// The Verifier `step` declares: [`Self::Assert`] for an `assert`
+    /// check, [`Self::Judge`] for a `model` one, [`Self::Canonical`] for a
+    /// `canonical` one, else [`Self::Verify`].
     fn direct(step: &Step) -> Self {
         match step.text("check") {
+            Some("assert") => Self::Assert,
             Some("model") => Self::Judge,
             Some("canonical") => Self::Canonical,
             _ => Self::Verify,
@@ -300,7 +327,7 @@ impl Op {
     /// Governed provider exchanges one acknowledged call makes.
     const fn exchanges(self) -> u64 {
         match self {
-            Self::Verify | Self::Submit => 0,
+            Self::Assert | Self::Verify | Self::Submit => 0,
             Self::Judge => 1,
             Self::Canonical => 4,
         }
@@ -309,23 +336,89 @@ impl Op {
     /// The Verifier arrival `sequence` names and its inputs, built before
     /// the call.
     fn arrival(self, sequence: u64) -> (&'static str, serde_json::Value) {
+        let inputs = match self {
+            Self::Verify | Self::Submit | Self::Judge => context(sequence),
+            Self::Assert | Self::Canonical => canonical_context(sequence),
+        };
+        (self.verifier(), inputs)
+    }
+
+    /// Whether `inputs`, as retained for arrival `sequence`, are exactly
+    /// what that arrival sent, in the tagged form a JSON slot is stored in.
+    pub(super) fn retained(self, sequence: u64, inputs: &serde_json::Value) -> bool {
+        let slot = if self == Self::Judge {
+            JUDGE_SLOT
+        } else {
+            "context"
+        };
+        *inputs
+            == serde_json::json!({ slot: { "kind": "json", "value": self.arrival(sequence).1 } })
+    }
+
+    /// The Verifier the call names.
+    pub(super) const fn verifier(self) -> &'static str {
         match self {
-            Self::Verify | Self::Submit => (ASSERT_VERIFIER, context(sequence)),
-            Self::Judge => (JUDGE_VERIFIER, context(sequence)),
-            Self::Canonical => (CANONICAL_VERIFIER, canonical_context(sequence)),
+            Self::Verify | Self::Submit => ASSERT_VERIFIER,
+            Self::Judge => JUDGE_VERIFIER,
+            Self::Assert => SINGLE_VERIFIER,
+            Self::Canonical => CANONICAL_VERIFIER,
+        }
+    }
+
+    /// Every requirement of the call's Verifier, by id, and whether an Agent
+    /// judges it rather than an Assert.
+    const fn requirements(self) -> &'static [(&'static str, bool)] {
+        match self {
+            Self::Verify | Self::Submit => {
+                &[("a", false), ("b", false), ("c", false), ("d", false)]
+            }
+            Self::Judge => &[("judged", true)],
+            Self::Assert => &[("asserted", false)],
+            Self::Canonical => &[("asserted", false), (AGENTS[0], true), (AGENTS[1], true)],
+        }
+    }
+
+    /// Whether the retained `requirements` are exactly the Verifier's own,
+    /// each judged by the kind of check it declares, with the tool calls
+    /// those checks must make: one clean `code.run` per canonical Agent, and
+    /// none anywhere else.
+    pub(super) fn recorded(self, requirements: &[RequirementDetails]) -> bool {
+        let declared = self.requirements();
+        let own = requirements.len() == declared.len()
+            && declared.iter().all(|(id, agent)| {
+                requirements.iter().any(|requirement| {
+                    requirement.result.id.as_str() == *id
+                        && match requirement.check {
+                            Check::Agent(_) => *agent,
+                            Check::Assert { .. } => !*agent,
+                            _ => false,
+                        }
+                })
+            });
+        if !own {
+            return false;
+        }
+        let calls: usize = requirements
+            .iter()
+            .map(|requirement| requirement.tool_calls.len())
+            .sum();
+        if self == Self::Canonical {
+            calls == AGENTS.len() && unrecorded(requirements).next().is_none()
+        } else {
+            calls == 0
         }
     }
 
     /// Whether `outcome` is what arrival `sequence` expects: the assertion's
     /// verdict, a judge's pass citing [`JUDGE_SLOT`], or
     /// [`canonical_expected`].
-    fn expected(self, sequence: u64, outcome: &VerificationOutcome) -> bool {
-        let verdict = if failing(sequence) {
-            VerificationVerdict::Failed
-        } else {
-            VerificationVerdict::Passed
-        };
+    pub(super) fn expected(self, sequence: u64, outcome: &VerificationOutcome) -> bool {
+        let (verdict, asserted) = asserted(sequence);
         match self {
+            Self::Assert => {
+                outcome.verdict == verdict
+                    && matches!(&outcome.requirements[..], [only] if only.outcome == asserted)
+            }
             Self::Verify | Self::Submit => outcome.verdict == verdict,
             Self::Judge => {
                 let cited = outcome.requirements.iter().any(|requirement| {
@@ -341,16 +434,21 @@ impl Op {
     }
 }
 
+/// The verdict and the Assert outcome arrival `sequence`'s `d` earns.
+const fn asserted(sequence: u64) -> (VerificationVerdict, RequirementOutcome) {
+    if failing(sequence) {
+        (VerificationVerdict::Failed, RequirementOutcome::Failed)
+    } else {
+        (VerificationVerdict::Passed, RequirementOutcome::Passed)
+    }
+}
+
 /// Whether canonical arrival `sequence` judged exactly its three
 /// requirements: the Assert by the arrival's `d`, and each Agent passed,
 /// citing slot `context`, with its own name and the arrival's sequence as
 /// data; the verdict follows the Assert.
 fn canonical_expected(sequence: u64, outcome: &VerificationOutcome) -> bool {
-    let (verdict, asserted) = if failing(sequence) {
-        (VerificationVerdict::Failed, RequirementOutcome::Failed)
-    } else {
-        (VerificationVerdict::Passed, RequirementOutcome::Passed)
-    };
+    let (verdict, asserted) = asserted(sequence);
     let requirements = &outcome.requirements;
     let requirement = |id: &str| {
         requirements
@@ -434,6 +532,10 @@ struct Measured {
     /// Result-ready latency of every acknowledged direct call, in the order
     /// of `latencies_us`; empty where the step times only call return.
     ready_us: Vec<u64>,
+    /// In a paced window, every acknowledged call's time from its due slot
+    /// until its result was ready, microseconds, in the order of
+    /// `latencies_us`.
+    scheduled_us: Vec<u64>,
     /// Refused calls by stable code.
     errors: BTreeMap<String, u64>,
     /// Direct judgments whose verdict was not the expected one.
@@ -441,11 +543,9 @@ struct Measured {
     /// Acknowledged calls that answered at or after the window end, outside
     /// the measured CPU; still in `latencies_us`.
     late: u64,
-    /// The sequence of every acknowledged canonical call, for the
-    /// provider ledger's reconciliation.
-    sequences: Vec<u64>,
-    /// The first [`DETAILS_SAMPLE`] acknowledged canonical executions.
-    sampled: Vec<ExecutionId>,
+    /// Every acknowledged call's execution and arrival, for the provider
+    /// ledger's reconciliation and the complete readback.
+    executions: Vec<Owed>,
     /// In a paced window, each sent call's due slot after the window
     /// opened and its start behind that slot, microseconds.
     lateness_us: Vec<(u64, u64)>,
@@ -475,9 +575,7 @@ impl Measured {
 
     /// Records direct arrival `sequence` of `op` answered after `sample`
     /// with `returned`, judged against [`Op::expected`] after the timer
-    /// stopped; an acknowledgement keeps both samples, and a canonical one
-    /// also keeps its sequence and, while the sample has room, its
-    /// execution.
+    /// stopped; an acknowledgement keeps both samples and its execution.
     fn judged(
         &mut self,
         op: Op,
@@ -509,12 +607,11 @@ impl Measured {
         late: bool,
     ) {
         self.ready_us.push(sample.ready_us);
-        if op == Op::Canonical {
-            self.sequences.push(sequence);
-            if self.sampled.len() < DETAILS_SAMPLE {
-                self.sampled.push(execution);
-            }
-        }
+        self.executions.push(Owed {
+            execution,
+            sequence,
+            op,
+        });
         self.record(sample.returned_us, Ok(op.expected(sequence, outcome)), late);
     }
 
@@ -537,6 +634,10 @@ impl Measured {
         match (call.error, call.execution_id, call.outcome) {
             (Some(code), _, _) => self.record(sample.returned_us, Err(&code), call.late),
             (None, Some(execution), Some(outcome)) => {
+                self.scheduled_us.extend(
+                    call.lateness_ns
+                        .map(|lateness| (lateness + call.ready_ns) / 1_000),
+                );
                 self.acknowledged(op, call.sequence, sample, (execution, &outcome), call.late);
             }
             _ => self.record(sample.returned_us, Err(INCOMPLETE_REPORT), call.late),
@@ -547,11 +648,10 @@ impl Measured {
     fn merge(&mut self, other: Self) {
         self.latencies_us.extend(other.latencies_us);
         self.ready_us.extend(other.ready_us);
-        self.sequences.extend(other.sequences);
+        self.scheduled_us.extend(other.scheduled_us);
+        self.executions.extend(other.executions);
         self.lateness_us.extend(other.lateness_us);
         self.woke_us.extend(other.woke_us);
-        let room = DETAILS_SAMPLE.saturating_sub(self.sampled.len());
-        self.sampled.extend(other.sampled.into_iter().take(room));
         self.wrong += other.wrong;
         self.late += other.late;
         for (code, count) in other.errors {
@@ -615,8 +715,11 @@ pub struct Bench {
     server: Option<LocalServer>,
     /// One application per client or rotation slot.
     states: Vec<WyrdState>,
-    /// Whether the run has model steps, so it binds the judge Verifier.
-    model: bool,
+    /// The Verifiers the run's selected steps name beside the level's own.
+    bound: Bound,
+    /// Every execution acknowledged so far, warmup included, which
+    /// [`Workload::outstanding`] reads back.
+    owed: Vec<Owed>,
     /// The local provider L1's Gateway deployment calls, while prepared.
     provider: Option<Provider>,
     /// The provider's conversations and their per-arrival ledger.
@@ -626,6 +729,8 @@ pub struct Bench {
     /// The Python and TypeScript drivers started so far, each before its
     /// language's first window and kept until `finish`.
     drivers: BTreeMap<Language, ForeignDriver>,
+    /// The Verifier the started language drivers call.
+    driven: Op,
     /// The run's `--profile` mode, which starts every language driver in
     /// `prepare`, profiled, so each step's captures include it.
     profile: Option<ProfileMode>,
@@ -692,19 +797,26 @@ impl Drop for Provider {
 
 impl Bench {
     /// A workload at `level` keeping its files under `logs`, binding the
-    /// judge Verifier when `model`, its language drivers profiled under
-    /// `profile`; nothing starts until [`Workload::prepare`].
-    pub fn new(level: Level, logs: PathBuf, model: bool, profile: Option<ProfileMode>) -> Self {
+    /// `bound` Verifiers, its language drivers profiled under `profile`;
+    /// nothing starts until [`Workload::prepare`]. Language drivers call the
+    /// single-Assert Verifier when it is bound, else the canonical one.
+    pub fn new(level: Level, logs: PathBuf, bound: Bound, profile: Option<ProfileMode>) -> Self {
         Self {
             level,
             logs,
             server: None,
             states: Vec::new(),
-            model,
+            bound,
+            owed: Vec::new(),
             provider: None,
             conversations: Arc::default(),
             applications: Vec::new(),
             drivers: BTreeMap::new(),
+            driven: if bound.single {
+                Op::Assert
+            } else {
+                Op::Canonical
+            },
             profile,
         }
     }
@@ -764,7 +876,7 @@ impl Bench {
                 .as_ref()
                 .map(|provider| provider.upstream.uri())
                 .as_deref(),
-            self.model,
+            self.bound,
         ))
         .await
         .map_err(ExperimentError::workload)?;
@@ -780,23 +892,28 @@ impl Bench {
     ///
     /// # Errors
     ///
-    /// Returns a workload error for a language driver asked for a check
-    /// other than the canonical one, or a driver that does not start.
+    /// Returns a workload error for a check other than the one this run's
+    /// drivers call, or a driver that does not start.
     async fn foreign(&mut self, language: Language, op: Op) -> Result<(), ExperimentError> {
-        if language == Language::Rust || self.drivers.contains_key(&language) {
+        if language == Language::Rust {
             return Ok(());
         }
-        if op != Op::Canonical {
+        if op != self.driven {
             return Err(ExperimentError::workload(format!(
-                "the {} driver runs only the canonical check",
-                language.name()
+                "this run's {} driver calls the {:?} Verifier, not {op:?}; run the cases apart",
+                language.name(),
+                self.driven
             )));
         }
+        if self.drivers.contains_key(&language) {
+            return Ok(());
+        }
+        let (verifier, even) = op.arrival(0);
         let driver = ForeignDriver::start(
             language,
             SERVER_URL,
-            CANONICAL_VERIFIER,
-            [canonical_context(0), canonical_context(1)],
+            verifier,
+            [even, op.arrival(1).1],
             &self.applications,
             self.profile,
             &self.logs,
@@ -812,8 +929,9 @@ impl Bench {
     /// exact server timing. A step whose Agents call the provider also owes
     /// [`Op::exchanges`] local provider answers per acknowledged call when
     /// none was refused, and a canonical step reconciles the provider's
-    /// per-arrival ledger and a sample of execution details as
-    /// `unreconciled`. Work, seconds, and CPU stop at the window's end;
+    /// per-arrival ledger as `unreconciled`. Every acknowledged execution,
+    /// warmup included, is kept for the complete readback in
+    /// [`Workload::outstanding`]. Work, seconds, and CPU stop at the window's end;
     /// calls then in flight drain into the cohort and count late.
     ///
     /// # Errors
@@ -860,12 +978,7 @@ impl Bench {
         let opened_at = Instant::now();
         let stop = opened_at + window;
         let states = &self.states[..clients];
-        let rate = step.number("rate");
-        let pace = rate.map(|rate| Pace {
-            start: opened_at,
-            clients: clients as u64,
-            rate,
-        });
+        let pace = Pace::of(step, opened_at, clients as u64);
         let work = async {
             let calls = async {
                 match foreign.as_mut() {
@@ -876,7 +989,9 @@ impl Bench {
                     )),
                     Some(driver) => {
                         let seconds = stop.saturating_duration_since(Instant::now());
-                        let window = driver.run(clients, seconds.as_secs_f64(), rate).await?;
+                        let window = driver
+                            .run(clients, seconds.as_secs_f64(), pace.map(|pace| pace.rate))
+                            .await?;
                         let unsequenced = unsequenced(&window.calls);
                         let mut measured = Measured {
                             collections_us: window.collections.map(|collections| {
@@ -1007,7 +1122,7 @@ impl Bench {
                 measured.errors.is_empty().then_some(acknowledged),
             );
         }
-        if op == Op::Verify {
+        if op.exchanges() == 0 {
             for (root, _, components) in FIXTURE_ROOTS {
                 let root = format!("driver.{root}");
                 repetition.inapplicable(&root, NO_PROVIDER);
@@ -1018,17 +1133,7 @@ impl Bench {
         }
         set_gateway(&mut repetition, &population, op, clean);
         if op == Op::Canonical {
-            let (mut unreconciled, mut problems) = ledger.unreconciled(&measured.sequences, clean);
-            let client = self.states[0].client().map_err(ExperimentError::workload)?;
-            let (unrecorded, missing) = recorded(client, &measured.sampled).await;
-            unreconciled += unrecorded;
-            problems.extend(missing);
-            repetition.set("unreconciled", Reading::count(unreconciled));
-            if !problems.is_empty() {
-                repetition
-                    .observations
-                    .push(format!("unreconciled canonical work: {problems:?}"));
-            }
+            set_ledger(&mut repetition, &ledger, &measured);
         } else {
             repetition.set(
                 "unreconciled",
@@ -1072,18 +1177,10 @@ impl Bench {
         set_client(&mut repetition, &measured);
         set_ready(&mut repetition, &measured);
         if let Some(pace) = pace {
-            let lateness: Vec<u64> = measured.lateness_us.iter().map(|(_, late)| *late).collect();
-            let scheduled = pace.scheduled(window);
-            let sent = measured.answered();
-            repetition.arrivals = Some(wyrd_capacity::experiment::Arrivals {
-                scheduled,
-                sent,
-                completed: acknowledged,
-                missed: scheduled.saturating_sub(sent),
-                lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
-            });
-            set_late(&mut repetition, &measured);
+            set_arrivals(&mut repetition, &measured, pace, window);
         }
+        set_server_http(&mut repetition, &population, acknowledged);
+        set_agent_overhead(&mut repetition, &population, op, acknowledged);
         repetition.set(
             "server_concurrency",
             server_concurrency(&population, usage.seconds),
@@ -1115,6 +1212,148 @@ impl Bench {
                 .observations
                 .push(format!("refusals by code: {:?}", measured.errors));
         }
+        self.owed.extend(measured.executions);
+        Ok(repetition)
+    }
+
+    /// One queued L1 repetition: `step`'s depth of executions kept
+    /// outstanding for `window` ([`refill`]), then drained. Only completions
+    /// committed between the window's two server snapshots are its work, over
+    /// the seconds between them on that same clock; the server must have
+    /// credited exactly the submissions it accepted once the queue drained,
+    /// or the window is invalid. A canonical step reconciles the provider's
+    /// ledger as a direct one does, and every accepted execution, warmup
+    /// included, is kept for the complete readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for an undeclared depth or a failed read.
+    async fn queued(
+        &mut self,
+        step: &Step,
+        phase: Phase,
+        window: Duration,
+    ) -> Result<Repetition, ExperimentError> {
+        let op = Op::direct(step);
+        let server = self.server()?;
+        let depth = step.number("depth").ok_or_else(|| {
+            ExperimentError::workload(format!("step `{}` declares no depth", step.id))
+        })?;
+        drop(self.conversations.take());
+        let (opened, first) = Window::open(server)
+            .await
+            .map_err(ExperimentError::workload)?;
+        let opening = timings(server).await?;
+        let credited = opening
+            .series
+            .iter()
+            .filter(|series| series.boundary == COMMITTED)
+            .map(|series| series.count)
+            .sum();
+        let client_opened = process_cpu_seconds(std::process::id());
+        let client_memory = PeakSampler::start(std::process::id());
+        let stop = Instant::now() + window;
+        let work = async {
+            let closing = async {
+                tokio::time::sleep_until(stop).await;
+                let cpu = process_cpu_seconds(std::process::id());
+                (timings(server).await, cpu)
+            };
+            let load = refill(
+                server,
+                &self.states,
+                (op, phase.label()),
+                depth,
+                (credited, stop),
+            );
+            tokio::join!(load, closing)
+        };
+        let ((measured, (closing, client_stopped)), usage, at_stop) = opened
+            .measure(server, stop.into_std(), work)
+            .await
+            .map_err(ExperimentError::workload)?;
+        let (measured, closing) = (measured?, closing?);
+        let drained = drain(server, stop).await?;
+        let accepted = measured.executions.len() as u64;
+        let population = Population::collect(
+            server,
+            &opening,
+            &[Expected {
+                boundary: COMMITTED,
+                outcome: wyrd_benchmark::SUCCESS,
+                case: wyrd_benchmark::UNLABELLED,
+                phase: wyrd_benchmark::UNLABELLED,
+                count: accepted,
+            }],
+        )
+        .await;
+        let last = scrape(server).await?;
+        let ledger = self.conversations.take();
+        let seconds = closing.taken_ns.saturating_sub(opening.taken_ns) as f64 / 1e9;
+        let within = Population::between(&opening, closing).map_err(ExperimentError::workload)?;
+        let mut repetition = Repetition {
+            seconds,
+            processes: vec![PROCESS.to_owned()],
+            server_cpu_seconds: usage.server_cpu_seconds,
+            peak_memory_bytes: usage.peak_memory_bytes,
+            opening_memory_bytes: usage.opening_memory_bytes,
+            memory_interval_ms: PEAK_SAMPLE_INTERVAL_MS,
+            driver_cpu_seconds: usage.driver_cpu_seconds,
+            ..Repetition::default()
+        };
+        set_workers(
+            &mut repetition,
+            usage.worker_cpu_seconds,
+            usage.worker_peak_memory_bytes,
+        );
+        set_worker_churn(
+            &mut repetition,
+            &worker_events(&first),
+            &worker_events(&at_stop),
+        );
+        set_client_process(
+            &mut repetition,
+            None,
+            elapsed(client_opened, client_stopped),
+            client_memory,
+        );
+        population.validate(&mut repetition, "measured");
+        let backlog = backlog(&first);
+        if backlog > 0.0 {
+            repetition.invalid.push(format!(
+                "the window opened with {backlog} queued items, not a drained queue"
+            ));
+        }
+        set_commits(&mut repetition, &within, &population, seconds);
+        set_client(&mut repetition, &measured);
+        repetition.set(
+            "driver_headroom",
+            usage.driver_cpu_seconds.map_or_else(
+                || Reading::missing("the driver CPU was unreadable"),
+                |cpu| Reading::exact(1.0 - cpu / usage.seconds / f64::from(DRIVER_CORES)),
+            ),
+        );
+        if op == Op::Canonical {
+            set_ledger(&mut repetition, &ledger, &measured);
+        } else {
+            repetition.set(
+                "unreconciled",
+                Reading::missing(format!("inapplicable: {NOT_CANONICAL}")),
+            );
+        }
+        repetition.set("wrong", Reading::missing(READ_BACK));
+        repetition.set("errors", Reading::count(measured.unexpected(None)));
+        repetition.set("lost_writes", lost_writes(&first, &last));
+        repetition.set("drain_seconds", drained);
+        repetition
+            .observations
+            .extend(components(&population, measured.executions.len()));
+        if !measured.errors.is_empty() {
+            repetition
+                .observations
+                .push(format!("refusals by code: {:?}", measured.errors));
+        }
+        self.owed.extend(measured.executions);
         Ok(repetition)
     }
 
@@ -1359,30 +1598,77 @@ impl Workload for Bench {
     ///
     /// Returns a workload error for a start or provisioning failure. A
     /// started server is kept even when provisioning fails, so
-    /// [`Workload::finish`] stops it; nothing is retried.
+    /// [`Workload::finish`] stops it; nothing is retried. Setup's own records
+    /// drain before an L1 warmup opens, so its window starts empty; what
+    /// outlasts [`DRAIN_WAIT`] still makes that window invalid.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         self.start().await?;
+        if self.level == Level::One {
+            drain(self.server()?, Instant::now()).await?;
+        }
         if self.level == Level::One && self.profile.is_some() {
             for language in [Language::Python, Language::TypeScript] {
-                self.foreign(language, Op::Canonical).await?;
+                self.foreign(language, self.driven).await?;
             }
         }
         Ok(())
     }
-    /// Reads the server's outstanding publication and maintenance work
-    /// ([`LocalServer::outstanding`]) before teardown; none before the
-    /// server started.
+    /// Drains the queue and outboxes, reads back every execution L1 was
+    /// acknowledged for ([`reconcile`]) within `left`, and adds what it
+    /// found as `reconciliation` to the server's outstanding publication and
+    /// maintenance work ([`LocalServer::outstanding`]); none before the
+    /// server started. Once the readback holds, it publishes the memtables
+    /// that work names, still within `left`, so the stop that follows does
+    /// not depend on flushing a whole case inside the server's shutdown
+    /// budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error naming the counts when any execution was
+    /// not retained exactly once and right, one nobody was acknowledged for
+    /// was, or time ran out first; and a failed drain, metrics read or
+    /// publication.
     async fn outstanding(
         &mut self,
+        left: Duration,
     ) -> std::result::Result<Option<serde_json::Value>, ExperimentError> {
-        match &self.server {
-            Some(server) => server
-                .outstanding()
-                .await
-                .map(Some)
-                .map_err(ExperimentError::workload),
-            None => Ok(None),
+        let deadline = Instant::now() + left.saturating_sub(READBACK_MARGIN);
+        let Some(server) = &self.server else {
+            return Ok(None);
+        };
+        let mut found = None;
+        if !self.owed.is_empty() {
+            let [setup] = server.tenants() else {
+                return Err(ExperimentError::workload("setup provisioned one tenant"));
+            };
+            let client = connect(&setup.api_key).map_err(ExperimentError::workload)?;
+            let state = self
+                .states
+                .first()
+                .ok_or_else(|| ExperimentError::workload("no application is provisioned"))?;
+            let cards = Identities::of(state).map_err(ExperimentError::workload)?;
+            settled(drain(server, Instant::now()), deadline).await?;
+            let owed = std::mem::take(&mut self.owed);
+            found = Some(reconcile(Bifrost::query_only(&client), cards, owed, deadline).await);
         }
+        let mut outstanding = server
+            .outstanding()
+            .await
+            .map_err(ExperimentError::workload)?;
+        if let Some(found) = found {
+            outstanding["reconciliation"] = json!(found);
+            if !found.holds() {
+                return Err(ExperimentError::workload(format!(
+                    "the readback does not hold: {outstanding}"
+                )));
+            }
+            let publishing = Instant::now();
+            published(|| server.publish_scribe(), deadline)
+                .await
+                .map_err(ExperimentError::workload)?;
+            outstanding["publication_seconds"] = json!(publishing.elapsed().as_secs_f64());
+        }
+        Ok(Some(outstanding))
     }
 
     /// The server's PID, once it runs.
@@ -1442,7 +1728,8 @@ impl Workload for Bench {
         note
     }
 
-    /// Runs `step` for `window`: closed loop at L1, the whole open-loop
+    /// Runs `step` for `window`: direct calls or refilled submissions at
+    /// L1, the whole open-loop
     /// sequence and its drain at L2. A warmup runs the same work.
     ///
     /// # Errors
@@ -1457,9 +1744,17 @@ impl Workload for Bench {
         phase: Phase,
         window: Duration,
     ) -> Result<Repetition, ExperimentError> {
-        match self.level {
-            Level::One => self.closed(step, phase, window).await,
-            Level::Two => Box::pin(self.competing(step, window)).await,
+        let measured = match self.level {
+            Level::One if step.text("op") == Some("submit") => {
+                Box::pin(self.queued(step, phase, window)).await?
+            }
+            Level::One => self.closed(step, phase, window).await?,
+            Level::Two => return Box::pin(self.competing(step, window)).await,
+        };
+        if phase == Phase::Warmup {
+            warmed(measured)
+        } else {
+            Ok(measured)
         }
     }
 
@@ -1679,7 +1974,7 @@ where
     let [_, _, recovery] = schedule.stages();
     for (index, stage) in schedule.stages().into_iter().enumerate() {
         let rate = match op {
-            Op::Verify | Op::Judge | Op::Canonical => stage.direct_rate,
+            Op::Assert | Op::Verify | Op::Judge | Op::Canonical => stage.direct_rate,
             Op::Submit => stage.submit_rate,
         };
         for arrival in 0u32.. {
@@ -1738,6 +2033,76 @@ fn admission(recovery: Duration, length: Duration, index: usize, offset: Duratio
     } else {
         index
     }
+}
+
+/// Asks `publish` until the server holds no unpublished Scribe row, or
+/// `deadline` passes. A large publication outlasts the server's request
+/// timeout but keeps running there, and each retry waits for it, so only that
+/// answer is asked again.
+///
+/// # Errors
+///
+/// Returns any other failure at once, and names `deadline` once it passes.
+async fn published<F>(mut publish: impl FnMut() -> F, deadline: Instant) -> Result<(), String>
+where
+    F: Future<Output = Result<u64, ReleaseServerError>>,
+{
+    let settled = async {
+        loop {
+            match publish().await {
+                Err(ReleaseServerError::TimedOut(_)) => {}
+                answer => return answer.map(|_| ()).map_err(|error| error.to_string()),
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, settled)
+        .await
+        .unwrap_or_else(|_| {
+            Err("Scribe did not publish within the drain and capture allowance".to_owned())
+        })
+}
+
+/// Waits for `drain` until `deadline`. Time running out is not a failure
+/// here: the readback that follows shares the deadline and then reports
+/// itself incomplete.
+///
+/// # Errors
+///
+/// Returns the drain's failed scrape.
+async fn settled(
+    drain: impl Future<Output = Result<Reading, ExperimentError>>,
+    deadline: Instant,
+) -> Result<(), ExperimentError> {
+    tokio::time::timeout_at(deadline, drain)
+        .await
+        .map_or(Ok(()), |drained| drained.map(|_| ()))
+}
+
+/// Passes on the `warmup` window an L1 case discards only when its own work
+/// was right: nothing it found invalid, and no refused call, wrong verdict,
+/// lost evidence, or unreconciled provider work. Its times and counts are
+/// never judged, so a short warmup is no failure.
+///
+/// # Errors
+///
+/// Returns a workload error naming everything that was wrong, which makes
+/// the case INVALID before a window is measured.
+fn warmed(warmup: Repetition) -> Result<Repetition, ExperimentError> {
+    let mut problems = warmup.invalid.clone();
+    for metric in ["errors", "wrong", "lost_writes", "unreconciled"] {
+        let reading = warmup.reading(metric);
+        if reading.value.is_some_and(|value| value > 0.0) {
+            problems.push(format!("{metric} read {}", reading.cell("")));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(warmup);
+    }
+    Err(ExperimentError::workload(format!(
+        "the warmup's own work was wrong: {}; {}",
+        problems.join("; "),
+        warmup.observations.join("; ")
+    )))
 }
 
 /// Waits from `stopped`, when load stopped, until no queued execution is
@@ -1816,6 +2181,16 @@ struct Pace {
 }
 
 impl Pace {
+    /// The slots `step` declares for `clients` callers from `start`, or
+    /// `None` for one that declares no rate and so runs closed loop.
+    fn of(step: &Step, start: Instant, clients: u64) -> Option<Self> {
+        step.number("rate").map(|rate| Self {
+            start,
+            clients,
+            rate,
+        })
+    }
+
     /// When client `index`'s `k`-th call is due.
     fn due(self, index: u64, k: u64) -> Instant {
         let slot = index + k * self.clients;
@@ -1826,6 +2201,34 @@ impl Pace {
     fn scheduled(self, window: Duration) -> u64 {
         u64::try_from((window.as_nanos() * u128::from(self.rate)).div_ceil(1_000_000_000))
             .unwrap_or(u64::MAX)
+    }
+}
+
+/// Sets what a `window` paced by `pace` offered and what of it `measured`
+/// sent and answered, with the p99 from each due slot; an acknowledged call
+/// not timed from its slot makes it invalid.
+fn set_arrivals(repetition: &mut Repetition, measured: &Measured, pace: Pace, window: Duration) {
+    let acknowledged = measured.latencies_us.len() as u64;
+    let lateness: Vec<u64> = measured.lateness_us.iter().map(|(_, late)| *late).collect();
+    let scheduled = pace.scheduled(window);
+    let sent = measured.answered();
+    repetition.arrivals = Some(wyrd_capacity::experiment::Arrivals {
+        scheduled,
+        sent,
+        completed: acknowledged,
+        missed: scheduled.saturating_sub(sent),
+        lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
+    });
+    set_late(repetition, measured);
+    repetition.set(
+        "scheduled_ready_p99_ms",
+        Reading::percentile(&measured.scheduled_us, 0.99, 1e3),
+    );
+    if measured.scheduled_us.len() as u64 != acknowledged {
+        repetition.invalid.push(format!(
+            "client timing: {acknowledged} acknowledged calls but {} timed from their due slot",
+            measured.scheduled_us.len()
+        ));
     }
 }
 
@@ -1857,11 +2260,7 @@ async fn drive(
                         break;
                     }
                     tokio::time::sleep_until(due).await;
-                    let offset = due.saturating_duration_since(pace.start);
-                    let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
-                    let late = micros(due);
-                    measured.lateness_us.push((offset, late));
-                    measured.woke_us.push(late);
+                    measured.woke_us.push(micros(due));
                 } else if Instant::now() >= stop {
                     break;
                 }
@@ -1882,8 +2281,17 @@ async fn drive(
                     phase,
                     observe.verify(verifier, inputs),
                 ));
+                let due = pace.map(|pace| (pace.start, pace.due(index, k)));
+                if let Some((start, due)) = due {
+                    let offset = due.saturating_duration_since(start);
+                    let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
+                    measured.lateness_us.push((offset, micros(due)));
+                }
                 let (returned, sample) =
                     Sample::take(call, async |result| materialize(result)).await;
+                if let (Some((_, due)), Ok(_)) = (due, &returned) {
+                    measured.scheduled_us.push(micros(due));
+                }
                 measured.judged(op, next, sample, returned, Instant::now() >= stop);
             }
             measured
@@ -1913,47 +2321,17 @@ async fn call(state: &WyrdState, op: Op, sequence: u64) -> Result<bool, WyrdErro
     let (verifier, inputs) = op.arrival(sequence);
     match op {
         Op::Submit => observe.submit(verifier, inputs).await.map(|_| true),
-        Op::Verify | Op::Judge | Op::Canonical => {
+        Op::Assert | Op::Verify | Op::Judge | Op::Canonical => {
             Ok(op.expected(sequence, &observe.verify(verifier, inputs).await?.outcome))
         }
     }
 }
 
-/// Reads the details of each `sampled` canonical execution through
-/// `client` once its records are visible, waiting up to [`DRAIN_WAIT`],
-/// and counts each that is unreadable or whose Agent checks do not each
-/// record exactly one error-free model-recipient `code.run` with output,
-/// with the first problems named.
-async fn recorded(client: &WyrdClient, sampled: &[ExecutionId]) -> (u64, Vec<String>) {
-    let mut problems = Vec::new();
-    for id in sampled {
-        let deadline = Instant::now() + DRAIN_WAIT;
-        let details = async {
-            let execution = Execution::connect_with(*id, client).await?;
-            loop {
-                match execution.details().await {
-                    Err(error) if error.code() == NOT_VISIBLE && Instant::now() < deadline => {
-                        tokio::time::sleep(DRAIN_POLL).await;
-                    }
-                    read => return read,
-                }
-            }
-        };
-        match details.await {
-            Ok(details) => problems.extend(unrecorded(&details).map(|agent| {
-                format!("execution {id}: Agent `{agent}` lacks one clean `code.run` record")
-            })),
-            Err(error) => problems.push(format!("execution {id}: details unreadable: {error}")),
-        }
-    }
-    (problems.len() as u64, problems)
-}
-
-/// The canonical Agents whose requirement in `details` does not record
+/// The canonical Agents whose requirement in `requirements` does not record
 /// exactly one error-free `code.run` the model received, with output.
-fn unrecorded(details: &VerificationDetails) -> impl Iterator<Item = &'static str> + '_ {
+fn unrecorded(requirements: &[RequirementDetails]) -> impl Iterator<Item = &'static str> + '_ {
     AGENTS.into_iter().filter(|agent| {
-        !details.outcome.requirements.iter().any(|requirement| {
+        !requirements.iter().any(|requirement| {
             requirement.result.id.as_str() == *agent
                 && matches!(&requirement.tool_calls[..], [record]
                     if record.tool == BuiltinTool::CodeRun
@@ -1962,6 +2340,23 @@ fn unrecorded(details: &VerificationDetails) -> impl Iterator<Item = &'static st
                         && record.output_sha256.is_some())
         })
     })
+}
+
+/// Sets `unreconciled`, the provider `ledger`'s disagreements with every
+/// acknowledged canonical execution of `measured`, naming the first.
+fn set_ledger(repetition: &mut Repetition, ledger: &Ledger, measured: &Measured) {
+    let sequences: Vec<u64> = measured
+        .executions
+        .iter()
+        .map(|owed| owed.sequence)
+        .collect();
+    let (unreconciled, problems) = ledger.unreconciled(&sequences, measured.errors.is_empty());
+    repetition.set("unreconciled", Reading::count(unreconciled));
+    if !problems.is_empty() {
+        repetition
+            .observations
+            .push(format!("unreconciled canonical work: {problems:?}"));
+    }
 }
 
 /// Sets the client call-return percentiles from `measured`.
@@ -2216,6 +2611,187 @@ fn set_envelopes(repetition: &mut Repetition, population: &Population, op: Op) {
     }
 }
 
+/// Sets the outer HTTP p99 of the `acknowledged` direct requests; a count
+/// other than theirs makes the repetition invalid, since the middleware
+/// records each request before its response leaves.
+fn set_server_http(repetition: &mut Repetition, population: &Population, acknowledged: u64) {
+    let answered = population.histogram(HTTP_DURATION, &EXECUTE_ANSWERED);
+    let recorded = answered.as_ref().map_or(0, Distribution::len);
+    if recorded != acknowledged {
+        repetition.invalid.push(format!(
+            "the server timed {recorded} answered `verify` requests for {acknowledged} acknowledged calls"
+        ));
+    }
+    repetition.set(
+        "server_http_p99_ms",
+        answered.map_or_else(Reading::missing, |answered| {
+            Reading::quantile(&answered, 0.99, NANOS_PER_MS)
+        }),
+    );
+}
+
+/// Sets the p99 of each canonical execution's time less the union of its
+/// model and tool intervals. Every one of the `acknowledged` executions must
+/// have recorded it, or the repetition is invalid; a step without tool work
+/// has none.
+fn set_agent_overhead(
+    repetition: &mut Repetition,
+    population: &Population,
+    op: Op,
+    acknowledged: u64,
+) {
+    const ID: &str = "agent_overhead_p99_ms";
+    if op != Op::Canonical {
+        repetition.set(
+            ID,
+            Reading::missing(format!("inapplicable: {NOT_CANONICAL}")),
+        );
+        return;
+    }
+    let residuals = population.residuals(AGENT_TIMING, COMPLETED);
+    let recorded = residuals.as_ref().map_or(0, Distribution::len);
+    if recorded != acknowledged {
+        repetition.invalid.push(format!(
+            "{recorded} executions timed their model and tool calls for {acknowledged} acknowledged calls"
+        ));
+    }
+    repetition.set(
+        ID,
+        residuals.map_or_else(Reading::missing, |residuals| {
+            Reading::quantile(&residuals, 0.99, NANOS_PER_MS)
+        }),
+    );
+}
+
+/// Submits `op` arrivals through `states` in turn, keeping `depth`
+/// executions outstanding on `server` until `stop`: the first `depth` at
+/// once, then one for each execution whose completion the server credits
+/// past `opening`, the credits it had recorded before any was sent. It
+/// waits on that one count and never asks after an execution. A refused
+/// submission is not replaced, so its slot stays empty. Returns once every
+/// submission sent was answered.
+///
+/// # Errors
+///
+/// Returns a workload error when the server's count is unreadable.
+async fn refill(
+    server: &LocalServer,
+    states: &[WyrdState],
+    (op, phase): (Op, &'static str),
+    depth: u64,
+    (opening, stop): (u64, Instant),
+) -> Result<Measured, ExperimentError> {
+    let http = reqwest::Client::new();
+    let mut tasks = JoinSet::new();
+    let mut measured = Measured::default();
+    let mut committed = opening;
+    let mut sent = 0;
+    let mut answered = |joined: Result<_, tokio::task::JoinError>| match joined {
+        Ok((sequence, latency_us, Ok(execution))) => {
+            measured.executions.push(Owed {
+                execution,
+                sequence,
+                op,
+            });
+            measured.record(latency_us, Ok(true), false);
+        }
+        Ok((_, latency_us, Err(code))) => {
+            let code: String = code;
+            measured.record(latency_us, Err(&code), false);
+        }
+        Err(_) => measured.record(0, Err("panicked"), false),
+    };
+    loop {
+        while sent < depth + committed.saturating_sub(opening) && Instant::now() < stop {
+            let sequence = sent;
+            sent += 1;
+            let state = states[usize::try_from(sequence).unwrap_or(0) % states.len()].clone();
+            tasks.spawn(async move {
+                let sending = Instant::now();
+                let submitted = with_benchmark_labels(QUEUED_CASE, phase, async {
+                    let run = state.run_for_card("model")?;
+                    let (verifier, inputs) = op.arrival(sequence);
+                    run.observe().submit(verifier, inputs).await
+                })
+                .await;
+                let submitted = match submitted {
+                    Ok(Submission::Queued(execution)) => Ok(*execution.id()),
+                    Ok(Submission::Recorded) => Err("recorded-not-queued".to_owned()),
+                    Err(error) => Err(error.code().to_owned()),
+                };
+                (sequence, micros(sending), submitted)
+            });
+        }
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(stop) => break,
+            count = server.recorded(&http, COMMITTED, committed) => {
+                committed = count.map_err(ExperimentError::workload)?;
+            }
+        }
+        while let Some(joined) = tasks.try_join_next() {
+            answered(joined);
+        }
+    }
+    while let Some(joined) = tasks.join_next().await {
+        answered(joined);
+    }
+    Ok(measured)
+}
+
+/// Sets what a queued window's commits show: `within`, those between its two
+/// snapshots, `seconds` apart on the server's clock, are the durable
+/// completions it earns; `drained` adds the ones that committed in the
+/// drain, so every submission's latency and queue wait is in its
+/// percentiles. The mean outstanding depth is the time every admitted
+/// execution was held inside the window, those still uncommitted at its end
+/// included, over the window; without it the window is invalid.
+fn set_commits(
+    repetition: &mut Repetition,
+    within: &Population,
+    drained: &Population,
+    seconds: f64,
+) {
+    let earned = within.count(COMMITTED);
+    repetition.set("verifications", Reading::count(earned));
+    repetition.set(
+        "verifications_after_window",
+        Reading::count(drained.count(COMMITTED).saturating_sub(earned)),
+    );
+    let commits = drained.elapsed(COMMITTED, wyrd_benchmark::SUCCESS);
+    let waits = drained.histogram(QUEUE_WAIT, &[SUBMITTED]);
+    for (id, q) in [
+        ("commit_p50_ms", 0.5),
+        ("commit_p95_ms", 0.95),
+        ("commit_p99_ms", 0.99),
+    ] {
+        repetition.set(
+            id,
+            commits.as_ref().map_or_else(
+                || Reading::missing("no queued execution committed"),
+                |commits| Reading::quantile(commits, q, NANOS_PER_MS),
+            ),
+        );
+    }
+    for (id, q) in [("queue_wait_p50_ms", 0.5), ("queue_wait_p99_ms", 0.99)] {
+        repetition.set(
+            id,
+            waits.as_ref().map_or_else(Reading::missing, |waits| {
+                Reading::quantile(waits, q, NANOS_PER_MS)
+            }),
+        );
+    }
+    let depth = match within.held.get(COMMITTED) {
+        Some(held) if seconds > 0.0 => Reading::exact(*held as f64 / (seconds * 1e9)),
+        _ => {
+            let reason = "the server timed no outstanding queued execution";
+            repetition.invalid.push(reason.to_owned());
+            Reading::missing(reason)
+        }
+    };
+    repetition.set("outstanding_depth", depth);
+}
+
 /// Sets each [`OVERHEAD_TAILS`] count of completed direct executions whose
 /// residual exceeds its threshold, as the bounds the histogram allows; each
 /// is missing when there is no residual.
@@ -2291,7 +2867,7 @@ fn set_gateway(repetition: &mut Repetition, population: &Population, op: Op, cle
             )
         }));
     for (observation, family, label) in observations {
-        if op == Op::Verify {
+        if op.exchanges() == 0 {
             repetition.inapplicable(&observation, NO_PROVIDER);
         } else {
             repetition.diagnose(&observation, population.histogram(family, &[label]), clean);
@@ -2543,6 +3119,108 @@ mod tests {
         assert_eq!(pace.scheduled(Duration::from_micros(2_500)), 3);
     }
 
+    /// Every SDK's step at 2,000, 3,000 and 4,000 arrivals per second paces
+    /// its 64 callers at exactly that rate, and the saved record keeps the
+    /// rate and the arrivals each window offered at it. Each language's own
+    /// driver tests prove it sends the slots of the rate it is given.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a named rate is lost or altered before the record.
+    #[tokio::test(start_paused = true)]
+    async fn every_sdk_rate_reaches_its_schedule_and_saved_record() {
+        for language in ["", "-python", "-typescript"] {
+            for rate in [2_000, 3_000, 4_000] {
+                let id = format!("direct-verify-assert{language}-r{rate}");
+                let declaration = crate::tests::declare(
+                    wyrd_capacity::experiment::Engine::Verification,
+                    wyrd_capacity::experiment::Level::One,
+                    &["--steps", &id],
+                    crate::tests::HOST,
+                    std::path::Path::new("."),
+                );
+                let script: crate::tests::Script = Box::new(|step, phase, repetition| {
+                    let window = Duration::from_secs_f64(repetition.seconds);
+                    let start = tokio::time::Instant::now();
+                    let pace = Pace::of(step, start, 64).expect("the step is paced");
+                    let mut measured = Measured::default();
+                    for client in 0..64 {
+                        for due in (0..)
+                            .map(|k| pace.due(client, k) - start)
+                            .take_while(|due| *due < window)
+                        {
+                            measured.record(500, Ok(true), false);
+                            measured.scheduled_us.push(500);
+                            let due = u64::try_from(due.as_micros()).expect("a short window");
+                            measured.lateness_us.push((due, 0));
+                        }
+                    }
+                    if phase != super::Phase::Warmup {
+                        super::set_arrivals(repetition, &measured, pace, window);
+                    }
+                });
+                let (record, _) = crate::tests::execute(declaration, script).await;
+                assert!(record.reasons.is_empty(), "{id}: {:?}", record.reasons);
+                let saved = serde_json::to_value(&record).expect("the record saves");
+                let step = saved["steps"]
+                    .as_array()
+                    .expect("steps")
+                    .iter()
+                    .find(|step| step["id"] == id.as_str())
+                    .expect("the step is recorded");
+                assert_eq!(step["params"]["rate"], rate, "{id}");
+                let windows = step["repetitions"].as_array().expect("windows");
+                assert_eq!(windows.len(), 3, "{id}");
+                for window in windows {
+                    let offered = f64::from(rate) * window["seconds"].as_f64().expect("seconds");
+                    assert_eq!(window["arrivals"]["scheduled"].as_f64(), Some(offered));
+                    assert_eq!(window["arrivals"]["sent"].as_f64(), Some(offered), "{id}");
+                }
+            }
+        }
+    }
+
+    /// A queued window whose commit or queue-wait p99 has fewer than 1,000
+    /// samples, or whose histogram is missing, makes the case INVALID; at
+    /// the floor it is VALID however slow it was, since neither p99 has a
+    /// limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a short or missing population passes, or a slow one fails.
+    #[tokio::test(start_paused = true)]
+    async fn queued_percentiles_need_their_samples_in_every_window() {
+        let id = "queued-verify-assert-d64";
+        for metric in ["commit_p99_ms", "queue_wait_p99_ms"] {
+            for (reading, valid) in [
+                (Reading::exact(60_000.0).with_samples(1_000), true),
+                (Reading::exact(1.0).with_samples(999), false),
+                (Reading::missing("no histogram"), false),
+            ] {
+                let declaration = crate::tests::declare(
+                    wyrd_capacity::experiment::Engine::Verification,
+                    wyrd_capacity::experiment::Level::One,
+                    &["--steps", id],
+                    crate::tests::HOST,
+                    std::path::Path::new("."),
+                );
+                let short = reading.clone();
+                let script: crate::tests::Script = Box::new(move |_, phase, repetition| {
+                    if phase == super::Phase::Repetition(1) {
+                        repetition.set(metric, short.clone());
+                    }
+                });
+                let (record, _) = crate::tests::execute(declaration, script).await;
+                assert_eq!(
+                    record.reasons.is_empty(),
+                    valid,
+                    "{metric} {reading:?}: {:?}",
+                    record.reasons
+                );
+            }
+        }
+    }
+
     /// A paced window reports how many arrivals started more than 5 ms late,
     /// when the first and last of them were due, and how many of them waited
     /// through a reported garbage collection; a punctual window reports none
@@ -2601,9 +3279,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use wyrd_capacity::release_server::ReleaseServerError;
     use wyrd_spec::error::WyrdError;
 
-    use super::{ADMISSION_REFUSAL, Measured, Op, Pace, Repetition, Sample, admission, arrivals};
+    use super::{
+        ADMISSION_REFUSAL, Measured, Op, Pace, Reading, Repetition, Sample, admission, arrivals,
+    };
     use crate::verification::Schedule;
 
     /// The answer the provider gave `conversations` for one turn of canonical
@@ -2783,6 +3464,47 @@ mod tests {
         }
     }
 
+    /// A publication that outlasts the server's request timeout is asked
+    /// again until it settles, any other refusal fails at once, and one that
+    /// never settles fails at the deadline rather than passing as published.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an answer is retried, returned, or timed out wrongly.
+    #[tokio::test(start_paused = true)]
+    async fn publication_retries_only_the_request_timeout_until_the_deadline() {
+        let run = async |answers: &[Option<bool>]| {
+            let mut asked = 0;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(100);
+            let settled = super::published(
+                || {
+                    let answer = answers.get(asked).copied().flatten();
+                    asked += 1;
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        match answer {
+                            Some(true) => Ok(1),
+                            Some(false) => Err(ReleaseServerError::Server("refused".to_owned())),
+                            None => Err(ReleaseServerError::TimedOut("504".to_owned())),
+                        }
+                    }
+                },
+                deadline,
+            )
+            .await;
+            (settled, asked)
+        };
+
+        assert_eq!(run(&[None, None, Some(true)]).await, (Ok(()), 3));
+        assert_eq!(
+            run(&[None, Some(false), Some(true)]).await,
+            (Err("refused".to_owned()), 2)
+        );
+        let (settled, asked) = run(&[]).await;
+        assert!(settled.is_err_and(|error| error.contains("allowance")));
+        assert_eq!(asked, 4);
+    }
+
     /// A profiled run's language drivers are its client roles, and each
     /// step's heap captures say what they leave out: a driver whose native
     /// module is no `bench` build saves its managed heap only, and a driver
@@ -2818,7 +3540,7 @@ mod tests {
         let mut bench = Bench::new(
             Level::One,
             directory.path().join("logs"),
-            false,
+            crate::verification::workload::Bound::default(),
             Some(ProfileMode::Both),
         );
         let mut start = async |language: Language, native| {
@@ -2954,7 +3676,32 @@ mod tests {
             "whole microseconds, rounded down"
         );
         assert_eq!(measured.ready_us, [6_000, 12_000, 8_000]);
-        assert_eq!(measured.sequences, [0, 1, 2]);
+        assert!(
+            measured.scheduled_us.is_empty(),
+            "an unpaced call has no due slot"
+        );
+        let mut paced = Measured::default();
+        let mut started_late = call(
+            0,
+            4_000_000,
+            6_000_000,
+            true,
+            Some(outcome(0, "passed", &AGENTS)),
+            None,
+        );
+        started_late.lateness_ns = Some(1_500_000);
+        paced.reported(Op::Canonical, started_late);
+        assert_eq!(
+            (paced.ready_us[0], paced.scheduled_us[0], paced.late),
+            (6_000, 7_500, 1),
+            "a late start counts from the due slot, and a late answer keeps its latency"
+        );
+        let sequences: Vec<u64> = measured
+            .executions
+            .iter()
+            .map(|owed| owed.sequence)
+            .collect();
+        assert_eq!(sequences, [0, 1, 2]);
         assert_eq!(
             measured.wrong, 1,
             "an Agent missing from the outcome is wrong"
@@ -3207,6 +3954,163 @@ mod tests {
             !super::observed_components(&wyrd_capacity::capacity::Population::default()),
             "an empty window has no component"
         );
+    }
+
+    /// A queued window earns only the completions committed between its two
+    /// snapshots. One held across its end and committed in the drain adds no
+    /// throughput, but its latency is kept and the time it was outstanding
+    /// inside the window counts toward the depth. A window whose depth the
+    /// server never timed is invalid.
+    ///
+    /// # Panics
+    /// Panics when a drain commit is credited to the window, or lost from
+    /// its depth or the percentiles.
+    #[test]
+    fn only_commits_inside_the_window_are_its_work() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let population = |from: &_, to| {
+            wyrd_capacity::capacity::Population::between(from, to).expect("one process")
+        };
+        let pause = || std::thread::sleep(Duration::from_millis(50));
+        let opening = wyrd_benchmark::snapshot();
+        wyrd_benchmark::admit(super::COMMITTED, [1, 2, 3]);
+        pause();
+        wyrd_benchmark::commit(super::COMMITTED, [1, 2]);
+        pause();
+        let closing = wyrd_benchmark::snapshot();
+        let seconds = (closing.taken_ns - opening.taken_ns) as f64 / 1e9;
+        pause();
+        wyrd_benchmark::commit(super::COMMITTED, [3]);
+        let drained = population(&opening, wyrd_benchmark::snapshot());
+
+        let mut window = Repetition::default();
+        let within = population(&opening, closing);
+        super::set_commits(&mut window, &within, &drained, seconds);
+        assert_eq!(window.invalid, Vec::<String>::new());
+        assert_eq!(window.reading("verifications").value, Some(2.0));
+        assert_eq!(
+            window.reading("verifications_after_window").value,
+            Some(1.0)
+        );
+        let p99 = window.reading("commit_p99_ms");
+        assert_eq!(p99.samples, Some(3));
+        assert!(p99.value.is_some_and(|high| high >= 150.0), "{p99:?}");
+        let depth = window.reading("outstanding_depth").value.expect("timed");
+        let committed = within
+            .elapsed(super::COMMITTED, wyrd_benchmark::SUCCESS)
+            .expect("two committed")
+            .total_bounds()
+            .1 as f64
+            / (seconds * 1e9);
+        assert!(
+            depth > committed + 0.9 && depth <= 3.0,
+            "the held execution was outstanding all window: {depth} over {committed}"
+        );
+
+        let mut untimed = Repetition::default();
+        super::set_commits(
+            &mut untimed,
+            &wyrd_capacity::capacity::Population::default(),
+            &drained,
+            seconds,
+        );
+        assert!(!untimed.reading("outstanding_depth").is_present());
+        assert_eq!(untimed.invalid.len(), 1);
+    }
+
+    /// A warmup is discarded only once its own work was right: an invalid
+    /// reason, a refused call, a wrong verdict, lost evidence, or an
+    /// unreconciled provider ledger fails the case, and an inapplicable
+    /// check does not.
+    ///
+    /// # Panics
+    /// Panics when wrong warmup work passes or a clean warmup fails.
+    #[test]
+    fn a_warmup_with_wrong_work_fails_its_case() {
+        let clean = || {
+            let mut warmup = Repetition::default();
+            for metric in ["errors", "lost_writes", "wrong"] {
+                warmup.set(metric, Reading::count(0));
+            }
+            warmup.set("unreconciled", Reading::missing("inapplicable: no Agent"));
+            warmup
+        };
+        assert!(super::warmed(clean()).is_ok());
+        for metric in ["errors", "wrong", "lost_writes", "unreconciled"] {
+            let mut warmup = clean();
+            warmup.set(metric, Reading::count(1));
+            let error = super::warmed(warmup).expect_err(metric).to_string();
+            assert!(error.contains(metric), "{error}");
+        }
+        let mut warmup = clean();
+        let credit = "expected 10 timings, recorded 9";
+        warmup.invalid.push(credit.to_owned());
+        let error = super::warmed(warmup).expect_err("a missing credit");
+        assert!(error.to_string().contains(credit), "{error}");
+    }
+
+    /// A failed scrape while the last work drains fails the readback, and
+    /// only running out of time leaves it to report itself incomplete.
+    ///
+    /// # Panics
+    /// Panics when the scrape failure is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_drain_scrape_is_reported() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let refused = async { Err(super::ExperimentError::workload("scrape refused")) };
+        let error = super::settled(refused, deadline).await.expect_err("fails");
+        assert!(error.to_string().contains("scrape refused"), "{error}");
+        super::settled(std::future::pending(), deadline)
+            .await
+            .expect("the readback reports the deadline");
+    }
+
+    /// The server's own p99s are evidence only when it timed every
+    /// acknowledged call: the HTTP duration counts the answered `verify`
+    /// requests alone, the Agent overhead excludes its waits, and one call
+    /// either misses makes the window invalid.
+    ///
+    /// # Panics
+    /// Panics when another request is counted, a wait reaches the overhead,
+    /// or an untimed call passes.
+    #[test]
+    fn server_latencies_must_cover_every_acknowledged_call() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let before = wyrd_benchmark::snapshot();
+        for (path, status) in [
+            ("/v1/tenants/{tenantKey}/verification/execute", "200"),
+            ("/v1/tenants/{tenantKey}/verification/execute", "503"),
+            ("/v1/tenants/{tenantKey}/verification/submit", "200"),
+        ] {
+            metrics::histogram!(super::HTTP_DURATION, "method" => "POST", "path" => path, "status" => status)
+                .record(0.000_3);
+        }
+        wyrd_benchmark::record_timing(
+            &tracing::Span::none(),
+            super::AGENT_TIMING,
+            super::COMPLETED,
+            Duration::from_millis(10),
+            Some(Duration::from_micros(9_600)),
+        );
+        let population =
+            wyrd_capacity::capacity::Population::between(&before, wyrd_benchmark::snapshot())
+                .expect("one process");
+        for (acknowledged, problems) in [(1, 0), (2, 2)] {
+            let mut window = Repetition::default();
+            super::set_server_http(&mut window, &population, acknowledged);
+            super::set_agent_overhead(&mut window, &population, Op::Canonical, acknowledged);
+            assert_eq!(window.invalid.len(), problems, "{:?}", window.invalid);
+            for (id, limit) in [
+                ("server_http_p99_ms", 0.31),
+                ("agent_overhead_p99_ms", 0.41),
+            ] {
+                let reading = window.reading(id);
+                assert!(
+                    reading.value.is_some_and(|high| high < limit),
+                    "{id}: {reading:?}"
+                );
+            }
+        }
     }
 
     /// A judge step reports each recorded Gateway phase and wait under its
@@ -3738,7 +4642,12 @@ mod tests {
                 setup_spent: Duration::ZERO,
             };
             let mut workload = Calibration {
-                bench: Bench::new(Level::One, directory.path().join("logs"), false, None),
+                bench: Bench::new(
+                    Level::One,
+                    directory.path().join("logs"),
+                    crate::verification::workload::Bound::default(),
+                    None,
+                ),
             };
             let record = run(
                 declaration.seal(),

@@ -52,3 +52,43 @@ the scale. It supplies no readback timing and establishes no failure.
 
 The reviewer inspected the packet and relevant source, tests and runner
 definitions. No builds, tests, benchmarks or external product checks ran.
+
+## TASK-001 · Direct and queued
+
+**PASS** on `f0c068ed8..37a24bc55` (`vb/task-001`, Round 2 repair review; code
+under test `a80af678d`). Reviewed read-only by Astra 6.3 medium
+(`wyrd-task-review`) under the maintainer's explicit exception that macOS is
+used for implementation and functional verification while official benchmark
+sweeps run later on Linux.
+
+All seven Round 1 blocking findings (`f0c068ed8..3f8d98915`) are closed with no
+new blocking defects:
+1. **Closed (REQ-003, REQ-007):** Grouped settlement winners share one recorder
+   lock and timestamp; `settlement.rs` verifies grouped Postgres transactions,
+   window attribution, and delayed publication.
+2. **Closed (REQ-003):** Admission and completion use one server monotonic clock;
+   cumulative held time includes unfinished executions at snapshot boundaries;
+   missing admission timing invalidates measurement.
+3. **Closed (REQ-007, REQ-011):** Reconciliation checks exact Verifier/subject
+   UIDs, requirement IDs/counts, `check.kind`, verdicts, inputs, and canonical
+   tool calls; unfinished `running` versions are reread without earning credit.
+4. **Closed (REQ-003, REQ-007):** Queued p99 criteria enforce the 1,000-sample
+   window floor; warmup propagates invalid observations, refusals, wrong
+   verdicts, lost writes, and ledger discrepancies; setup drains before warmup;
+   drain scrape failures propagate.
+5. **Closed (REQ-008, REQ-012):** `Sweep::historical()` rejects non-`dist` and
+   missing build profiles.
+6. **Closed (REQ-007):** All benchmark admission bookkeeping, allocations,
+   settlement hooks, telemetry, and metrics routes are strictly gated behind
+   `#[cfg(feature = "bench")]`.
+7. **Closed (REQ-002, REQ-007, REQ-012):** Post-reconciliation publication and
+   queued canonical fanout are verified functionally (`direct-verify-assert-r3000`
+   VALID 360k/360k in 45.0 s; `queued-verify-assert-d64` 22,770/22,770 in 83.1 s
+   and `queued-verify-d64` 17,959/17,959 in 84.6 s with zero reconciliation
+   errors, INVALID solely on macOS host CPU >10%); Rust, Python, and TypeScript
+   rate-selection tests cover `-r2000`/`-r3000`/`-r4000` through schedule and
+   saved record.
+
+Advisory notes preserved for Linux baseline work: official Linux runs remain
+outstanding; actual held queue depth stayed below 64 and throughput declined
+across windows.

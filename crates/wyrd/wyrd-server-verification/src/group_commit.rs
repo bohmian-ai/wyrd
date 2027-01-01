@@ -34,6 +34,9 @@ use wyrd_sql::queries::verifier_executions::{
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
+#[cfg(feature = "bench")]
+use crate::telemetry::record_commit;
+
 /// Flush tasks in the process, and so the most app-pool connections
 /// group commit holds at once.
 ///
@@ -84,6 +87,11 @@ pub(super) trait Grouped: Sized + Send + Sync + 'static {
         conn: &mut TenantConn<'_>,
         writes: &[Self],
     ) -> impl Future<Output = Result<Vec<Self::Answer>, sqlx::Error>> + Send;
+
+    /// Credit `writes`, just committed together with `answers`, to a
+    /// benchmark; only a completion earns any.
+    #[cfg(feature = "bench")]
+    fn credit(_writes: &[Self], _answers: &[Self::Answer]) {}
 }
 
 impl Grouped for Completion {
@@ -106,6 +114,13 @@ impl Grouped for Completion {
         writes: &[Self],
     ) -> Result<Vec<Settlement>, sqlx::Error> {
         Self::settle_many(conn, writes).await
+    }
+
+    /// See [`record_commit`].
+    #[cfg(feature = "bench")]
+    fn credit(writes: &[Self], answers: &[Settlement]) {
+        let executions = writes.iter().map(|write| write.lease.execution_id);
+        record_commit(executions.zip(answers.iter().copied()));
     }
 }
 
@@ -427,6 +442,8 @@ impl Flusher {
         let batch = writes.len();
         match self.writer.commit(tenant, &writes).await {
             Ok((answers, statement_us)) => {
+                #[cfg(feature = "bench")]
+                T::credit(&writes, &answers);
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(crash) = self.crash.get()
                     && ((T::OPERATION == ProgressAdvance::OPERATION

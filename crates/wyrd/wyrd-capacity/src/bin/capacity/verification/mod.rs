@@ -33,6 +33,7 @@
 //!   progress in the same window.
 
 mod driver;
+mod reconcile;
 pub(crate) mod run;
 
 use driver::Language;
@@ -74,6 +75,29 @@ pub const PACED_CLIENTS: u64 = 64;
 
 /// The prefix of the diagnostic model step ids, one per [`CLIENTS`] count.
 pub const MODEL_STEP: &str = "direct-verify-model-c";
+
+/// The prefix of the single-Assert direct step ids, before any language and
+/// the rate.
+const ASSERT_STEP: &str = "direct-verify-assert";
+
+/// Single-Assert arrivals per second each SDK can be offered from
+/// [`PACED_CLIENTS`] clients: the target rate with one below and one above.
+pub const ASSERT_RATES: [u64; 3] = [2_000, 3_000, 4_000];
+
+/// The queued depths, executions kept outstanding, a single-Assert step can
+/// hold: the reference depth with one below and one above.
+pub const QUEUED_DEPTHS: [u64; 3] = [32, 64, 128];
+
+/// The depth of the queued canonical step.
+const QUEUED_AGENT_DEPTH: u64 = 64;
+
+/// Strict goal for a direct call's client p99s, from its invocation and from
+/// its due slot, milliseconds; equality misses.
+pub const CLIENT_GOAL_MS: f64 = 2.0;
+
+/// The version of the single-Assert workload each record carries, so its
+/// results are never compared with Agent work.
+pub const ASSERT_VERSION: &str = "assert-1";
 
 /// The version of the L1 canonical workload each record carries, so an
 /// Assert-only record is never read as a comparable canonical baseline.
@@ -260,16 +284,22 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
     context.known(valued, &[])?;
     let declaration = declare(context.level, context.arguments, base)?;
     let logs = context.output(Engine::Verification, &declaration.experiment);
-    let model = declaration
-        .steps
-        .iter()
-        .any(|step| step.id.starts_with(MODEL_STEP));
+    let checked = |check| {
+        declaration
+            .steps
+            .iter()
+            .any(|step| step.text("check") == Some(check))
+    };
+    let bound = workload::Bound {
+        judge: checked("model"),
+        single: checked("assert"),
+    };
     Ok(Plan {
         declaration,
         workload: Box::new(run::Bench::new(
             context.level,
             logs,
-            model,
+            bound,
             crate::levels::profile(context.arguments)?,
         )),
     })
@@ -287,7 +317,13 @@ pub fn declare(
     base: Declaration,
 ) -> std::result::Result<Declaration, String> {
     let mut declaration = match level {
-        Level::One => direct(base, models(arguments)?, &sweeps(arguments)?),
+        Level::One => direct(
+            base,
+            models(arguments)?,
+            &sweeps(arguments)?,
+            asserts(arguments)?,
+            queues(arguments)?,
+        ),
         Level::Two => competing(base, arguments)?,
     };
     let fixture = match level {
@@ -312,7 +348,7 @@ pub fn declare(
     declaration.controls.insert(
         "limits".to_owned(),
         json!(format!(
-            "server defaults on the whole host; no resource quota; verification: {monty_min_workers} prewarmed Python workers, {monty_memory_mib} MiB Python budget per operation, {code_timeout_ms} ms per code operation; Python sessions wait fairly per tenant for shared process memory and reuse reset workers; workspaces charge shared process memory and scratch; an Agent check holds one workspace for its invocation, and a refused workspace or operation is a counted refusal, never a pool resize",
+            "server defaults on the whole host; no resource quota; verification: {monty_min_workers} prewarmed Python workers, {monty_memory_mib} MiB Python budget per operation, {code_timeout_ms} ms per code operation; at most 256 direct executions and 64 queued executions run at once; Python sessions wait fairly per tenant for shared process memory and reuse reset workers; workspaces charge shared process memory and scratch; an Agent check holds one workspace for its invocation, and a refused workspace or operation is a counted refusal, never a pool resize",
         )),
     );
     Ok(declaration)
@@ -400,6 +436,39 @@ fn work_metrics() -> Vec<Metric> {
     ]
 }
 
+/// The metrics only the queued steps fill.
+fn queued_metrics() -> Vec<Metric> {
+    let commit = "server: per queued execution, its admission commit being sent until its winning completion was observed committed (`verification.queued.committed`), both on the server process's one monotonic clock, drain included; nearest-rank bucket bounds of the server's timing histograms";
+    let wait = "server: claimable until claimed (`wyrd_verification_queue_wait_seconds`), drain included; bucket bounds";
+    ["commit_p50_ms", "commit_p95_ms", "commit_p99_ms"]
+        .map(|id| Metric::raw(id, "ms", commit))
+        .into_iter()
+        .chain(["queue_wait_p50_ms", "queue_wait_p99_ms"].map(|id| Metric::raw(id, "ms", wait)))
+        .chain([
+            Metric::raw(
+                "outstanding_depth",
+                "executions",
+                "server: the time-averaged executions outstanding, the time every admitted execution was held between the window's two snapshots over the seconds between them, those still uncommitted at its end included; below the step's depth, the refill could not keep up",
+            ),
+            Metric::raw(
+                "driver_headroom",
+                "share",
+                "driver: the share of its CPU budget left unused over the window; a saturated driver makes the case INVALID",
+            ),
+            Metric::raw(
+                "verifications_after_window",
+                "verifications",
+                "executions accepted in the window whose completion committed in its drain; never counted as its work",
+            ),
+            Metric::raw(
+                "drain_seconds",
+                "s",
+                "load stopping until the queue and outboxes were empty",
+            ),
+        ])
+        .collect()
+}
+
 /// The server percentiles of direct `verify` at `scope`, and the client
 /// percentiles, of the boundary `client` describes, beside them.
 fn latency_metrics(scope: &str, client: &str) -> Vec<Metric> {
@@ -450,10 +519,69 @@ fn sweeps(arguments: &[String]) -> std::result::Result<Vec<u64>, String> {
         .collect())
 }
 
+/// The queued steps `--steps` names: the single Assert at each of
+/// [`QUEUED_DEPTHS`] and the canonical Verifier at [`QUEUED_AGENT_DEPTH`].
+///
+/// # Errors
+///
+/// Returns the `--steps` value refusal.
+fn queues(arguments: &[String]) -> std::result::Result<Vec<Step>, String> {
+    let named = crate::flags::value(arguments, "--steps")?.unwrap_or_default();
+    Ok(QUEUED_DEPTHS
+        .map(|depth| ("assert", format!("queued-verify-assert-d{depth}"), depth))
+        .into_iter()
+        .chain([(
+            "canonical",
+            format!("queued-verify-d{QUEUED_AGENT_DEPTH}"),
+            QUEUED_AGENT_DEPTH,
+        )])
+        .map(|(check, id, depth)| {
+            Step::measured(
+                &id,
+                json!({ "depth": depth, "op": "submit", "check": check, "language": Language::Rust.name() }),
+            )
+        })
+        .filter(|step| named.split(',').any(|name| name.trim() == step.id))
+        .collect())
+}
+
+/// The single-Assert steps `--steps` names, of every SDK at each of
+/// [`ASSERT_RATES`].
+///
+/// # Errors
+///
+/// Returns the `--steps` value refusal.
+fn asserts(arguments: &[String]) -> std::result::Result<Vec<Step>, String> {
+    let named = crate::flags::value(arguments, "--steps")?.unwrap_or_default();
+    Ok(Language::ALL
+        .into_iter()
+        .flat_map(|language| {
+            let prefix = match language {
+                Language::Rust => ASSERT_STEP.to_owned(),
+                other => format!("{ASSERT_STEP}-{}", other.name()),
+            };
+            ASSERT_RATES.map(|rate| {
+                Step::measured(
+                    &format!("{prefix}-r{rate}"),
+                    json!({ "clients": PACED_CLIENTS, "op": "verify", "check": "assert", "language": language.name(), "rate": rate }),
+                )
+            })
+        })
+        .filter(|step| named.split(',').any(|name| name.trim() == step.id))
+        .collect())
+}
+
 /// The L1 declaration: closed-loop direct `verify` at each of [`CLIENTS`],
-/// with `model` the diagnostic model steps at the same counts, and the Rust
-/// diagnostic closed-loop steps at each of `sweep` in client order.
-fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
+/// with `model` the diagnostic model steps at the same counts, the Rust
+/// diagnostic closed-loop steps at each of `sweep` in client order, and the
+/// named single-Assert steps `asserts` and queued steps `queues`.
+fn direct(
+    mut base: Declaration,
+    model: bool,
+    sweep: &[u64],
+    asserts: Vec<Step>,
+    queues: Vec<Step>,
+) -> Declaration {
     let populations: Vec<(Language, u64, Option<u64>, String)> = Language::ALL
         .iter()
         .flat_map(|language| {
@@ -548,17 +676,48 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
             json!(format!("diagnostic model steps: `{}` has one Agent check routed through local Gateway deployment `{}` for one iteration; the deployment calls a loopback plaintext HTTP/1.1 OpenAI-compatible provider in the driver process that answers every call at once with a passing Verdict citing slot `{}` and fixed usage (11 prompt, 4 completion tokens); unexercised: TLS, provider authentication, retries, fallbacks, streaming, tool calls, and remote provider latency, none of which is measured or zero", workload::JUDGE_VERIFIER, workload::JUDGE_DEPLOYMENT, workload::JUDGE_SLOT)),
         );
     }
+    let paced: Vec<String> = asserts.iter().map(|step| step.id.clone()).collect();
+    correct.extend(paced.iter().cloned());
+    let queued: Vec<String> = queues.iter().map(|step| step.id.clone()).collect();
+    let answered: Vec<String> = correct.iter().chain(&queued).cloned().collect();
+    let conversed: Vec<String> = queues
+        .iter()
+        .filter(|step| step.text("check") == Some("canonical"))
+        .map(|step| step.id.clone())
+        .chain(steps.iter().cloned())
+        .collect();
+    base.steps.extend(asserts);
+    base.steps.extend(queues);
+    if base
+        .steps
+        .iter()
+        .any(|step| step.text("check") == Some("assert"))
+    {
+        base.controls
+            .insert("workload_version".to_owned(), json!(ASSERT_VERSION));
+        base.controls.insert(
+            "assert".to_owned(),
+            json!(format!("single-Assert steps: `{}` has one `equals` check of one 2 KiB `context` slot, passing on even arrivals and failing on odd ones; it calls no provider and runs no code", workload::SINGLE_VERIFIER)),
+        );
+    }
     base.metrics = work_metrics();
+    if !queued.is_empty() {
+        base.controls.insert(
+            "queued".to_owned(),
+            json!("queued steps keep `depth` executions outstanding through the public Rust client's `observe().submit`, spread over the applications, and submit another only once the server credits a durable completion, read as one count by long poll and never per execution; a completion counts in the window its commit was observed in, on the server's clock"),
+        );
+        base.metrics.extend(queued_metrics());
+    }
     base.metrics.extend(latency_metrics(
         "every acknowledged call",
-        "client: end-to-end client–server–client call-return latency, from immediately before the public `verify` until its decoded result returns, with all elapsed work in between (SDK serialization, transport, server, provider, sandbox, pool and host waits, decoding) and never reduced by any phase; a total with no target",
+        "client: end-to-end client–server–client call-return latency, from immediately before the public `verify` until its decoded result returns, with all elapsed work in between (SDK serialization, transport, server, provider, sandbox, pool and host waits, decoding) and never reduced by any phase; a total with no target; on a queued step, the public `submit` until its durable admission returned",
     ));
     base.metrics.extend(
         ["client_ready_p50_ms", "client_ready_p95_ms", "client_ready_p99_ms"].map(|id| {
             Metric::raw(
                 id,
                 "ms",
-                "client: end-to-end result-ready latency, from the same start until the verdict and every requirement's outcome, citations, and data are materialized from the returned view, so deferred conversion is included and judgment is not; a total with no target, every acknowledged call",
+                "client: end-to-end result-ready latency, from the same start until the verdict and every requirement's outcome, citations, and data are materialized from the returned view, so deferred conversion is included and judgment is not; a total, every acknowledged call; its p99 has a goal on the single-Assert steps only",
             )
         }),
     );
@@ -570,6 +729,21 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
         )
     }));
     base.metrics.extend([
+        Metric::raw(
+            "scheduled_ready_p99_ms",
+            "ms",
+            "client: paced steps: end-to-end p99 from each acknowledged call's due slot until its result is materialized, so a late start counts against it; calls answered after the window included",
+        ),
+        Metric::raw(
+            "server_http_p99_ms",
+            "ms",
+            "server: `wyrd_http_request_duration_seconds` of the answered `verify` requests, from the outermost middleware's arrival until the encoded response is handed off: authorization, decode, execution, evidence staging and encoding",
+        ),
+        Metric::raw(
+            "agent_overhead_p99_ms",
+            "ms",
+            "server: canonical steps: per execution, `verification.direct` elapsed less the union of its model and tool intervals, overlaps between its two Agents counted once; the whole elapsed time is `p99_ms`",
+        ),
         Metric::raw(
             "client_cpu_seconds",
             "s",
@@ -588,7 +762,7 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
         Metric::raw(
             "unreconciled",
             "problems",
-            "canonical steps: acknowledged calls without exactly one `code.run` turn and one own-output final turn per Agent in the provider ledger, mismatched final turns, conversations nobody acknowledged in an error-free window, a ledger overflow, and sampled executions whose details do not record one clean model-recipient `code.run` per Agent check; inapplicable elsewhere",
+            "canonical steps: acknowledged calls without exactly one `code.run` turn and one own-output final turn per Agent in the provider ledger, mismatched final turns, conversations nobody acknowledged in an error-free window, and a ledger overflow; inapplicable elsewhere. Every acknowledged execution's retained verdict, input, and detail is read back after the last window, and a shortfall makes the case INVALID",
         ),
         Metric::raw(
             "lost_writes",
@@ -727,11 +901,42 @@ fn direct(mut base: Declaration, model: bool, sweep: &[u64]) -> Declaration {
             OVERHEAD_LIMIT_MS,
         )
         .percentile(99),
-        Criterion::every("no-errors", "errors", &correct, Op::Le, 0.0),
+        Criterion::goal(
+            "agent-overhead-p99",
+            "agent_overhead_p99_ms",
+            &steps,
+            Op::Lt,
+            OVERHEAD_LIMIT_MS,
+        )
+        .percentile(99),
+        Criterion::every("no-errors", "errors", &answered, Op::Le, 0.0),
         Criterion::every("correct-verdicts", "wrong", &correct, Op::Le, 0.0),
-        Criterion::every("no-lost-evidence", "lost_writes", &correct, Op::Le, 0.0),
-        Criterion::every("reconciled", "unreconciled", &steps, Op::Le, 0.0),
+        Criterion::every("no-lost-evidence", "lost_writes", &answered, Op::Le, 0.0),
+        Criterion::every("reconciled", "unreconciled", &conversed, Op::Le, 0.0),
     ];
+    if !queued.is_empty() {
+        // Zero limits no latency: these only hold each window to the p99
+        // sample floor.
+        base.criteria.extend(
+            [
+                ("commit-samples", "commit_p99_ms"),
+                ("queue-wait-samples", "queue_wait_p99_ms"),
+            ]
+            .map(|(id, metric)| Criterion::every(id, metric, &queued, Op::Ge, 0.0).percentile(99)),
+        );
+    }
+    if !paced.is_empty() {
+        base.criteria.extend(
+            [
+                ("invocation-p99", "client_ready_p99_ms", CLIENT_GOAL_MS),
+                ("arrival-p99", "scheduled_ready_p99_ms", CLIENT_GOAL_MS),
+                ("server-http-p99", "server_http_p99_ms", OVERHEAD_LIMIT_MS),
+            ]
+            .map(|(id, metric, limit)| {
+                Criterion::goal(id, metric, &paced, Op::Lt, limit).percentile(99)
+            }),
+        );
+    }
     base
 }
 
@@ -1206,6 +1411,135 @@ mod tests {
         assert_eq!(c16.number("clients"), Some(16));
         assert_eq!(c16.text("language"), Some("rust"));
         assert_eq!(c16.number("rate"), None);
+    }
+
+    /// Every SDK can be offered single-Assert arrivals below, at, and above
+    /// the target rate; each named step paces its window at the rate it
+    /// names, its correctness is judged, and its record carries the Assert
+    /// workload's version. None is declared by default.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a rate leaks into the routine run, does not reach its
+    /// step, or leaves the workload's identity unchanged.
+    #[test]
+    fn assert_rates_are_selectable_for_every_sdk() {
+        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        assert_eq!(
+            routine.controls["workload_version"],
+            super::CANONICAL_VERSION
+        );
+        for (language, prefix) in [
+            ("rust", "direct-verify-assert"),
+            ("python", "direct-verify-assert-python"),
+            ("typescript", "direct-verify-assert-typescript"),
+        ] {
+            for rate in [2_000, 3_000, 4_000] {
+                let id = format!("{prefix}-r{rate}");
+                assert!(routine.steps.iter().all(|step| step.id != id));
+                let declaration = declare(Level::One, &line(&["--steps", &id]), base(Level::One))
+                    .expect("a named rate is declared");
+                let step = declaration.steps.last().expect("it is declared last");
+                assert_eq!(step.id, id);
+                assert_eq!(declaration.steps.len(), STEPS.len() + 1);
+                assert_eq!(step.number("rate"), Some(rate));
+                assert_eq!(step.number("clients"), Some(64));
+                assert_eq!(step.text("language"), Some(language));
+                assert_eq!(step.text("check"), Some("assert"));
+                assert_eq!(
+                    declaration.controls["workload_version"],
+                    super::ASSERT_VERSION
+                );
+                for id in ["no-errors", "correct-verdicts", "no-lost-evidence"] {
+                    let criterion = declaration
+                        .criteria
+                        .iter()
+                        .find(|criterion| criterion.id == id)
+                        .expect("correctness is declared");
+                    assert!(criterion.steps.contains(&step.id), "{id}");
+                }
+                for (id, metric, limit) in [
+                    ("invocation-p99", "client_ready_p99_ms", 2.0),
+                    ("arrival-p99", "scheduled_ready_p99_ms", 2.0),
+                    ("server-http-p99", "server_http_p99_ms", 0.5),
+                ] {
+                    let goal = declaration
+                        .criteria
+                        .iter()
+                        .find(|criterion| criterion.id == id)
+                        .expect("the goal is declared");
+                    assert_eq!(goal.steps, [step.id.as_str()], "{id}");
+                    assert_eq!(goal.metric, metric);
+                    assert_eq!(goal.percentile, Some(99));
+                    assert_eq!(
+                        goal.rule,
+                        Rule {
+                            op: wyrd_capacity::experiment::Op::Lt,
+                            limit,
+                            over: wyrd_capacity::experiment::Over::Each,
+                        }
+                    );
+                    assert!(declaration.metric(metric).is_some());
+                    assert!(routine.criteria.iter().all(|criterion| criterion.id != id));
+                }
+                assert_eq!(declaration.refusals(), Vec::new());
+            }
+        }
+    }
+
+    /// Queued steps exist only when named: each submits its workload at the
+    /// depth it names, is judged for correctness but by no direct latency
+    /// goal, and only the canonical one reconciles a provider ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a queued step leaks into the routine run, loses its depth
+    /// or workload, or escapes its ledger.
+    #[test]
+    fn queued_steps_are_selectable_and_reconcile_their_agents() {
+        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        for (id, check, depth) in [
+            ("queued-verify-assert-d32", "assert", 32),
+            ("queued-verify-assert-d64", "assert", 64),
+            ("queued-verify-assert-d128", "assert", 128),
+            ("queued-verify-d64", "canonical", 64),
+        ] {
+            assert!(routine.steps.iter().all(|step| step.id != id));
+            let declaration = declare(Level::One, &line(&["--steps", id]), base(Level::One))
+                .expect("a named depth is declared");
+            assert_eq!(declaration.steps.len(), STEPS.len() + 1);
+            let step = declaration.steps.last().expect("it is declared last");
+            assert_eq!(step.id, id);
+            assert_eq!(step.text("op"), Some("submit"));
+            assert_eq!(step.text("check"), Some(check));
+            assert_eq!(step.number("depth"), Some(depth));
+            let version = if check == "assert" {
+                super::ASSERT_VERSION
+            } else {
+                super::CANONICAL_VERSION
+            };
+            assert_eq!(declaration.controls["workload_version"], version);
+            let judged: Vec<&str> = declaration
+                .criteria
+                .iter()
+                .filter(|criterion| criterion.steps.iter().any(|step| step == id))
+                .map(|criterion| criterion.id.as_str())
+                .collect();
+            let mut expected = vec!["no-errors", "no-lost-evidence"];
+            expected.extend((check == "canonical").then_some("reconciled"));
+            expected.extend(["commit-samples", "queue-wait-samples"]);
+            assert_eq!(judged, expected, "{id}");
+            for metric in [
+                "commit_p99_ms",
+                "queue_wait_p99_ms",
+                "outstanding_depth",
+                "driver_headroom",
+            ] {
+                assert!(declaration.metric(metric).is_some(), "{metric}");
+                assert!(routine.metric(metric).is_none(), "{metric}");
+            }
+            assert_eq!(declaration.refusals(), Vec::new());
+        }
     }
 
     /// The model steps exist only when `--steps` names one: the default L1

@@ -29,6 +29,10 @@ use wyrd_server_foundation::metrics::{
     VERIFICATION_RUN_FAILURES_TOTAL, VERIFICATION_SUBMIT_SECONDS, VERIFICATION_VERIFIER_SECONDS,
 };
 use wyrd_server_http::middleware::metrics::RequestArrival;
+#[cfg(feature = "bench")]
+use wyrd_spec::ids::ExecutionId;
+#[cfg(feature = "bench")]
+use wyrd_sql::queries::verifier_executions::Settlement;
 
 /// One measured `[start, end)` interval on the process-monotonic clock.
 type Interval = (Instant, Instant);
@@ -271,6 +275,25 @@ impl Envelopes {
         }
     }
 
+    /// The union of the execution's model and tool intervals, overlaps
+    /// between its concurrent Agents counted once; `None` for an execution
+    /// that reached neither.
+    #[cfg(feature = "bench")]
+    fn waits(&self) -> Option<Duration> {
+        let recorded = self
+            .0
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waits: Vec<Interval> = Envelope::ALL
+            .iter()
+            .zip(recorded.iter())
+            .filter(|(envelope, _)| matches!(envelope, Envelope::Model | Envelope::Tool))
+            .flat_map(|(_, intervals)| intervals.iter().copied())
+            .collect();
+        (!waits.is_empty()).then(|| union(&waits))
+    }
+
     /// Each reached envelope's part and the union of its intervals.
     #[cfg(feature = "bench")]
     fn parts(&self) -> Vec<(&'static str, Duration)> {
@@ -408,7 +431,9 @@ impl ExecutionTelemetry {
     /// [`Phase::direct_boundary`] and the time outside every phase at
     /// [`DIRECT_OUTSIDE_BOUNDARY`], so each duration is counted once, then
     /// that outside time's [`DIRECT_OUTSIDE_SPLIT`] diagnostic parts, plus
-    /// each reached [`Envelope`]'s union nested inside the engine; no
+    /// each reached [`Envelope`]'s union nested inside the engine. One whose
+    /// Agents called a model or tool is recorded again at [`AGENT_BOUNDARY`],
+    /// with only those calls excluded; no
     /// benchmark reads a queued execution's timing, so it keeps its
     /// histograms.
     fn emit(&self, outcome: &'static str, failed: bool) {
@@ -459,6 +484,15 @@ impl ExecutionTelemetry {
                 Some(verifier),
                 &parts,
             );
+            if let Some(waits) = self.envelopes.waits() {
+                wyrd_benchmark::record_timing(
+                    &tracing::Span::current(),
+                    AGENT_BOUNDARY,
+                    outcome,
+                    total,
+                    Some(waits),
+                );
+            }
             return;
         }
         for (phase, intervals) in Phase::ALL.iter().zip(ledger.iter()) {
@@ -513,6 +547,56 @@ pub fn record_submission(arrival: Option<RequestArrival>, outcome: &'static str)
         metrics::histogram!(VERIFICATION_SUBMIT_SECONDS, "outcome" => outcome)
             .record(arrival.instant().elapsed().as_secs_f64());
     }
+}
+
+/// The benchmark timing boundary of one direct execution that called a
+/// model or a tool: its whole time, with the union of its model and tool
+/// intervals excluded.
+#[cfg(feature = "bench")]
+const AGENT_BOUNDARY: &str = "verification.agent";
+
+/// The benchmark timing boundary of one durably completed queued execution,
+/// from its admission until its winning completion committed.
+#[cfg(feature = "bench")]
+const COMPLETION_BOUNDARY: &str = "verification.queued.committed";
+
+/// Hold each of `executions`, about to be admitted by one commit, as
+/// outstanding for a benchmark until its win commits.
+///
+/// Called before that commit is sent, so no execution completes unheld. An
+/// execution that ends without a win stays outstanding.
+#[cfg(feature = "bench")]
+pub(crate) fn record_admissions(executions: impl IntoIterator<Item = ExecutionId>) {
+    wyrd_benchmark::admit(COMPLETION_BOUNDARY, identities(executions));
+}
+
+/// Stop holding `executions`, whose admission is proven rolled back.
+#[cfg(feature = "bench")]
+pub(crate) fn withdraw_admissions(executions: impl IntoIterator<Item = ExecutionId>) {
+    wyrd_benchmark::withdraw(COMPLETION_BOUNDARY, identities(executions));
+}
+
+/// Credit the wins among `settled`, every completion one transaction just
+/// committed, to a benchmark as one batch.
+///
+/// Called once the transaction commits and before anyone is answered, so a
+/// lost reply keeps its credit. Only a win is credited: the replay that
+/// follows one, and a stale lease, add nothing.
+#[cfg(feature = "bench")]
+pub(crate) fn record_commit(settled: impl IntoIterator<Item = (ExecutionId, Settlement)>) {
+    let won = settled
+        .into_iter()
+        .filter(|(_, settlement)| *settlement == Settlement::Applied)
+        .map(|(execution, _)| execution);
+    wyrd_benchmark::commit(COMPLETION_BOUNDARY, identities(won));
+}
+
+/// The recorder's identity of each of `executions`.
+#[cfg(feature = "bench")]
+fn identities(executions: impl IntoIterator<Item = ExecutionId>) -> impl Iterator<Item = u128> {
+    executions
+        .into_iter()
+        .map(|execution| execution.as_uuid().as_u128())
 }
 
 /// Total length of the union of `intervals`.
@@ -737,6 +821,45 @@ mod tests {
         assert!(within("verification.direct.outside", 75, 85));
     }
 
+    /// Of one committed batch, only the wins are credited: its replays and
+    /// stale leases add nothing. Each credit is timed from its admission.
+    ///
+    /// # Panics
+    /// Panics when anything but a win is credited or a credit is mistimed.
+    #[cfg(feature = "bench")]
+    #[test]
+    fn only_the_wins_of_a_batch_are_credited() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let before = wyrd_benchmark::snapshot();
+        let batch = [
+            Settlement::Applied,
+            Settlement::Replayed,
+            Settlement::StaleLease,
+            Settlement::Applied,
+        ]
+        .map(|settlement| (ExecutionId::new_v7(), settlement));
+        record_admissions(batch.map(|(execution, _)| execution));
+        std::thread::sleep(Duration::from_millis(20));
+        record_commit(batch);
+        record_commit(batch.map(|(execution, _)| (execution, Settlement::Replayed)));
+        let interval = wyrd_benchmark::snapshot()
+            .since(&before)
+            .expect("one process");
+        let [series] = &interval.series[..] else {
+            panic!("one series: {:?}", interval.series);
+        };
+        assert_eq!(
+            (series.boundary.as_ref(), series.count, interval.dropped),
+            (COMPLETION_BOUNDARY, 2, 0)
+        );
+        assert!(
+            series
+                .elapsed
+                .quantile(0.0)
+                .is_some_and(|bucket| bucket.highest >= 20_000_000)
+        );
+    }
+
     /// A direct execution's nested Agent envelopes (workspace setup, each
     /// tool call, the sandbox operation inside `code.run`, its wait for
     /// process memory, and each model call) are each one part per execution, the union of their intervals,
@@ -820,6 +943,17 @@ mod tests {
         assert!(
             within("verification.direct", 2, 200, 210),
             "envelopes never reduce the total"
+        );
+        let agent = part(AGENT_BOUNDARY);
+        assert_eq!(agent.count, 1, "an execution without Agent calls has none");
+        let excluded = agent
+            .excluded
+            .as_ref()
+            .and_then(wyrd_benchmark::Distribution::maximum);
+        assert!(
+            excluded
+                .is_some_and(|bucket| bucket.lowest <= 100_000_000 && bucket.highest >= 100_000_000),
+            "70 ms of overlapping model calls and 30 ms of tools, each moment once: {excluded:?}"
         );
     }
 }

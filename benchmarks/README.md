@@ -41,7 +41,10 @@ Every other registered case is **targeted**: it runs only when selected,
 through the same lifecycle and report. Targeted cases include the Python
 and TypeScript closed-loop Verification cases, the intermediate Rust client
 counts `direct-verify-c4`, `-c16` and `-c32`, the Agent-only
-`direct-verify-model-c1` and `-c64`, the single-client Gateway shapes, every
+`direct-verify-model-c1` and `-c64`, the single-Assert cases
+`direct-verify-assert[-python|-typescript]-r2000`, `-r3000` and `-r4000`, the
+queued cases `queued-verify-assert-d32`, `-d64`, `-d128` and
+`queued-verify-d64`, the single-client Gateway shapes, every
 forced-tier read (the `hot` and `parquet` families, including the memtable
 and staged Variant filters), every `ui-sql` page, and the
 `ui-sql-10x` and `ui-sql-learned` families. Arguments go after `--`:
@@ -58,6 +61,10 @@ and staged Variant filters), every `ui-sql` page, and the
   the position of the first of them.
 - `--profile cpu|heap|both` attaches the profilers to the routine sweep or
   to a selection. The summary marks every reading diagnostic.
+- `--release` measures the non-LTO `bench:build:release` binaries instead of
+  the default `dist` ones, for a fast local rebuild. The record's
+  `build.profile` names the one measured; compare records of one profile. A
+  sweep of any profile but `dist` is never published to history.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
   `--pace <requests/s>` offers every window open loop at that rate.
 
@@ -154,8 +161,20 @@ A case's rates and efficiencies are ratios of the three windows' summed
 work, seconds, input bytes and server CPU, never averages of window ratios.
 Its percentiles pool the three windows' histogram counts, keeping the sample
 count and bucket bounds. Previous performance targets do not apply to
-L1 cases, in ordinary or profiled sweeps, and no replacement targets are set:
-a case reports its declared targets as inapplicable. Correctness and
+L1 cases, in ordinary or profiled sweeps: a case reports them as
+inapplicable. Verification cases have four current goals, each a strict p99
+judged in every window on its own:
+
+| Goal | Cases | Limit |
+|---|---|---|
+| `invocation-p99`: the SDK call until its result is usable | `direct-verify-assert-*` | < 2 ms |
+| `arrival-p99`: the call's due slot until its result is usable | `direct-verify-assert-*` | < 2 ms |
+| `server-http-p99`: the server's whole HTTP request, encoding included | `direct-verify-assert-*` | < 500 µs |
+| `agent-overhead-p99`: the execution less its model and tool time | canonical `direct-verify-*` | < 500 µs |
+
+One window at or over the limit misses the goal. A reading whose bucket
+spans the limit leaves it unsettled. A missed goal leaves the case VALID;
+missing evidence makes it INVALID. Correctness and
 integrity checks and sample floors still judge every window, in the harness
 smoke too, and a failure makes the case INVALID. The full case report keeps
 every window's readings. Unavailable and inapplicable readings are never
@@ -177,12 +196,12 @@ their own columns:
 | Status | `VALID`, `VALID (diagnostic)` when profiled, `INVALID: <reason>`, or `NOT RUN: <reason>` |
 | Throughput | Verifications/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |
-| Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count |
+| Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count. A `queued-` case shows `n/a: queued` and its submission-to-commit p99 |
 | Headline latency | Gateway added overhead p99; Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
 | Cold request | Bifrost reads only: the client milliseconds of the `production` case's one cold request; `n/a: forced tier` otherwise |
 | Layout before → after | Bifrost reads only: memtable MiB, staged runs and MiB, published objects, MiB and largest object, before the cold request and after the last window; `?` where a reading is unavailable, such as the largest object before anything is published; `n/a: forced tier` otherwise |
 | Input | Bifrost writes only: OTLP input MiB/s and input MiB per server CPU-second; `unavailable` for native writes, whose input bytes are not measured |
-| Target | `none`: previous performance targets do not apply to L1 cases |
+| Target | Each current goal as `met`, `missed` or `unsettled`; `none` when the case has none, since previous performance targets do not apply |
 | Record | The case record's file beside the sweep record, or `unavailable` |
 
 INVALID and NOT RUN rows carry their reasons and no performance cells.
@@ -389,8 +408,40 @@ What each engine covers:
     against `server_concurrency` as load rises.
   - **The headline number: overhead.** Overhead is the server's elapsed
     time for one execution, less the union of the Verifier's blocks (model
-    calls, tools, sandbox). It is what Wyrd itself adds. Its p99 must be
-    below 500 µs in `direct-verify-c64`. That is the only target.
+    calls, tools, sandbox). It is what Wyrd itself adds. The
+    `agent-overhead-p99` goal reads `agent_overhead_p99_ms`, which
+    subtracts only the union of model and tool intervals; the whole
+    execution's time stays beside it as `p99_ms`.
+  - **The single-Assert cases.** `direct-verify-assert-r3000` and its
+    `-python` and `-typescript` twins send one Assert over a 2 KiB context,
+    alternating passing and failing verdicts, at 3,000 verifications/s from
+    64 callers. `-r2000` and `-r4000` offer less and more. They carry the
+    three latency goals above. Late answers stay in the latency
+    percentiles and never count as window throughput.
+  - **The queued cases.** `queued-verify-assert-d64` keeps 64 submitted
+    executions outstanding and replaces one only when the server commits
+    its completion; `-d32` and `-d128` hold other depths, and
+    `queued-verify-d64` runs the canonical Agents. Nothing polls an
+    execution: the driver waits on the server's one running count. Throughput
+    counts completions committed inside the window, and the count must equal
+    the accepted submissions once the queue drains, or the window is
+    INVALID, as is one with under 1,000 samples behind either p99. Read
+    `commit_p99_ms` (admission to commit, on the server's own clock),
+    `queue_wait_p99_ms`, `outstanding_depth` (the average depth held,
+    executions still unfinished at the window's end included),
+    `verifications_after_window` and `driver_headroom`.
+  - **The complete readback.** After the last window, every L1 Verification
+    case reads back every execution it was acknowledged for, warmup
+    included, and checks its Verifier, subject, verdict, input and full
+    detail, each requirement's id and kind of check included. The record
+    keeps the expected and matched counts, bytes and seconds. One execution
+    missing, duplicated or wrong, or a readback that does not fit the
+    150 s drain and capture allowance, makes the case INVALID.
+    The case then publishes what Scribe still holds, inside the same
+    allowance, and keeps the time as `publication_seconds`. A warmup that
+    was refused, lost evidence, returned a wrong verdict or disagrees with
+    the provider also makes the case INVALID; its times and counts are
+    never reported.
   - **How to read a row.** Overhead varies with the load the server
     carries, and a closed loop fixes only the client count. Each step
     records `server_concurrency`, the average number of executions in
@@ -426,17 +477,17 @@ What each engine covers:
     when the first and last of them were due. Late calls bunched at the
     start point at the window's setup; spread across it, at a recurring
     pause. `arrivals_wake_p99_us` is how late callers woke, before
-    preparing their calls. The Python driver also reports its
+    preparing their calls. `scheduled_ready_p99_ms` runs from the due slot
+    until the result is usable, so a late start counts against it. The Python driver also reports its
     interpreter's garbage collections (`driver_gc_collections`,
     `driver_gc_max_ms`), and `arrivals_late_in_gc` counts the late calls
-    whose wait overlapped one. Paced steps carry the correctness criteria, not the overhead
-    target.
+    whose wait overlapped one.
   - **Readings beside overhead.** None of these judge or invalidate.
     - `client_p*_ms`: end-to-end latency from just before the public
       `verify` until the decoded result returns. `client_ready_p*_ms` runs
       until every outcome, citation and data value is materialized, and
-      `client_materialize_p*_ms` is the difference. Client latency has no
-      target, but a missing or inverted sample makes the repetition
+      `client_materialize_p*_ms` is the difference. Outside the
+      single-Assert cases client latency has no goal, but a missing or inverted sample makes the repetition
       INVALID.
     - `phase_<phase>_p99_ms` and `_max_ms`: where the overhead goes. The
       phases are `admit`, `load`, `prepare`, `engine` and `stage`.
@@ -529,8 +580,8 @@ failure. Every run ends with one verdict and exit code:
   - a dirty source without `--allow-dirty`.
 
 Nothing exits 1. A performance target (an SLO, a sanity floor, a backlog or
-byte bound) judges an L2 run's median repetition; previous targets do not
-apply to L1 cases (see [Aggregates and validity](#aggregates-and-validity)).
+byte bound) judges an L2 run's median repetition; an L1 goal judges every
+window (see [Aggregates and validity](#aggregates-and-validity)).
 A target is reported as
 `met`, `missed`, or `unsettled` when a reading's precision cannot decide it;
 a target never changes the verdict or the exit code. Strict targets (`<`)

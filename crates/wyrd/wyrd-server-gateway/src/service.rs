@@ -1,5 +1,7 @@
 //! Gateway administration owner: authorization, audit, persistence, views.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -98,10 +100,30 @@ impl<'a> GatewayAdministration<'a> {
     /// opaque envelope; the response is the redacted view either way. A
     /// failed seal or write leaves the previously committed value usable.
     ///
+    /// # Cancellation
+    /// The decision is audited before the first await. Dropping the call while
+    /// it seals or writes stores nothing, except that a drop during the commit
+    /// leaves its outcome unknown. The commit precedes the warming of this
+    /// server's caches, so a drop after it leaves the credential created or
+    /// rotated although the caller saw no answer; the commit's own notification
+    /// still reloads every server.
+    ///
+    /// # Retry
+    /// Repeating the same document is safe and ends with the same source and
+    /// secret, whether or not the first call committed. Each repeat audits
+    /// another decision and seals a `ManagedSecret` value afresh; an
+    /// environment or Vault source has nothing to seal. When the name is not
+    /// stored yet, as after a creation that never committed, the repeat creates
+    /// it with `rotated_at` unset. When it is stored, including by a first call
+    /// that did commit, the repeat counts as a rotation and sets `rotated_at`.
+    /// It also replaces a value another administrator wrote in between, so read
+    /// the credential back first when that matters.
+    ///
     /// # Errors
     /// Returns a permission error when the caller lacks `gateway:write`,
-    /// `GatewayInvalidConfiguration` for a path/body name mismatch, an empty
-    /// submitted secret, or a source not assigned to the tenant and provider
+    /// `GatewayInvalidConfiguration` for a path/body name mismatch, a built-in
+    /// provider this release only reads, an empty submitted secret, or a
+    /// source not assigned to the tenant and provider
     /// (undeclared and unauthorized sources are indistinguishable),
     /// `GatewayResourceConflict` when the name is revoked or a provider change
     /// would orphan a deployment, `ServiceUnavailable` when the deployment has
@@ -958,16 +980,28 @@ impl<'a> GatewayAdministration<'a> {
         result
     }
 
-    /// Validates `write`'s source for the caller and seals a submitted
+    /// Validates `write` and its source for the caller and seals a submitted
     /// managed secret, before any transaction opens.
     ///
+    /// # Cancellation
+    /// Sealing is the only await and stores nothing in Wyrd, so a dropped call
+    /// leaves no credential changed; a remote key service may still have
+    /// served, and recorded, the request.
+    ///
+    /// # Retry
+    /// Safe to repeat. For a managed secret each call returns a new envelope of
+    /// the same value, and only the one later written is ever used. An
+    /// operator-owned source is only validated and always returns `None`.
+    ///
     /// # Errors
-    /// Returns the source and sealing errors of [`Self::put_credential`].
+    /// Returns the document, source and sealing errors of
+    /// [`Self::put_credential`].
     async fn prepare_credential(
         &self,
         caller: &Caller,
         write: &ProviderCredentialWrite,
     ) -> Result<Option<Vec<u8>>, WyrdError> {
+        write.validate().map_err(invalid)?;
         let view = ProviderCredentialSourceView::from(&write.source);
         self.validate_source(caller.data_tenant_id, &write.provider, &view)?;
         self.seal(caller.data_tenant_id, &write.name, write).await

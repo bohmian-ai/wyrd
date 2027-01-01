@@ -85,7 +85,35 @@ use crate::ids::{ModelId, ProviderDeploymentName};
 const MAX_TEXT_LEN: usize = 128;
 
 /// Credential-provider identifiers reserved for the built-in adapters.
-pub const BUILTIN_PROVIDER_IDS: [&str; 5] = ["openai", "anthropic", "gemini", "vertex", "jev"];
+///
+/// The `builtin:` ones were reserved after tenants could already name their own
+/// provider `deepseek`, `grok`, `mistral` or `meta`. Their colon keeps those
+/// names, and the credentials stored under them, the tenant's.
+pub const BUILTIN_PROVIDER_IDS: [&str; 9] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "vertex",
+    "jev",
+    "builtin:deepseek",
+    "builtin:grok",
+    "builtin:mistral",
+    "builtin:meta",
+];
+
+/// The [reserved identities](BUILTIN_PROVIDER_IDS) this release reads but
+/// refuses to write.
+///
+/// A server that cannot decode one stored value cannot load anything of its
+/// tenant, so every running server must read an identity before any may store
+/// it. Their adapters serve no operation. Write validation refuses them;
+/// decoding, reading, revoking and deleting them does not consult this list.
+const INACTIVE_PROVIDER_IDS: [&str; 4] = [
+    "builtin:deepseek",
+    "builtin:grok",
+    "builtin:mistral",
+    "builtin:meta",
+];
 
 /// Request header naming the application Run a gateway call belongs to.
 ///

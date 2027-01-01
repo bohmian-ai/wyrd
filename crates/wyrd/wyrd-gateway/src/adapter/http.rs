@@ -6,6 +6,8 @@
 //! authentication, and protocol; this module screens the endpoint, wires those
 //! choices to one client, and maps the outcome to attempt evidence.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use serde_json::value::RawValue;
 use skald_providers::{
     AnthropicClient, GoogleClient, HttpTransport, JevClient, MediaAnswer, OpenAiClient,
@@ -82,7 +84,8 @@ impl HttpProviderDispatch {
     ///
     /// The deployment's provider binding owns the destination and the accepted
     /// authentication. Returns `None` for authentication the provider does not
-    /// accept, a base URL the policy does not admit, or a missing credential.
+    /// accept, a base URL the policy does not admit, a missing credential, or a
+    /// built-in this release does not enable.
     /// Whether the credential is a valid header value is not checked here:
     /// Skald checks it while building the request headers and fails the
     /// exchange before sending.
@@ -108,6 +111,7 @@ impl HttpProviderDispatch {
             Provider::Vertex(provider) => Client::Vertex(provider.client(&connection)?),
             Provider::Jev(provider) => Client::Jev(provider.client(&connection)?),
             Provider::Compatible(provider) => Client::OpenAi(provider.client(&connection)?),
+            Provider::Inactive => return None,
         })
     }
 }

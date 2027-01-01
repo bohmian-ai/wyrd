@@ -1,9 +1,11 @@
 //! Provider credential write and redacted view contracts.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::GatewayContractError;
+use super::{GatewayContractError, INACTIVE_PROVIDER_IDS};
 use crate::auth::SecretBearer;
 use crate::ids::{CredentialBindingName, ProviderCredentialName, ProviderId, SecretBackendName};
 
@@ -133,6 +135,26 @@ pub struct ProviderCredentialWrite {
     pub source: ProviderCredentialWriteSource,
 }
 
+impl ProviderCredentialWrite {
+    /// Rejects a credential for a provider this release only reads.
+    ///
+    /// Operator assignment and the submitted secret are checked by the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayContractError`] naming `provider` for a reserved
+    /// identity whose adapter is not enabled yet.
+    pub fn validate(&self) -> Result<(), GatewayContractError> {
+        if INACTIVE_PROVIDER_IDS.contains(&self.provider.as_str()) {
+            return Err(GatewayContractError::new(
+                "provider",
+                "is a built-in provider this release does not enable",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Lifecycle state of a provider credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -234,6 +256,43 @@ mod tests {
             .expect("credential write decodes");
             let view = ProviderCredentialSourceView::from(&write.source);
             assert_eq!(serde_json::to_value(&view).expect("view encodes"), source);
+        }
+    }
+
+    /// Proves a credential's provider is a Wyrd name or one of the exact
+    /// `builtin:` identities, that no other field accepts one, and that only a
+    /// tenant's own provider of the same name may be written.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an identity decodes or validates otherwise.
+    #[test]
+    fn builtin_identities_are_read_but_not_written() {
+        let write = |name: &str, provider: &str| {
+            serde_json::from_value::<ProviderCredentialWrite>(json!({
+                "name": name,
+                "provider": provider,
+                "source": {"managed_secret": {"secret": "sk-test"}},
+            }))
+        };
+        for name in ["deepseek", "grok", "mistral", "meta"] {
+            let builtin = format!("builtin:{name}");
+            let read = write("a-key", &builtin).expect("the identity decodes");
+            assert_eq!(read.provider.as_str(), builtin);
+            assert_eq!(read.validate().expect_err("read only").field, "provider");
+            assert!(write(&builtin, name).is_err(), "names keep their grammar");
+            let custom = write("a-key", name).expect("a custom provider decodes");
+            custom.validate().expect("a custom provider is written");
+        }
+        for unknown in [
+            "builtin:openai",
+            "builtin:deepseek2",
+            "builtin:",
+            "builtin:DeepSeek",
+            "acme:deepseek",
+            ":deepseek",
+        ] {
+            assert!(write("a-key", unknown).is_err(), "{unknown}");
         }
     }
 

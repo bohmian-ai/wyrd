@@ -360,6 +360,22 @@ env = { PYTHONPATH = "sdks/wyrd-sdk-python" }
 run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner \
   && sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-coding-clients.py "$usage_client"'"""
 
+[tasks."test:gateway:cutover"]
+description = """Upgrade a two-replica server from one commit's build to a later one's, with downtime, and roll back
+(`mise run test:gateway:cutover <old> <new>`).
+Keeps each commit's `build:server` output under target/cutover and fails on a missing, altered or mislabelled one.
+Both builds must refuse every new built-in provider identity except those `--enabled` says the later one writes.
+Credential-free: the supplier is a controlled local receiver."""
+usage = '''
+arg "<old>" help="Commit whose build serves first"
+arg "<new>" help="Later commit whose build replaces it"
+flag "--enabled <adapters>" default="" help="Comma-separated adapters the later build must accept"
+'''
+run = [
+  "python3 scripts/server/test-gateway-cutover.py build \"$usage_old\" \"$usage_new\"",
+  "WYRD_TEST_POSTGRES_PROJECT=wyrd-cutover-$$ scripts/postgres/with-test-postgres.sh -- python3 scripts/server/test-gateway-cutover.py run \"$usage_old\" \"$usage_new\" --enabled \"$usage_enabled\"",
+]
+
 [tasks."test:gateway:journey"]
 description = """The focused gateway lane: every gateway journey across the public surfaces, on one Postgres lifecycle.
 Composes the Rust ingress journeys (OpenAI-compatible, Anthropic Messages, Gemini GenerateContent,

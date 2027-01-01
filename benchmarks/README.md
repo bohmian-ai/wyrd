@@ -319,11 +319,11 @@ not reconcile, so neither mode's backlog reaches the other.
 Each call's request id joins four accounts of it: the schedule, the
 provider's receipt, the checked answer and the gateway's persisted record. A
 gateway must send the provider its own credential and never a caller's key,
-and within 60 s of the last scheduled send must hold exactly one record per
-call with the right caller, model, outcome, duration and tokens and no
-message body. Wyrd must also report no active call and empty outboxes. Every
-path, the control included, must have asked the same questions in the same
-order.
+and within 60 s of the last scheduled send, timed on the driver until it has
+read them back, must hold exactly one record per call with the right caller,
+model, outcome, duration and tokens and no message body. Wyrd must also report
+no active call and empty outboxes. Every path, the control included, must have
+asked the same questions in the same order.
 
 Records are read from where an operator reads them: Wyrd's through an
 authorized `bifrost.gateway.calls` query, the others' from PostgreSQL or the

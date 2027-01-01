@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wyrd_capacity::experiment::{DRIVER_CORES, Source};
 
-use crate::agent::{Command, Deployed, Logged, Observed, Peer, identify};
+use crate::agent::{Command, Deployed, LOGS_GIVEN_UP_AFTER, Logged, Observed, Peer, identify};
 use crate::client::{Client, Endpoint, Loaded};
 use crate::corpus::{CALLERS, Corpus};
 use crate::pilot::{Decision, decide};
@@ -682,23 +682,19 @@ impl Session {
             .await;
         let (stack, provider, driver) = observed.ok_or("the window was never observed")?;
         let (stack, provider) = (stack?, provider?);
-        let logged = if path == Path::Control {
-            Logged {
-                seconds: None,
-                logs: Vec::new(),
-            }
+        let (logged_seconds, logs) = if path == Path::Control {
+            (None, Vec::new())
         } else {
             let answered = calls
                 .iter()
                 .filter(|call| call.error.is_none())
                 .map(|call| call.id)
                 .collect();
-            self.gateway
-                .ask(&Command::AwaitLogs {
-                    calls: answered,
-                    stopped_for: stopped.elapsed().as_secs_f64(),
-                })
-                .await?
+            let command = Command::AwaitLogs {
+                calls: answered,
+                within: LOGS_GIVEN_UP_AFTER.saturating_sub(stopped.elapsed()),
+            };
+            timed_logs(stopped, self.gateway.ask(&command)).await?
         };
         let run = Run {
             mode,
@@ -709,14 +705,30 @@ impl Session {
             calls,
             receipts: self.provider.ask(&Command::Receipts).await?,
             logs: Vec::new(),
-            logged_seconds: logged.seconds,
+            logged_seconds,
             driver_cores: driver.ok_or("the driver's CPU is unreadable")?,
             provider_cores: provider.own_cores,
             stack_cores: stack.stack_cores,
             memory: stack.memory,
         };
-        Ok((run, logged.logs))
+        Ok((run, logs))
     }
+}
+
+/// Takes an agent's `answer` and the seconds from when the load `stopped`
+/// until it was here, or `None` when some awaited call was never logged. One
+/// reading of the driver's clock spans the command's delivery, the agent's
+/// wait and its answer's return, so no delay between the hosts is lost.
+///
+/// # Errors
+///
+/// Returns an error when the agent cannot answer.
+async fn timed_logs(
+    stopped: tokio::time::Instant,
+    answer: impl Future<Output = Result<Logged>>,
+) -> Result<(Option<f64>, Vec<Log>)> {
+    let Logged { complete, logs } = answer.await?;
+    Ok((complete.then(|| stopped.elapsed().as_secs_f64()), logs))
 }
 
 /// A key no gateway issued: `key` with its last 16 characters replaced. Each

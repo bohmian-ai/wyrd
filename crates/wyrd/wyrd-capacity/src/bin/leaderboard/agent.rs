@@ -31,7 +31,7 @@ use crate::client::Endpoint;
 use crate::corpus::Corpus;
 use crate::memory::{self, Collector, Memory};
 use crate::provider::Provider;
-use crate::record::{LOGGED_WITHIN_SECONDS, Log, Machine, Product};
+use crate::record::{Log, Machine, Product};
 use crate::stack::{Stack, sha256_file};
 use crate::{Path, Result};
 
@@ -44,9 +44,9 @@ const ANSWER_WITHIN: Duration = Duration::from_mins(8);
 const EXIT_WITHIN: Duration = Duration::from_mins(2);
 
 /// How long after load stops a gateway's records are still waited for. Past
-/// [`LOGGED_WITHIN_SECONDS`] they are late; only waiting on tells a backlog
-/// from records that were lost.
-const LOGS_GIVEN_UP_SECONDS: f64 = 2.0 * LOGGED_WITHIN_SECONDS;
+/// [`crate::record::LOGGED_WITHIN_SECONDS`] they are late; only waiting on
+/// tells a backlog from records that were lost.
+pub const LOGS_GIVEN_UP_AFTER: Duration = Duration::from_mins(2);
 
 /// Pause between two reads of a gateway's persisted records.
 const LOG_POLL: Duration = Duration::from_millis(500);
@@ -92,8 +92,9 @@ pub enum Command {
     AwaitLogs {
         /// The request ids.
         calls: Vec<Uuid>,
-        /// Seconds since the load was scheduled to stop.
-        stopped_for: f64,
+        /// How much longer to wait for them. It only bounds the wait: the
+        /// driver alone times it, so the command's delivery counts too.
+        within: Duration,
     },
     /// Removes the gateway; answers what is left behind.
     Remove,
@@ -125,9 +126,9 @@ pub struct Observed {
 /// What a gateway persisted.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Logged {
-    /// Seconds from the scheduled end of sending until every awaited call
-    /// was persisted, or `None` when some never were.
-    pub seconds: Option<f64>,
+    /// Whether the gateway held nothing back and every awaited call was
+    /// persisted.
+    pub complete: bool,
     /// Every record it then held, of this load and any earlier one.
     pub logs: Vec<Log>,
 }
@@ -264,8 +265,8 @@ impl Agent {
                 json!(Deployed { endpoint, product })
             }
             Command::Observe { seconds } => json!(self.observe(seconds).await?),
-            Command::AwaitLogs { calls, stopped_for } => {
-                json!(self.await_logs(&calls, stopped_for).await?)
+            Command::AwaitLogs { calls, within } => {
+                json!(self.await_logs(&calls, within).await?)
             }
             Command::Remove => {
                 let left = match &mut self.stack {
@@ -357,27 +358,22 @@ impl Agent {
     }
 
     /// Reads the persisted records until the gateway holds none back and each
-    /// of `calls` is among them, or [`LOGS_GIVEN_UP_SECONDS`] passed since
-    /// the load stopped, `stopped_for` seconds ago.
+    /// of `calls` is among them, or `within` passed.
     ///
     /// # Errors
     ///
     /// Returns an error when the records cannot be read.
-    async fn await_logs(&self, calls: &[Uuid], stopped_for: f64) -> Result<Logged> {
+    async fn await_logs(&self, calls: &[Uuid], within: Duration) -> Result<Logged> {
         let stack = self.stack()?;
         let asked = Instant::now();
         loop {
             // Read only after the drain, so the records hold all it wrote.
             let drained = stack.drained().await?;
             let logs = stack.logs().await?;
-            let seconds = stopped_for + asked.elapsed().as_secs_f64();
             let held: HashSet<Uuid> = logs.iter().filter_map(|log| log.id).collect();
             let complete = drained && calls.iter().all(|call| held.contains(call));
-            if complete || seconds > LOGS_GIVEN_UP_SECONDS {
-                return Ok(Logged {
-                    seconds: complete.then_some(seconds),
-                    logs,
-                });
+            if complete || asked.elapsed() > within {
+                return Ok(Logged { complete, logs });
             }
             tokio::time::sleep(LOG_POLL).await;
         }

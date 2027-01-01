@@ -11,6 +11,7 @@ use clap::Parser as _;
 use uuid::Uuid;
 use wyrd_capacity::experiment::{self, HostRecord, Source};
 
+use super::agent::Logged;
 use super::client::{Client, Endpoint, Loaded};
 use super::corpus::{ANSWER_TOKENS, CALLERS, Corpus, INPUT_TOKENS, QUESTIONS};
 use super::memory::{Memory, Peak};
@@ -21,7 +22,7 @@ use super::record::{
     RETRY_RATE, Receipt, Record, Refused, Run, STARTING_RATE, Workload, caller, workload,
 };
 use super::table::{Sort, render};
-use super::{Arguments, Mode, Path, file, reconciled, unchanged, unissued};
+use super::{Arguments, Mode, Path, file, reconciled, timed_logs, unchanged, unissued};
 
 /// One injected defect.
 type Mutation = fn(&mut Record);
@@ -796,6 +797,61 @@ fn a_run_stopped_between_modes_is_judged_by_its_cause() {
         stopped(Some(1.5)),
         Decision::Repair { reasons } if reasons == ["Kong AI Gateway, streaming: no streaming run"]
     ));
+}
+
+/// Logs are on time when the driver holds them exactly 60 s after the load
+/// stopped, and late a nanosecond after. The time the command takes to reach
+/// the agent counts, though the agent never sees it.
+///
+/// # Panics
+///
+/// Panics when either boundary moves or a delivery delay goes uncounted.
+#[tokio::test(start_paused = true)]
+async fn logs_are_due_on_one_clock_through_delivery() {
+    let millis = Duration::from_millis;
+    let on_time = [millis(59_800), millis(150), millis(50)];
+    let barely_late = [
+        millis(59_800),
+        millis(150) + Duration::from_nanos(1),
+        millis(50),
+    ];
+    let delivered_late = [millis(59_800), millis(300), millis(50)];
+    for ([before, delivery, work], seconds, late) in [
+        (on_time, 60.0, false),
+        (barely_late, 60.000_000_001, true),
+        (delivered_late, 60.15, true),
+    ] {
+        let mut record = record(Kind::Pilot, STARTING_RATE);
+        let workload = record.workload.clone();
+        let run = &mut path(&mut record, Path::Kong).runs[0];
+        let logs = run.logs.clone();
+
+        let stopped = tokio::time::Instant::now();
+        tokio::time::advance(before).await;
+        let (logged_seconds, logs) = timed_logs(stopped, async {
+            tokio::time::advance(delivery).await;
+            tokio::time::advance(work).await;
+            Ok(Logged {
+                complete: true,
+                logs,
+            })
+        })
+        .await
+        .unwrap();
+        run.logged_seconds = logged_seconds;
+        run.logs = logs;
+
+        assert_eq!(run.logged_seconds, Some(seconds));
+        let faults: Vec<String> = run
+            .faults(Path::Kong, &workload)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let owed = late.then(|| {
+            format!("logs were not complete within 60 s of the load ending, but after {seconds} s")
+        });
+        assert_eq!(faults, Vec::from_iter(owed));
+    }
 }
 
 /// The approved schedule holds with exactly 1% of its 6,000 measured sends,

@@ -265,8 +265,9 @@ pub struct Run {
     pub receipts: Vec<Receipt>,
     /// The gateway's persisted account of every call.
     pub logs: Vec<Log>,
-    /// Seconds from the scheduled end of sending until every answered call
-    /// was logged, however late; `None` when some never were.
+    /// Seconds on the driver's clock from the scheduled end of sending until
+    /// it held the log of every answered call, however late; `None` when
+    /// some were never logged.
     pub logged_seconds: Option<f64>,
     /// Mean cores the driver used while measuring.
     pub driver_cores: f64,
@@ -592,7 +593,7 @@ impl Run {
         match self.logged_seconds {
             Some(seconds) if seconds <= LOGGED_WITHIN_SECONDS => {}
             Some(seconds) => faults.strained(format!(
-                "logs were not complete within 60 s of the load ending, but after {seconds:.0} s"
+                "logs were not complete within 60 s of the load ending, but after {seconds} s"
             )),
             None => faults.add("logs were never complete after the load ended"),
         }

@@ -4,6 +4,8 @@
 //! gateway executes against them unchanged, so a concurrent administrative
 //! replacement affects only newly admitted calls.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -57,8 +59,9 @@ impl GatewayTenantSnapshot {
             .find(|deployment| &deployment.name == name)
     }
 
-    /// Every exact model the tenant's deployments list, ordered by deployment
-    /// then model; an open deployment lists none.
+    /// Every exact model the tenant's enabled deployments list, ordered by
+    /// deployment then model; an open deployment lists none, and neither does
+    /// one whose built-in provider this release only reads.
     ///
     /// This is the tenant's whole inventory: callers authorize each model
     /// before showing it.
@@ -66,6 +69,7 @@ impl GatewayTenantSnapshot {
     pub fn inventory(&self) -> BTreeSet<ModelRef> {
         self.deployments
             .iter()
+            .filter(|deployment| deployment.adapter.enabled())
             .flat_map(|deployment| {
                 deployment.models.iter().flatten().map(|model| ModelRef {
                     deployment: deployment.name.clone(),
@@ -117,11 +121,14 @@ impl PreparedDeployment {
     }
 
     /// Provider name of the deployment's adapter as it appears on the wire and
-    /// in telemetry, never the operator-chosen deployment name.
+    /// in telemetry, never the operator-chosen deployment name nor the
+    /// `builtin:` prefix of a credential identity.
     pub(crate) fn provider_name(&self) -> &'static str {
         self.adapter
             .builtin_provider()
-            .unwrap_or("openai_compatible")
+            .map_or("openai_compatible", |provider| {
+                provider.strip_prefix("builtin:").unwrap_or(provider)
+            })
     }
 
     /// The parsed base URL of an `OpenAiCompatible` deployment; `None` for a
@@ -133,7 +140,8 @@ impl PreparedDeployment {
             | Provider::Anthropic(_)
             | Provider::Gemini(_)
             | Provider::Vertex(_)
-            | Provider::Jev(_) => None,
+            | Provider::Jev(_)
+            | Provider::Inactive => None,
         }
     }
 }

@@ -12,6 +12,8 @@
 //! protocol. It holds no credential and no endpoint policy verdict; both
 //! belong to one attempt.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 mod anthropic;
 mod compatible;
 mod gemini;
@@ -77,6 +79,12 @@ pub(crate) enum Provider {
     Jev(Jev),
     /// A tenant's own OpenAI-compatible endpoint.
     Compatible(Compatible),
+    /// A built-in supplier this release reads but does not enable.
+    ///
+    /// Binding it keeps the rest of its tenant's snapshot usable. Its adapter
+    /// serves no operation, so no call is planned on it, and it has no
+    /// destination, client or price should one reach dispatch.
+    Inactive,
 }
 
 /// Where a provider's requests go, before the endpoint policy screens it.
@@ -134,7 +142,7 @@ impl Provider {
     /// Meaningful only for an operation [`ProviderAdapter::serves`] admits.
     pub(crate) const fn protocol(&self, operation: GatewayOperation) -> Wire {
         match self {
-            Self::OpenAi(_) => OpenAi::protocol(operation),
+            Self::OpenAi(_) | Self::Inactive => OpenAi::protocol(operation),
             Self::Anthropic(_) => Anthropic::PROTOCOL,
             Self::Gemini(_) => Gemini::protocol(operation),
             Self::Vertex(_) => Vertex::PROTOCOL,
@@ -152,7 +160,8 @@ impl Provider {
             | Self::Anthropic(_)
             | Self::Vertex(_)
             | Self::Jev(_)
-            | Self::Compatible(_) => false,
+            | Self::Compatible(_)
+            | Self::Inactive => false,
         }
     }
 
@@ -166,6 +175,7 @@ impl Provider {
             Self::Vertex(_) => Some(Vertex::CATALOG_ID),
             Self::Jev(_) => Jev::CATALOG_ID,
             Self::Compatible(_) => Compatible::CATALOG_ID,
+            Self::Inactive => None,
         }
     }
 
@@ -179,11 +189,13 @@ impl Provider {
             Self::Vertex(_) => Vertex::answers_prompt(prompt),
             Self::Jev(_) => Jev::answers_prompt(prompt),
             Self::Compatible(_) => Compatible::answers_prompt(prompt),
+            Self::Inactive => false,
         }
     }
 
     /// Where this provider's requests go given the built-in `endpoints`, or
-    /// `None` when its configured endpoint is unusable.
+    /// `None` when its configured endpoint is unusable or it is
+    /// [`Self::Inactive`].
     pub(crate) fn destination<'a>(
         &'a self,
         endpoints: &'a BuiltinEndpoints,
@@ -195,6 +207,7 @@ impl Provider {
             Self::Vertex(_) => endpoints.vertex.as_ref().into(),
             Self::Jev(_) => endpoints.jev.as_ref().into(),
             Self::Compatible(provider) => Destination::Configured(provider.endpoint()?),
+            Self::Inactive => return None,
         })
     }
 }
@@ -217,6 +230,10 @@ impl From<&ProviderDeployment> for Provider {
             ProviderAdapter::OpenAiCompatible { base_url } => {
                 Self::Compatible(Compatible::new(base_url.as_str(), auth))
             }
+            ProviderAdapter::DeepSeek
+            | ProviderAdapter::Grok
+            | ProviderAdapter::Mistral
+            | ProviderAdapter::Meta => Self::Inactive,
         }
     }
 }
@@ -262,6 +279,10 @@ mod tests {
             (vertex, [false, true, false, false]),
             (json!("jev"), [false, true, false, false]),
             (compatible, [true, true, true, true]),
+            (json!("deepseek"), [false; 4]),
+            (json!("grok"), [false; 4]),
+            (json!("mistral"), [false; 4]),
+            (json!("meta"), [false; 4]),
         ] {
             let built = styles.map(|auth: &Value| {
                 let deployment: PreparedDeployment = serde_json::from_value(
@@ -275,6 +296,9 @@ mod tests {
                     Provider::Vertex(provider) => provider.client(&connection).is_some(),
                     Provider::Jev(provider) => provider.client(&connection).is_some(),
                     Provider::Compatible(provider) => provider.client(&connection).is_some(),
+                    provider @ Provider::Inactive => {
+                        provider.destination(&BuiltinEndpoints::default()).is_some()
+                    }
                 }
             });
             assert_eq!(built, accepted, "{adapter}");

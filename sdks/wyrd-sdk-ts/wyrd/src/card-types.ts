@@ -8499,7 +8499,7 @@ export interface PromptStatus {
  * uses the standard OpenAI routes under `base_url` with a credential of any
  * non-reserved provider identity.
  */
-export type ProviderAdapter = "openai" | "anthropic" | "gemini" | ProviderAdapterVertex | "jev" | ProviderAdapterOpenaiCompatible;
+export type ProviderAdapter = "openai" | "anthropic" | "gemini" | ProviderAdapterVertex | "jev" | "deepseek" | "grok" | "mistral" | "meta" | ProviderAdapterOpenaiCompatible;
 
 /**
  * Standard OpenAI-compatible routes under a tenant base URL.
@@ -8739,7 +8739,7 @@ export interface ProviderDeployment {
 export type ProviderDeploymentName = string;
 
 /**
- * Tenant-visible gateway provider identifier using the canonical Wyrd name grammar.
+ * Tenant-visible gateway provider identifier: a canonical Wyrd name or one of the reserved `builtin:` identities.
  */
 export type ProviderId = string;
 

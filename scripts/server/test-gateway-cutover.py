@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -29,6 +30,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 from typing import Any, ClassVar
 from urllib.error import HTTPError
@@ -38,6 +40,10 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 BUILDS = ROOT / "target" / "cutover"
 """One directory per commit, holding its server and the record of its build."""
+SOURCES = BUILDS / "source"
+"""One temporary checkout per commit being built."""
+COMPILED_IN = re.compile(rb"/target/cutover/source/([0-9a-f]{40})(?![0-9a-f])")
+"""A checkout under ``SOURCES`` as the compiler writes it into an executable."""
 
 NEW_ADAPTERS = ("deepseek", "grok", "mistral", "meta")
 """Built-in adapters whose credentials carry a ``builtin:`` identity."""
@@ -67,11 +73,23 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def compiled_from(server: Path) -> set[str]:
+    """The commits whose checkouts the compiler recorded inside ``server``.
+
+    Every build runs in a checkout named after its commit, and the debug
+    information of each workspace crate holds the directory it was compiled in.
+    The executable therefore names its own source, whatever is recorded beside it.
+    """
+    with server.open("rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as content:
+        return {found.group(1).decode() for found in COMPILED_IN.finditer(content)}
+
+
 def preserved(sha: str, builds: Path = BUILDS) -> tuple[Path, dict[str, Any]]:
     """The server preserved for commit ``sha`` and the record of its build.
 
     Raises:
-        SystemExit: when it was never built, or is not the file that was.
+        SystemExit: when it was never built, is not the file that was, or was
+            compiled from anything but ``sha``.
     """
     server, record = builds / sha / "wyrd-server", builds / sha / "build.json"
     if not server.is_file() or not record.is_file():
@@ -79,6 +97,8 @@ def preserved(sha: str, builds: Path = BUILDS) -> tuple[Path, dict[str, Any]]:
     built = json.loads(record.read_text())
     if built["commit"] != sha or built["sha256"] != digest(server):
         raise SystemExit(f"the server preserved for {sha} is not the one built from it")
+    if (sources := compiled_from(server)) != {sha}:
+        raise SystemExit(f"the server preserved for {sha} was compiled from {sorted(sources)}")
     return server, built
 
 
@@ -111,21 +131,18 @@ def build_from(source: Path, sha: str) -> None:
 def build(shas: list[str]) -> None:
     """Preserve the server of every commit in ``shas`` that has none.
 
-    The current checkout, when clean, builds its own commit. Any other is built in
-    a worktree of its own, so the current one is never moved.
+    Each is built in a worktree of its own named after the commit, which is what
+    lets the executable prove its source and never moves the current checkout.
     """
     for sha in shas:
-        if (BUILDS / sha).exists():
-            preserved(sha)
-        elif pinned(ROOT, sha):
-            build_from(ROOT, sha)
-        else:
-            source = BUILDS / "source"
+        if not (BUILDS / sha).exists():
+            source = SOURCES / sha
             git("worktree", "add", "--detach", str(source), sha)
             try:
                 build_from(source, sha)
             finally:
                 git("worktree", "remove", "--force", str(source))
+        preserved(sha)
 
 
 def refused(check: Callable[[], object], why: str) -> None:
@@ -138,22 +155,36 @@ def refused(check: Callable[[], object], why: str) -> None:
         raise AssertionError(f"a check passed that must stop the lane: {why}")
 
 
-def wrong_builds_are_refused() -> None:
-    """Show that a missing, altered, or mislabelled build stops the lane."""
-    sha = "0" * 40
+def wrong_builds_are_refused(old: str, new: str) -> None:
+    """Show that a missing, altered, mislabelled or swapped build stops the lane.
+
+    The swaps use the two real servers, each recorded with a matching digest as
+    the build of the other's commit, so only the executable itself can tell.
+    """
     with tempfile.TemporaryDirectory() as root:
         builds = Path(root)
-        refused(lambda: preserved(sha, builds), "no server is preserved")
-        (builds / sha).mkdir()
-        server = builds / sha / "wyrd-server"
-        server.write_text("built")
-        record = builds / sha / "build.json"
-        record.write_text(json.dumps({"commit": sha, "sha256": digest(server)}))
-        preserved(sha, builds)
-        server.write_text("altered")
-        refused(lambda: preserved(sha, builds), "is not the one built from it")
-        record.write_text(json.dumps({"commit": "1" * 40, "sha256": digest(server)}))
-        refused(lambda: preserved(sha, builds), "is not the one built from it")
+
+        def record(sha: str, commit: str, server: Path) -> None:
+            built = {"commit": commit, "sha256": digest(server)}
+            (builds / sha / "build.json").write_text(json.dumps(built))
+
+        refused(lambda: preserved(old, builds), "no server is preserved")
+        for sha, other in ((old, new), (new, old)):
+            (builds / sha).mkdir()
+            server = builds / sha / "wyrd-server"
+            server.symlink_to(BUILDS / other / "wyrd-server")
+            record(sha, sha, server)
+            refused(
+                lambda sha=sha, other=other: preserved(sha, builds), f"compiled from ['{other}']"
+            )
+            record(sha, other, server)
+            refused(lambda sha=sha: preserved(sha, builds), "is not the one built from it")
+            server.unlink()
+            server.write_text("altered")
+            refused(lambda sha=sha: preserved(sha, builds), "is not the one built from it")
+            record(sha, sha, server)
+            refused(lambda sha=sha: preserved(sha, builds), "compiled from []")
+    note("wrong builds refused", cases=["missing", "swapped", "mislabelled", "altered", "unproven"])
 
 
 RECORD: list[dict[str, Any]] = []
@@ -455,11 +486,11 @@ class Traffic:
         note("no traffic", delivered=self.delivered)
 
 
-def stop(replicas: list[Replica], traffic: Traffic) -> None:
-    """Close traffic, let the last open call finish, and only then stop every replica.
+def drain(replicas: list[Replica], traffic: Traffic) -> None:
+    """Close traffic and let the last open call finish while every replica still runs.
 
     A stopping server cancels the gateway calls it still holds, so an operator who
-    skips the wait loses them.
+    stops one before this loses them.
     """
     Supplier.arrived.clear()
     Supplier.release.clear()
@@ -475,6 +506,11 @@ def stop(replicas: list[Replica], traffic: Traffic) -> None:
     caller.join(60)
     assert held and held[0][0] == 200, f"the last open call was lost: {held}"
     note("drained", last_call=held[0][0])
+
+
+def stop(replicas: list[Replica], traffic: Traffic) -> None:
+    """Stop every drained replica and require that nothing of it remains."""
+    traffic.still_closed()
     exits = {}
     for replica in replicas:
         # One replica left is the state an upgrade must not start from.
@@ -484,6 +520,27 @@ def stop(replicas: list[Replica], traffic: Traffic) -> None:
     assert set(exits.values()) == {0}, f"a replica did not stop cleanly: {exits}"
     note("stopped", exits=exits)
     none_remain(replicas)
+
+
+def withdraw(replicas: list[Replica], token: str, enabled: list[str], traffic: Traffic) -> None:
+    """Remove the configuration only the newer build reads, once its traffic has drained.
+
+    Each deployment goes before the credential it names. Every replica must then
+    read only ordinary configuration, which is all the older build can load.
+    """
+    traffic.still_closed()
+    for adapter in enabled:
+        for route in (f"provider-deployments/{adapter}", f"provider-credentials/{adapter}-key"):
+            status, text = replicas[0].admin(token, route, method="DELETE")
+            assert status in (200, 204), f"{route} was not removed: {status} {text}"
+    for replica in replicas:
+        left = inventory(replica, token)
+        names = {kind: {row["name"] for row in rows} for kind, rows in left.items()}
+        assert names == {
+            "provider-credentials": {"openai-key", "own-key"},
+            "provider-deployments": {"openai", "own"},
+        }, f"{replica.name} still reads {names}"
+    note("new configuration removed", adapters=enabled)
 
 
 def credential(name: str, provider: str, secret: str) -> dict[str, Any]:
@@ -663,6 +720,7 @@ def cutover(old: str, new: str, enabled: list[str], home: Path, supplier: str) -
     traffic = Traffic(key)
     traffic.open(older)
 
+    drain(older, traffic)
     stop(older, traffic)
     operate(new, home, "migrate")
     note("migrated", build=new)
@@ -673,16 +731,14 @@ def cutover(old: str, new: str, enabled: list[str], home: Path, supplier: str) -
     traffic.still_closed()
     traffic.open(newer)
 
-    for adapter in enabled:
-        for route in (f"provider-deployments/{adapter}", f"provider-credentials/{adapter}-key"):
-            status, text = newer[0].admin(token, route, method="DELETE")
-            assert status in (200, 204), f"{route} was not removed: {status} {text}"
-    note("new configuration removed", adapters=enabled)
+    drain(newer, traffic)
+    withdraw(newer, token, enabled, traffic)
     stop(newer, traffic)
     restored = start("restored", old, home)
     administer(restored, access_token(restored[0], key), supplier, [], reads=False)
     traffic.still_closed()
     traffic.open(restored)
+    drain(restored, traffic)
     stop(restored, traffic)
 
 
@@ -693,18 +749,23 @@ def none_remain_running(replicas: list[Replica]) -> None:
 
 
 def run(old: str, new: str, enabled: list[str]) -> None:
-    """Drive the whole upgrade and rollback, recording it in ``target/cutover``."""
-    wrong_builds_are_refused()
+    """Drive the whole upgrade and rollback, recording it in ``target/cutover``.
+
+    The record's name holds the enabled adapters and the outcome, so a failed run,
+    or one enabling other adapters, never replaces the record of one that passed.
+    """
     if old == new:
         raise SystemExit("the older and newer builds are the same commit")
     git("merge-base", "--is-ancestor", old, new)
     builds = [preserved(old)[1], preserved(new)[1]]
     if builds[0]["sha256"] == builds[1]["sha256"]:
         raise SystemExit("both commits preserved the same server")
+    wrong_builds_are_refused(old, new)
     note("builds", old=builds[0], new=builds[1], enabled=enabled)
     supplier = ThreadingHTTPServer(("127.0.0.1", 0), Supplier)
     supplier.daemon_threads = True
     threading.Thread(target=supplier.serve_forever, daemon=True).start()
+    outcome = "failed"
     try:
         with tempfile.TemporaryDirectory() as home:
             try:
@@ -713,10 +774,14 @@ def run(old: str, new: str, enabled: list[str]) -> None:
                 for process in Replica.launched:
                     process.kill()
                     process.wait()
-        note("passed")
+        outcome = "passed"
     finally:
         supplier.shutdown()
-        (BUILDS / f"record-{old[:10]}-{new[:10]}.json").write_text(json.dumps(RECORD, indent=2))
+        record = BUILDS / (
+            f"record-{old[:10]}-{new[:10]}-{'+'.join(sorted(enabled)) or 'reader'}-{outcome}.json"
+        )
+        note(outcome, record=record.name)
+        record.write_text(json.dumps(RECORD, indent=2))
 
 
 def main() -> None:

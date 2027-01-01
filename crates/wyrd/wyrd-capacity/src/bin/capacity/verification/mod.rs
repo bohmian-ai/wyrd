@@ -105,12 +105,6 @@ pub const MIXED: &str = "mixed-verify-assert-r3000";
 /// The flag that names the saved queue reference a [`MIXED`] run submits by.
 pub const REFERENCE_FLAG: &str = "--queue-reference";
 
-/// The finest backlog growth a mixed window must be able to rule out, as a
-/// share of the work offered a second. It excuses no growth: one the reads
-/// establish misses at any size. Reads too noisy to rule out growth above
-/// this prove nothing.
-pub const GROWTH_RESOLUTION: f64 = 0.002;
-
 /// Strict goal for a direct call's client p99s, from its invocation and from
 /// its due slot, milliseconds; equality misses.
 pub const CLIENT_GOAL_MS: f64 = 2.0;
@@ -578,7 +572,7 @@ fn queued_metrics() -> Vec<Metric> {
 /// apart from the direct calls `verifications` counts.
 fn mixed_metrics() -> Vec<Metric> {
     let trend = "least-squares slope of 19 or more evenly spaced reads inside the window, as the three-standard-error bounds of its share of the work offered a second; the drain never changes it";
-    let rising = "1 when the whole growth interval is above zero, however small: the rate is not sustained; 0 when the interval reaches zero and stays within 0.002, the resolution; otherwise the interval 0 to 1, which leaves the rate unproven";
+    let rising = "1 when the whole growth interval is above zero, however small: the rate is not sustained; 0 when none of it is; an interval across zero cannot tell, reads as 0 to 1 and leaves the rate unproven";
     [
         ("queued_verifications", "verifications", "server: queued completions committed inside the window; never added to the direct `verifications`"),
         ("queued_after_window", "verifications", "server: queued executions of the window whose completion committed in its drain"),

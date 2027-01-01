@@ -386,7 +386,7 @@ impl Sweep {
                 ));
             }
             if self.category == Category::Verification {
-                self.qualified(&engine)
+                self.qualified(&entry.case, &engine)
                     .map_err(|reason| format!("{name} {reason}"))?;
             }
             commits.insert(engine.commit);
@@ -400,8 +400,9 @@ impl Sweep {
         }
     }
 
-    /// Checks what only a Verification record must prove to enter history:
-    /// it was measured on the Linux host [`HOST_FILE`] designates in the
+    /// Checks what only the Verification record of the sweep's `case` must
+    /// prove to enter history: it measured that case and nothing else, it was
+    /// measured on the Linux host [`HOST_FILE`] designates in the
     /// measured commit, and a mixed one proves the queued rate it was offered
     /// ([`reference::qualifies`]). The file is never read from the working
     /// tree, where anyone could designate this host after the run.
@@ -409,7 +410,10 @@ impl Sweep {
     /// # Errors
     ///
     /// Returns which of them it does not prove.
-    fn qualified(&self, engine: &Record) -> Result<(), String> {
+    fn qualified(&self, case: &str, engine: &Record) -> Result<(), String> {
+        if !matches!(&engine.steps[..], [step] if step.id == case && !step.repetitions.is_empty()) {
+            return Err(format!("does not hold the measured step of `{case}` alone"));
+        }
         let commit = &engine.commit;
         if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(format!("names no measured commit: `{commit}`"));
@@ -433,10 +437,10 @@ impl Sweep {
                 designated.trim()
             ));
         }
-        if engine.steps.iter().all(|step| step.id != MIXED) {
-            return Ok(());
+        if case == MIXED {
+            reference::qualifies(engine, self.clock)?;
         }
-        reference::qualifies(engine, self.clock)
+        Ok(())
     }
 
     /// Copies the sweep record, its case records and its [`SUMMARY_FILE`],
@@ -1779,8 +1783,18 @@ pub mod tests {
         let source = original.pointer(&format!("{runs}/source")).expect("source");
         let (none, source) = (serde_json::Value::Null, source.clone());
         let another = "another host, build profile, clock or workload";
+        let solo_steps = serde_json::json!(solo.record.as_ref().expect("a record").steps);
+        let unmeasured = "does not hold the measured step";
         for (pointer, value, why) in [
             ("/record/host/os", "macos".into(), "designated Linux host"),
+            ("/record/steps", serde_json::json!([]), unmeasured),
+            ("/record/steps", solo_steps, unmeasured),
+            ("/record/steps/0/id", super::SOLO.into(), unmeasured),
+            (
+                "/record/steps/0/repetitions",
+                serde_json::json!([]),
+                unmeasured,
+            ),
             (
                 "/record/controls/values/queue_reference",
                 none.clone(),

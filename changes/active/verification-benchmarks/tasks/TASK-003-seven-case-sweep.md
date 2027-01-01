@@ -122,7 +122,7 @@ task: official benchmarks run later on Linux. Under that explicit exception:
 | Entry | Result | Evidence |
 |---|---|---|
 | 1 | New opt-in binary `verification-engine` in `vala-verify-bench` runs the real `VerificationEngine::execute` on 16 workers over bounded in-memory hosts. The driver runs it with no server, PostgreSQL, Docker or SDK. | `windows_account_for_every_execution` (1 and 64 tasks), `late_tasks_share_the_one_interval`, `a_task_scheduled_after_the_end_starts_nothing`, `a_full_host_refuses_and_records_nothing`, `windows_read_the_engine_process_answer`, `engine_cases_run_without_postgres` |
-| 2 | `mixed-verify-assert-r3000`: direct and paced queued streams on one server, with separate readings, reconciliation and goals. | `the_mixed_step_judges_both_streams`, `the_mixed_case_separates_missed_goals_from_invalid_runs`, `a_queued_stream_accounts_for_every_due_submission`, `a_queued_submission_is_timed_where_it_starts` |
+| 2 | `mixed-verify-assert-r3000`: direct and paced queued streams on one server, with separate readings, reconciliation and goals. | `the_mixed_step_judges_both_streams`, `the_mixed_case_separates_missed_goals_from_invalid_runs`, `a_queued_stream_accounts_for_every_due_submission`, `a_queued_submission_is_timed_where_it_starts`, `an_expired_direct_slot_is_missed` |
 | 3 | Saved queue reference per host, build profile, clock and workload. Two later runs fix the tolerance; the next within it confirms. Without a reference Mixed is `UNMEASURED` and not started. | `half_the_pooled_solo_rate_is_offered`, `only_an_independent_repeat_confirms_the_rate`, `one_run_counts_once`, `ineligible_and_mismatched_runs_set_no_rate` |
 | 4 | Seven routine cases on the fast clock; `--soak` adds six on the full one. Each SDK and the engine are built once and only when selected. | `soak_changes_only_the_clock_of_a_selection`, `category_listing_scripts_build_nothing` (call log per selection, with `--profile`), `a_run_uses_only_its_steps_languages` |
 | 5 | Verification history needs the Linux host the measured commit designates and a reference the record itself proves. Gateway and Bifrost rules are unchanged. Comparison leaves provisional Mixed out. | `verification_history_needs_the_designated_host_and_a_confirmed_reference` (publishes all 13 Full cases with wide histograms under the 1 MiB limit and renders them), `eligible_sweeps_publish_compact_records_to_history` |
@@ -144,8 +144,7 @@ The review of `1de47a4fe..66867b167` returned seven findings. All are fixed in
    call. Nothing starts at or after the window's end. Tests cover a miss,
    5 ms and 5.001 ms on both streams, and a delayed task.
 3. **Backlog growth.** Growth established at three standard errors misses at
-   any size; the test uses 0.4% a second. Reads that cannot rule out 0.2%
-   leave the rate unproven. `queued_outstanding` leaves out admissions that
+   any size; the test uses 0.4% a second. `queued_outstanding` leaves out admissions that
    returned in the drain, and `queued_opening` is recorded. The summary
    divides by `queued_seconds`, the interval the completions were counted in.
 4. **Profiles.** A case forwards `--profile` to its plan. An engine run is
@@ -161,6 +160,27 @@ The review of `1de47a4fe..66867b167` returned seven findings. All are fixed in
    miss there, leaves the server's ceiling unknown.
 7. **Panics and docs.** A panicking engine task is an `Err`, `set_stream`
    documents its errors, and the rustdoc of changed items was audited.
+
+### Round 2 repairs
+
+The review of `66867b167..41aea8374` closed findings 1, 4, 6 and 7 and returned
+three. All are fixed in `wyrd-capacity`; no production crate changed.
+
+1. **Direct deadline and precision.** Direct calls now start through the same
+   `dispatch` check as queued ones, so a caller that reaches its slot at or
+   after the window's end never calls, and the slot is missed. A Python or
+   TypeScript call reported to have started at or after the end is missed too.
+   Lateness stays in nanoseconds until judged: 5,000,000 ns passes and
+   5,000,001 ns is INVALID on both streams. Tests:
+   `an_expired_direct_slot_is_missed`,
+   `the_mixed_case_separates_missed_goals_from_invalid_runs`.
+2. **Backlog growth.** The 0.2% margin is gone. Bounds wholly above zero miss,
+   bounds with nothing above zero pass, and bounds across zero leave the rate
+   unproven. The review's counterexample is a test case and is unsettled.
+3. **History.** Each Verification entry's record must hold the measured step
+   of that entry's case alone, so a Mixed entry always proves its reference.
+   The real-repository test refuses a Mixed record whose step is dropped,
+   substituted, renamed or unmeasured.
 
 Engine, Mixed and profiled cases have still not run live with these repairs;
 the Linux sweep covers them.
@@ -189,16 +209,17 @@ A record test also found that the Mixed queued-rate line always read
 - No Linux host is designated yet. Until a maintainer commits its record
   fingerprint as `benchmarks/verification-host`, no Verification sweep enters
   history.
-- Any established backlog growth fails the Mixed rate. Ruling growth out needs
-  reads precise to 0.2% of the offered rate; a noisier trend leaves it
-  unproven.
+- Any established backlog growth fails the Mixed rate, and a trend whose bounds
+  span zero leaves it unproven. A healthy backlog that wavers around a level
+  therefore reads `unsettled`, not `met`; only a constant or falling one is
+  `met`.
 - Confirming a queue reference takes at least four solo runs of one build.
 
 ### Checks
 
 | Command | Result |
 |---|---|
-| `cargo nextest run --locked -p vala-verify-bench -p wyrd-capacity -E 'not test(pg_)'` | 282 passed, 9 skipped, after the Round 1 repairs |
+| `cargo nextest run --locked -p vala-verify-bench -p wyrd-capacity -E 'not test(pg_)'` | 283 passed, 9 skipped, after the Round 2 repairs |
 | `cargo clippy --locked -p vala-verify-bench -p wyrd-capacity --all-targets -- -D warnings` | clean |
 | `cargo check --locked -p wyrd-server -p wyrd-server-verification` | clean, without `bench`, in Round 0; those crates are unchanged since |
 | `cargo tree` of `wyrd-capacity` (normal, build) | no `vala-*` crate |

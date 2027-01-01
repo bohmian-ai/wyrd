@@ -550,8 +550,9 @@ struct Measured {
     /// ledger's reconciliation and the complete readback.
     executions: Vec<Owed>,
     /// In a paced window, each sent call's due slot after the window
-    /// opened and its start behind that slot, microseconds.
-    lateness_us: Vec<(u64, u64)>,
+    /// opened and its start behind that slot, nanoseconds, so neither a
+    /// limit nor the window's end loses an excess to rounding.
+    lateness_ns: Vec<(u64, u64)>,
     /// In a paced window, how long after its due slot each caller woke,
     /// before preparing its call, microseconds, where the driver reports it.
     woke_us: Vec<u64>,
@@ -626,7 +627,7 @@ impl Measured {
     /// refusal, never as an acknowledgement.
     fn reported(&mut self, op: Op, call: Call) {
         if let (Some(due), Some(lateness)) = (call.due_ns, call.lateness_ns) {
-            self.lateness_us.push((due / 1_000, lateness / 1_000));
+            self.lateness_ns.push((due, lateness));
         }
         if let Some(woke) = call.woke_ns {
             self.woke_us.push(woke / 1_000);
@@ -654,7 +655,7 @@ impl Measured {
         self.ready_us.extend(other.ready_us);
         self.scheduled_us.extend(other.scheduled_us);
         self.executions.extend(other.executions);
-        self.lateness_us.extend(other.lateness_us);
+        self.lateness_ns.extend(other.lateness_ns);
         self.woke_us.extend(other.woke_us);
         self.wrong += other.wrong;
         self.late += other.late;
@@ -1523,8 +1524,8 @@ impl Bench {
             &worker_events(&first),
             &observed.worker_events,
         );
-        let mut lateness = direct.lateness_us.clone();
-        lateness.extend(&background.lateness_us);
+        let mut lateness = direct.lateness_ns.clone();
+        lateness.extend(&background.lateness_ns);
         let answered: u64 = tallies.iter().flatten().map(Measured::answered).sum();
         repetition.arrivals = Some(wyrd_capacity::experiment::Arrivals {
             scheduled: direct.scheduled + background.scheduled,
@@ -1532,7 +1533,7 @@ impl Bench {
             completed: answered,
             missed: direct.missed + background.missed,
             capped: None,
-            lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
+            lateness_p99_us: Reading::percentile(&lateness, 0.99, 1e3).value,
         });
         population.validate(&mut repetition, "measured");
         if !observed_components(&observed.whole) {
@@ -1993,8 +1994,8 @@ struct Offered {
     missed: u64,
     /// Arrivals that panicked before answering.
     panicked: u64,
-    /// Each sent arrival's lateness behind its schedule, microseconds.
-    lateness_us: Vec<u64>,
+    /// Each sent arrival's lateness behind its schedule, nanoseconds.
+    lateness_ns: Vec<u64>,
 }
 
 /// Sends `op` arrivals at each phase's rate of `schedule` from `start`,
@@ -2048,7 +2049,7 @@ where
                 offered.missed += 1;
                 continue;
             };
-            offered.lateness_us.push(micros(at));
+            offered.lateness_ns.push(nanos(at.elapsed()));
             let (tallies, admitted) = (Arc::clone(&tallies), Arc::clone(&admitted));
             tasks.spawn(async move {
                 let called = Instant::now();
@@ -2278,19 +2279,25 @@ impl Pace {
 
 /// Sets what a `window` paced by `pace` offered and what of it `measured`
 /// sent and answered, with the p99 from each due slot; an acknowledged call
-/// not timed from its slot makes it invalid.
+/// not timed from its slot makes it invalid. A call a driver started at
+/// or after the window's end is a missed arrival, not a sent one.
 fn set_arrivals(repetition: &mut Repetition, measured: &Measured, pace: Pace, window: Duration) {
     let acknowledged = measured.latencies_us.len() as u64;
-    let lateness: Vec<u64> = measured.lateness_us.iter().map(|(_, late)| *late).collect();
+    let lateness: Vec<u64> = measured.lateness_ns.iter().map(|(_, late)| *late).collect();
     let scheduled = pace.scheduled(window);
-    let sent = measured.answered();
+    let expired = measured
+        .lateness_ns
+        .iter()
+        .filter(|(due, late)| due.saturating_add(*late) >= nanos(window))
+        .count() as u64;
+    let sent = measured.answered().saturating_sub(expired);
     repetition.arrivals = Some(wyrd_capacity::experiment::Arrivals {
         scheduled,
         sent,
         completed: acknowledged,
         missed: scheduled.saturating_sub(sent),
         capped: None,
-        lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
+        lateness_p99_us: Reading::percentile(&lateness, 0.99, 1e3).value,
     });
     set_late(repetition, measured);
     repetition.set(
@@ -2305,14 +2312,10 @@ fn set_arrivals(repetition: &mut Repetition, measured: &Measured, pace: Pace, wi
     }
 }
 
-/// Runs one client per state making direct `op` calls, labelled with
-/// `op`'s case and `phase`, admitted until `stop`, client `i` presenting
-/// application `i`'s key; a call answering at or after `stop` is late. Each
-/// client calls back to back until `stop`, or under `pace` waits for each
-/// call's due slot and records how late it started; every slot due before
-/// `stop` is sent, however late, and a slot due at or after it never is. Each call's client time starts immediately before the public
-/// `verify` and stops when its decoded result or error returns: the Run and
-/// context are built before it and the result is judged after it.
+/// Runs one [`caller`] per state making direct `op` calls, labelled with
+/// `op`'s case and `phase`, until `stop`, client `i` presenting application
+/// `i`'s key. Each call's client time starts immediately before the public
+/// `verify`: the Run and context are built before it.
 async fn drive(
     states: &[WyrdState],
     op: Op,
@@ -2325,49 +2328,18 @@ async fn drive(
     for (index, state) in (0u64..).zip(states) {
         let (state, sequence) = (state.clone(), Arc::clone(&sequence));
         tasks.spawn(async move {
-            let mut measured = Measured::default();
-            for k in 0u64.. {
-                if let Some(pace) = pace {
-                    let due = pace.due(index, k);
-                    if due >= stop {
-                        break;
-                    }
-                    tokio::time::sleep_until(due).await;
-                    measured.woke_us.push(micros(due));
-                } else if Instant::now() >= stop {
-                    break;
-                }
-                let next = sequence.fetch_add(1, Ordering::Relaxed);
-                let run = match state.run_for_card("model") {
-                    Ok(run) => run,
-                    Err(error) => {
-                        measured.record(0, Err(error.code()), false);
-                        continue;
-                    }
-                };
-                let observe = run.observe();
+            let prepare = |next| {
+                let run = state.run_for_card("model")?;
                 let (verifier, inputs) = op.arrival(next);
                 // Boxed before the timer: building a future does no work,
                 // so only its allocation stays outside the samples.
-                let call = Box::pin(with_benchmark_labels(
+                Ok(Box::pin(with_benchmark_labels(
                     op.case(),
                     phase,
-                    observe.verify(verifier, inputs),
-                ));
-                let due = pace.map(|pace| (pace.start, pace.due(index, k)));
-                if let Some((start, due)) = due {
-                    let offset = due.saturating_duration_since(start);
-                    let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
-                    measured.lateness_us.push((offset, micros(due)));
-                }
-                let (returned, sample) =
-                    Sample::take(call, async |result| materialize(result)).await;
-                if let (Some((_, due)), Ok(_)) = (due, &returned) {
-                    measured.scheduled_us.push(micros(due));
-                }
-                measured.judged(op, next, sample, returned, Instant::now() >= stop);
-            }
-            measured
+                    async move { run.observe().verify(verifier, inputs).await },
+                )))
+            };
+            caller(op, index, (pace, stop), &sequence, prepare).await
         });
     }
     let mut total = Measured::default();
@@ -2378,6 +2350,57 @@ async fn drive(
         }
     }
     total
+}
+
+/// Client `index`'s direct `op` calls until `stop`, each the one `prepare`
+/// builds for its arrival of the shared `sequence`. It calls back to back,
+/// or under `pace` waits for each call's due slot and records how late it
+/// started. No call starts at or after `stop` ([`dispatch`]): a slot its
+/// client reached only then is never sent and so is missed. A call answering
+/// at or after `stop` is late.
+async fn caller<F>(
+    op: Op,
+    index: u64,
+    (pace, stop): (Option<Pace>, Instant),
+    sequence: &AtomicU64,
+    prepare: impl Fn(u64) -> Result<F, WyrdError>,
+) -> Measured
+where
+    F: Future<Output = Result<VerificationResult, WyrdError>>,
+{
+    let mut measured = Measured::default();
+    for k in 0u64.. {
+        let slot = pace.map_or_else(Instant::now, |pace| pace.due(index, k));
+        if slot >= stop {
+            break;
+        }
+        if pace.is_some() {
+            tokio::time::sleep_until(slot).await;
+            measured.woke_us.push(micros(slot));
+        }
+        let next = sequence.fetch_add(1, Ordering::Relaxed);
+        let call = match prepare(next) {
+            Ok(call) => call,
+            Err(error) => {
+                measured.record(0, Err(error.code()), false);
+                continue;
+            }
+        };
+        let sampled = Sample::take(call, async |result| materialize(result));
+        let Some(started) = dispatch(slot, stop, sampled).await else {
+            break;
+        };
+        let (returned, sample) = started.returned;
+        if let Some(pace) = pace {
+            let offset = nanos(slot.saturating_duration_since(pace.start));
+            measured.lateness_ns.push((offset, started.lateness_ns));
+            if returned.is_ok() {
+                measured.scheduled_us.push(micros(slot));
+            }
+        }
+        measured.judged(op, next, sample, returned, started.late);
+    }
+    measured
 }
 
 /// Makes arrival `sequence` as `op` through `state`, the Service's
@@ -2885,15 +2908,14 @@ async fn refill(
             Err(_) => return measured.record(0, Err("panicked"), false),
         };
         let Started {
-            lateness_us,
+            lateness_ns,
             latency_us,
             late,
             returned,
         } = started;
         if let Some(pace) = pace {
-            let offset = pace.due(0, sequence).saturating_duration_since(start);
-            let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
-            measured.lateness_us.push((offset, lateness_us));
+            let offset = nanos(pace.due(0, sequence).saturating_duration_since(start));
+            measured.lateness_ns.push((offset, lateness_ns));
         }
         let returned: Result<Submission, String> = returned;
         match returned {
@@ -2967,10 +2989,10 @@ async fn refill(
     Ok((measured, jobs))
 }
 
-/// One submission that started inside its window.
+/// One call that started inside its window.
 struct Started<T> {
-    /// From its due slot until it started, microseconds.
-    lateness_us: u64,
+    /// From its due slot until it started, nanoseconds.
+    lateness_ns: u64,
     /// From its start until it returned, microseconds.
     latency_us: u64,
     /// Whether it returned at or after the window's end.
@@ -2981,7 +3003,7 @@ struct Started<T> {
 
 /// Starts `call`, due at `slot`, unless the window ended at `stop`: then it
 /// is dropped unpolled and returns `None`. It reads the clock in the
-/// submission's own task immediately before the first poll, so a task the
+/// call's own task immediately before the first poll, so a task the
 /// driver runs late is late by that wait too.
 async fn dispatch<T>(
     slot: Instant,
@@ -2993,14 +3015,10 @@ async fn dispatch<T>(
         return None;
     }
     let returned = call.await;
-    let ended = Instant::now();
-    let micros = |from: Instant, to: Instant| {
-        u64::try_from(to.saturating_duration_since(from).as_micros()).unwrap_or(u64::MAX)
-    };
     Some(Started {
-        lateness_us: micros(slot, started),
-        latency_us: micros(started, ended),
-        late: ended >= stop,
+        lateness_ns: nanos(started.saturating_duration_since(slot)),
+        latency_us: micros(started),
+        late: Instant::now() >= stop,
         returned,
     })
 }
@@ -3009,10 +3027,9 @@ async fn dispatch<T>(
 /// window, as a share of the `offered` items a second: the least-squares
 /// slope, as the bounds three standard errors around it; and whether it
 /// rises. Bounds wholly above zero establish sustained growth, 1, however
-/// small. Bounds that reach zero and stay within [`super::GROWTH_RESOLUTION`]
-/// rule it out, 0. Any other bounds cannot tell noise from growth, and give
-/// the interval of both. Fewer than three samples have no spread, so both
-/// readings are missing.
+/// small; bounds with nothing above zero rule it out, 0. Bounds across zero
+/// support both and give the interval of both, however narrow. Fewer than
+/// three samples have no spread, so both readings are missing.
 fn growth(samples: &[(f64, f64)], offered: f64) -> [Reading; 2] {
     let count = samples.len() as f64;
     let mean = |of: fn(&(f64, f64)) -> f64| samples.iter().map(of).sum::<f64>() / count;
@@ -3032,13 +3049,12 @@ fn growth(samples: &[(f64, f64)], offered: f64) -> [Reading; 2] {
         .map(|sample| (sample.1 - items - slope * (sample.0 - at)).powi(2))
         .sum();
     let error = 3.0 * (residual / (count - 2.0) / spread).sqrt();
-    // In millionths of the rate: `bounded` widens its lower bound by one,
-    // and a slope under one is rounding.
+    // In millionths of the rate: `bounded` widens its lower bound by one.
     let unit = offered * 1e-6;
     let (low, high) = ((slope - error) / unit, (slope + error) / unit);
-    let rising = if low > 1.0 {
+    let rising = if low > 0.0 {
         Reading::exact(1.0)
-    } else if high <= super::GROWTH_RESOLUTION * 1e6 {
+    } else if high <= 0.0 {
         Reading::exact(0.0)
     } else {
         Reading::bounded(0.0, 1.0, 1.0)
@@ -3094,10 +3110,10 @@ fn set_stream(
         "queued_rate",
         Reading::exact(settled as f64 / seconds.max(f64::MIN_POSITIVE)),
     );
-    let lateness: Vec<u64> = measured.lateness_us.iter().map(|(_, late)| *late).collect();
+    let lateness: Vec<u64> = measured.lateness_ns.iter().map(|(_, late)| *late).collect();
     repetition.set(
         "queued_lateness_p99_ms",
-        Reading::percentile(&lateness, 0.99, 1e3),
+        Reading::percentile(&lateness, 0.99, 1e6),
     );
     repetition.set("submit_p99_ms", measured.percentile(0.99));
     for (id, samples, offered) in [
@@ -3392,12 +3408,12 @@ fn lock(tally: &Mutex<Measured>) -> std::sync::MutexGuard<'_, Measured> {
 }
 
 /// The start lateness a paced arrival may show before it counts as late,
-/// microseconds: L1's send-lateness p99 limit.
-const LATE_US: u64 = 5_000;
+/// nanoseconds: L1's send-lateness p99 limit.
+const LATE_NS: u64 = 5_000_000;
 
 /// Records where a paced window's late arrivals fell and what was running
 /// when they were due. `arrivals_late` counts the arrivals that started more
-/// than [`LATE_US`] behind their slot, and `arrivals_late_{first,last}_ms`
+/// than [`LATE_NS`] behind their slot, and `arrivals_late_{first,last}_ms`
 /// give the due times of the first and last of them after the window opened:
 /// bunched at the start, they point at the window's setup; spread across
 /// it, at a recurring pause. `arrivals_wake_p99_us` is how late callers
@@ -3408,10 +3424,10 @@ const LATE_US: u64 = 5_000;
 /// wait overlapped one. Diagnostic only: the send-lateness p99 judges.
 fn set_late(repetition: &mut Repetition, measured: &Measured) {
     let late: Vec<(u64, u64)> = measured
-        .lateness_us
+        .lateness_ns
         .iter()
         .copied()
-        .filter(|(_, late)| *late > LATE_US)
+        .filter(|(_, late)| *late > LATE_NS)
         .collect();
     repetition.set(
         "arrivals_wake_p99_us",
@@ -3432,9 +3448,9 @@ fn set_late(repetition: &mut Repetition, measured: &Measured) {
         }
         Some(collections) => {
             let overlaps = |(due, lateness): (u64, u64)| {
-                collections
-                    .iter()
-                    .any(|(start, duration)| *start < due + lateness && due < start + duration)
+                collections.iter().any(|(start, duration)| {
+                    *start * 1_000 < due + lateness && due < (start + duration) * 1_000
+                })
             };
             repetition.set(
                 "driver_gc_collections",
@@ -3472,10 +3488,15 @@ fn set_late(repetition: &mut Repetition, measured: &Measured) {
             name,
             due.map_or_else(
                 || Reading::missing("no arrival was late"),
-                |due| Reading::exact(*due as f64 / 1_000.0),
+                |due| Reading::exact(*due as f64 / 1e6),
             ),
         );
     }
+}
+
+/// Whole nanoseconds of `span`.
+fn nanos(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Microseconds since `since`.
@@ -3541,8 +3562,8 @@ mod tests {
                         {
                             measured.record(500, Ok(true), false);
                             measured.scheduled_us.push(500);
-                            let due = u64::try_from(due.as_micros()).expect("a short window");
-                            measured.lateness_us.push((due, 0));
+                            let due = super::nanos(due);
+                            measured.lateness_ns.push((due, 0));
                         }
                     }
                     if phase != super::Phase::Warmup {
@@ -3622,14 +3643,14 @@ mod tests {
     /// Panics when a late-arrival reading is wrong.
     #[test]
     fn late_arrivals_report_count_and_due_span() {
-        // (due after the window opened, start lateness), microseconds.
+        // (due after the window opened, start lateness), nanoseconds.
         let measured = Measured {
-            lateness_us: vec![
-                (0, 13_000),
-                (1_000, 5_001),
-                (2_000, 5_000),
-                (3_000, 200),
-                (900_000, 7_000),
+            lateness_ns: vec![
+                (0, 13_000_000),
+                (1_000_000, 5_000_001),
+                (2_000_000, 5_000_000),
+                (3_000_000, 200_000),
+                (900_000_000, 7_000_000),
             ],
             // (start after the window opened, duration), microseconds. The
             // first collection, 0.5-2.5 ms, overlaps the waits of the late
@@ -3648,7 +3669,7 @@ mod tests {
         assert_eq!(window.reading("arrivals_late_in_gc").value, Some(2.0));
 
         let punctual = Measured {
-            lateness_us: vec![(0, 100), (1_000, 4_999)],
+            lateness_ns: vec![(0, 100_000), (1_000_000, 4_999_000)],
             ..Measured::default()
         };
         let mut punctual_window = Repetition::default();
@@ -4080,12 +4101,18 @@ mod tests {
             Some(outcome(0, "passed", &AGENTS)),
             None,
         );
-        started_late.lateness_ns = Some(1_500_000);
+        started_late.lateness_ns = Some(1_500_001);
+        started_late.due_ns = Some(2_000);
         paced.reported(Op::Canonical, started_late);
         assert_eq!(
             (paced.ready_us[0], paced.scheduled_us[0], paced.late),
             (6_000, 7_500, 1),
             "a late start counts from the due slot, and a late answer keeps its latency"
+        );
+        assert_eq!(
+            paced.lateness_ns,
+            [(2_000, 1_500_001)],
+            "kept to the nanosecond"
         );
         let sequences: Vec<u64> = measured
             .executions
@@ -4430,29 +4457,31 @@ mod tests {
         type Change = fn(&mut Repetition);
         const LAST: Phase = Phase::Repetition(2);
         fn backlog(items: fn(u32) -> f64) -> Reading {
-            let samples: Vec<(f64, f64)> = (1..20).map(|at| (f64::from(at), items(at))).collect();
+            let samples: Vec<(f64, f64)> = (0..19)
+                .map(|i| (f64::from(i + 1) * 1.5, items(i)))
+                .collect();
             let [_, rising] = super::growth(&samples, 500.0);
             rising
         }
-        fn lateness(micros: u64) -> Reading {
-            Reading::percentile(&vec![micros; 15_000], 0.99, 1e3)
+        fn lateness(nanos: u64) -> Reading {
+            Reading::percentile(&vec![nanos; 15_000], 0.99, 1e6)
         }
         fn p99(nanos: u64, samples: usize) -> Reading {
             let latencies = Distribution::of_durations(&vec![nanos; samples]).expect("durations");
             Reading::quantile(&latencies, 0.99, 1e6)
         }
-        fn paced(missed: u64, lateness_us: f64) -> Arrivals {
+        fn paced(missed: u64, lateness_ns: u64) -> Arrivals {
             Arrivals {
                 scheduled: 90_000,
                 sent: 90_000 - missed,
                 completed: 90_000 - missed,
                 missed,
                 capped: None,
-                lateness_p99_us: Some(lateness_us),
+                lateness_p99_us: Some(lateness_ns as f64 / 1e3),
             }
         }
         let missed = Some(Outcome::Missed);
-        let cases: [(&str, Change, Verdict, &str, Option<Outcome>); 14] = [
+        let cases: [(&str, Change, Verdict, &str, Option<Outcome>); 16] = [
             (
                 "a deep but flat backlog",
                 |window| window.set("job_backlog_rising", backlog(|_| 64.0)),
@@ -4461,15 +4490,35 @@ mod tests {
                 None,
             ),
             (
-                "a flat backlog that wavers by a job",
-                |window| window.set("job_backlog_rising", backlog(|at| f64::from(8 + at % 2))),
+                "a shrinking backlog that wavers by a job",
+                |window| {
+                    let shrinking = backlog(|i| f64::from(64 - 2 * i + i % 2));
+                    window.set("job_backlog_rising", shrinking);
+                },
                 Verdict::Valid,
                 "",
                 None,
             ),
             (
+                "a flat backlog that wavers by a job",
+                |window| window.set("job_backlog_rising", backlog(|i| f64::from(8 + i % 2))),
+                Verdict::Valid,
+                "job-backlog",
+                Some(Outcome::Unsettled),
+            ),
+            (
+                "a backlog whose slow rise its noise could explain",
+                |window| {
+                    let unclear = backlog(|i| f64::from(8 + 3 * (i % 2) + i / 6));
+                    window.set("job_backlog_rising", unclear);
+                },
+                Verdict::Valid,
+                "job-backlog",
+                Some(Outcome::Unsettled),
+            ),
+            (
                 "a backlog rising steadily by 0.4% of the rate",
-                |window| window.set("job_backlog_rising", backlog(|at| f64::from(at) * 2.0)),
+                |window| window.set("job_backlog_rising", backlog(|i| f64::from(i) * 3.0)),
                 Verdict::Valid,
                 "job-backlog",
                 missed,
@@ -4477,7 +4526,7 @@ mod tests {
             (
                 "a noisy backlog",
                 |window| {
-                    let noise = backlog(|at| if at % 2 == 0 { 0.0 } else { 400.0 });
+                    let noise = backlog(|i| if i % 2 == 0 { 0.0 } else { 400.0 });
                     window.set("scribe_backlog_rising", noise);
                 },
                 Verdict::Valid,
@@ -4493,21 +4542,21 @@ mod tests {
             ),
             (
                 "queued starts exactly 5 ms late",
-                |window| window.set("queued_lateness_p99_ms", lateness(5_000)),
+                |window| window.set("queued_lateness_p99_ms", lateness(5_000_000)),
                 Verdict::Valid,
                 "",
                 None,
             ),
             (
-                "queued starts over 5 ms late",
-                |window| window.set("queued_lateness_p99_ms", lateness(5_001)),
+                "queued starts a nanosecond over 5 ms late",
+                |window| window.set("queued_lateness_p99_ms", lateness(5_000_001)),
                 Verdict::Invalid,
                 "",
                 None,
             ),
             (
                 "direct starts exactly 5 ms late",
-                |window| window.arrivals = Some(paced(0, 5_000.0)),
+                |window| window.arrivals = Some(paced(0, 5_000_000)),
                 Verdict::Valid,
                 "",
                 None,
@@ -4528,14 +4577,14 @@ mod tests {
             ),
             (
                 "a missed slot",
-                |window| window.arrivals = Some(paced(1, 100.0)),
+                |window| window.arrivals = Some(paced(1, 100_000)),
                 Verdict::Invalid,
                 "",
                 None,
             ),
             (
-                "direct starts over 5 ms late",
-                |window| window.arrivals = Some(paced(0, 5_001.0)),
+                "direct starts a nanosecond over 5 ms late",
+                |window| window.arrivals = Some(paced(0, 5_000_001)),
                 Verdict::Invalid,
                 "",
                 None,
@@ -4561,9 +4610,9 @@ mod tests {
                 super::super::MIXED,
                 None,
                 Box::new(move |_, phase, window| {
-                    window.arrivals = Some(paced(0, 100.0));
+                    window.arrivals = Some(paced(0, 100_000));
                     window.set("server_http_p99_ms", p99(300_000, 90_000));
-                    window.set("queued_lateness_p99_ms", lateness(100));
+                    window.set("queued_lateness_p99_ms", lateness(100_000));
                     if phase == LAST {
                         change(window);
                     }
@@ -4614,18 +4663,106 @@ mod tests {
             sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(2)).await;
         };
-        for (woke, lateness_us, late) in [(0, 0, false), (7, 7_000, false), (9, 9_000, true)] {
+        for (woke, lateness_ns, late) in
+            [(0, 0, false), (7, 7_000_000, false), (9, 9_000_000, true)]
+        {
             tokio::time::sleep_until(at(woke)).await;
             let started = super::dispatch(slot, at(woke + 2 + u64::from(!late)), call())
                 .await
                 .expect("it starts inside the window");
             assert_eq!(
-                (started.lateness_us, started.latency_us, started.late),
-                (lateness_us, 2_000, late)
+                (started.lateness_ns, started.latency_us, started.late),
+                (lateness_ns, 2_000, late)
             );
         }
         assert!(super::dispatch(slot, at(11), call()).await.is_none());
         assert_eq!(sent.into_inner(), 3, "nothing is sent at the window's end");
+    }
+
+    /// A direct caller that reaches its last slot only once the window ended
+    /// never makes that call, so the slot is missed and the case INVALID; one
+    /// that reaches it with a nanosecond left makes it. A call a language
+    /// driver reports is judged at the same instant.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an expired slot is sent, or counts as sent.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_direct_slot_is_missed() {
+        use wyrd_capacity::experiment::{Phase, Verdict};
+        let window = Duration::from_millis(100);
+        // Slots fall 10 ms apart, so the last is due at 90 ms.
+        let until = |past: Duration| async move {
+            let start = tokio::time::Instant::now();
+            let pace = super::Pace::single(start, 100.0);
+            let made = Arc::new(AtomicU64::new(0));
+            let calls = Arc::clone(&made);
+            let caller = tokio::spawn(async move {
+                let sequence = AtomicU64::new(0);
+                let prepare = |next| {
+                    let calls = Arc::clone(&calls);
+                    Ok(async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(canonical(next, "passed", &[], "", |_| {
+                            serde_json::Value::Null
+                        }))
+                    })
+                };
+                super::caller(
+                    Op::Assert,
+                    0,
+                    (Some(pace), start + window),
+                    &sequence,
+                    prepare,
+                )
+                .await
+            });
+            tokio::time::sleep_until(start + Duration::from_millis(85)).await;
+            tokio::time::advance(past.saturating_sub(start.elapsed())).await;
+            let measured = caller.await.expect("the caller ends");
+            let mut repetition = Repetition::default();
+            super::set_arrivals(&mut repetition, &measured, pace, window);
+            (
+                made.load(Ordering::Relaxed),
+                repetition.arrivals.expect("paced"),
+            )
+        };
+        let (made, arrivals) = until(Duration::from_nanos(99_999_999)).await;
+        assert_eq!((made, arrivals.sent, arrivals.missed), (10, 10, 0));
+        let (made, arrivals) = until(window).await;
+        assert_eq!((made, arrivals.sent, arrivals.missed), (9, 9, 1));
+
+        let case = crate::tests::case_record(
+            crate::cases::Category::Verification,
+            super::super::MIXED,
+            None,
+            Box::new(move |_, phase, window| {
+                if phase == Phase::Repetition(1) {
+                    window.arrivals = Some(arrivals);
+                }
+            }),
+        )
+        .await;
+        assert_eq!(case.verdict, Verdict::Invalid);
+        let missed = "1 of 10 scheduled arrivals were never sent";
+        assert!(
+            case.reasons.iter().any(|reason| reason.contains(missed)),
+            "{:?}",
+            case.reasons
+        );
+
+        for (lateness_ns, sent) in [(9_999_999, 1), (10_000_000, 0)] {
+            let mut measured = Measured::default();
+            measured.record(500, Ok(true), true);
+            measured.lateness_ns.push((90_000_000, lateness_ns));
+            let mut reported = Repetition::default();
+            let pace = super::Pace::single(tokio::time::Instant::now(), 100.0);
+            super::set_arrivals(&mut reported, &measured, pace, window);
+            let arrivals = reported.arrivals.expect("paced");
+            assert_eq!(arrivals.sent, sent);
+            let kept = Some(lateness_ns as f64 / 1e3);
+            assert_eq!(arrivals.lateness_p99_us, kept, "nothing is rounded off");
+        }
     }
 
     /// A mixed window counts its queued stream apart from its direct calls:

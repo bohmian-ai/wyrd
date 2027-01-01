@@ -195,8 +195,9 @@ judged in every window on its own; the first four are strict p99 limits:
 
 One window at or over the limit misses the goal. A reading whose bucket
 spans the limit leaves it unsettled. A backlog misses at any growth its reads
-establish, however small. It is met only when they rule out growth above 0.2%
-of the rate offered; otherwise the rate is unproven. A missed goal leaves the case VALID;
+establish, however small, and is met only when they rule growth out. A trend
+that noise could explain, one whose bounds span zero, leaves the rate
+unproven. A missed goal leaves the case VALID;
 missing evidence makes it INVALID. Correctness and
 integrity checks and sample floors still judge every window, in the harness
 smoke too, and a failure makes the case INVALID. The full case report keeps

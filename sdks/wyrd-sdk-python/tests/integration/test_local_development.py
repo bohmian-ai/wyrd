@@ -843,7 +843,7 @@ def test_installed_cli_gateway_setup(tmp_path: Path) -> None:
     back on restart and reapplying the same document succeeds.
     """
     root = Path(__file__).resolve().parents[4]
-    cli_path = str(root / "target/debug/wyrd")
+    cli_path = os.environ.get("WYRD_TEST_INSTALLED_CLI", str(root / "target/debug/wyrd"))
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
     upstream.RequestHandlerClass = type("SetupUpstream", (Upstream,), {"upstream": recorded})

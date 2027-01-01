@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-004, REQ-005, REQ-009, REQ-010]
@@ -64,3 +64,62 @@ writes and readback. Fail on any remaining old replica before writes.
 TASK-004–006 reuse this lane for their values and rollback.
 
 Apply shared file and Clippy caps, open baseline and evidence rules.
+
+## Execution record
+
+**Pinned reader-only build: `1ff94ad36565fed254faddb5f0678e5a3d5e26b3`.**
+Base and older build: `08f60d687f35e2fe073eaba96876bd3ec3507168`. Commits after
+the pinned one change this file only. If the branch is squashed, pin the merge
+commit instead and rerun the lane on it: the lane needs a commit it can check out.
+
+- **Design.** `wyrd-spec` owns one list of reserved identities and one of those
+  this release only reads. The write documents' own `validate` refuses the
+  second list, so direct credential, direct deployment and composite apply all
+  close at one place; decoding, reading and deleting do not consult it. A later
+  writer removes its identity from that list and gives its adapter a real
+  provider binding. An inactive adapter prepares to a binding with no
+  destination, client, price or operation, and is left out of model listing and
+  capability discovery.
+- **Item 1.** `new_identities_load_beside_a_working_tenant_and_accept_no_write`
+  stores the four pairs by SQL beside a priced `openai` model and a tenant's own
+  provider named `deepseek`. After the invalidation, and again after a restart's
+  cold load, both model lists, prices and payers are unchanged, both models
+  answer with their own keys, and the new models are neither described nor sent
+  to a supplier. Administrators read every row redacted. With the discovery
+  filter removed from production the journey fails on the changed offers.
+- **Item 2.** The same journey submits each identity by all three routes and
+  requires the refusal to name the adapter or provider, with stored rows
+  unchanged, including ordinary rows submitted beside it. It refuses mismatched
+  pairs, an unknown `builtin:` identity and an unknown adapter, then deletes the
+  stored rows. `builtin_identities_are_read_but_not_written` and
+  `inactive_adapters_match_their_identity_and_are_refused` pin the grammar and
+  pairings. `test_a_built_in_that_is_not_enabled_cannot_be_written` covers the
+  CLI and the Python SDK.
+- **Item 3.** `mise run test:gateway:cutover 08f60d687f 1ff94ad365` passed. It
+  ran two replicas of each build for one tenant on one Postgres, upgraded, then
+  rolled back. At each of the three stops the last open call finished, both
+  replicas exited 0, and no process, port or database session remained before
+  the next start. Ordinary admin writes and refusal of all four identities were
+  checked before traffic returned, and the supplier heard nothing in between.
+  The lane fails on a missing, altered or mislabelled build, a surviving
+  replica, reversed commits, and `--enabled deepseek` against this reader.
+  The run is recorded in `target/cutover/record-08f60d687f-1ff94ad365.json`.
+- **Finding.** A stopping server cancels the gateway calls it still holds; it
+  does not finish them. This is existing, tested behavior. The lane and the
+  operator guide therefore let open calls finish before `SIGTERM`.
+- **Reuse.** TASK-004 to TASK-006 run
+  `mise run test:gateway:cutover <pinned reader> <writer> --enabled <adapters>`.
+  The writer must accept those adapters and refuse the rest, and the lane
+  removes the new rows before rolling back. This task does not prove rollback
+  with new rows still stored, nor rolling upgrades.
+- **Guide.** "Upgrade to a new release" in the team deployment page.
+- **Commands, all exit 0.** On the pinned commit: `test:gateway:native` (34
+  Rust, 9 Python), `test:gateway:cutover`, `lints`, `fmt:check`,
+  `lint:workspace:governance` (base `08f60d687f`), `codegen:check`,
+  `docs:check`, `git diff --check origin/main HEAD`. On `70a21e277e`, which
+  differs in production code only by one file's lint opt-in:
+  `wyrd-server-gateway --lib` under Postgres (116), `test_gateway_admin.py`
+  (11), `test:principals:integration`, `check:deps`. Earlier, on contracts and
+  SDK files unchanged since: `dev:test` for `wyrd-spec` gateway (27) and
+  `wyrd-gateway` (123), `py:lints`, `py:typecheck`, `ui:check` (199).
+- **Baseline.** No failure remained, so no base comparison was needed.

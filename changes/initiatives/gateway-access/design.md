@@ -462,7 +462,7 @@ working independently.
   Keep native stateful routes pinned. Refuse stored continuations and
   provider-hosted tools on routes without the required isolation or semantics.
 - **Coding clients.** Qualify specific releases of Claude Code, Codex CLI and
-  Antigravity CLI against the [pinned settings](../../active/gateway-provider-expansion/design/qualification.md#client-acceptance). Require a real inference turn,
+  Antigravity CLI against the [pinned settings](../../completed/2027/gateway-provider-expansion.md#client-acceptance). Require a real inference turn,
   local tool execution, follow-up and cancellation. Record the model and
   auxiliary calls each client actually makes. Promote any required count
   or compaction operation from P1 for that journey. If a client requires bare

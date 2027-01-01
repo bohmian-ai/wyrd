@@ -26,6 +26,7 @@ use tenant_mount::{
     POST_TENANT_MOUNT_OPERATIONS, PRE_TENANT_MOUNT_OPERATIONS, stays_unscoped, under_tenant_mount,
 };
 
+mod provider_deployments;
 mod tenant_mount;
 
 /// Media type RFC 9457 problem bodies are served with.
@@ -1314,8 +1315,7 @@ fn resolve_schema<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
 
 /// Every gateway administration operation publishes its common and
 /// route-specific refusals as `application/problem+json` `WyrdProblem` bodies,
-/// and only the routes that can meet a credential conflict publish a 409. The
-/// composite apply publishes its typed request and response.
+/// and only the routes that can meet a credential conflict publish a 409.
 ///
 /// # Panics
 /// Panics when the test server fails or an operation's contract differs.
@@ -1403,16 +1403,6 @@ async fn gateway_operations_publish_problem_json_refusals() {
             );
         }
     }
-
-    let apply = &document["paths"][collection]["post"];
-    assert_eq!(
-        apply["requestBody"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/ProviderDeploymentsApply"
-    );
-    assert_eq!(
-        apply["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/ProviderDeploymentsApplied"
-    );
 
     server.shutdown().await.expect("server shuts down");
 }

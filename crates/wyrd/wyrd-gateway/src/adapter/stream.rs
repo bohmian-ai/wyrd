@@ -846,29 +846,36 @@ impl Relay {
     }
 }
 
-/// Overlays the counts of the usage a `wire` `event` reports, if any, onto
+/// Takes the counts of the usage a `wire` `event` reports, if any, into
 /// `merged`, leaving out counts the protocol calls provisional.
 ///
+/// A report replaces everything before it, so neither a malformed count nor
+/// another spelling of one outlives the event it came in. Only a protocol that
+/// [splits its usage](Wire::splits_usage) overlays reports, and even then one
+/// with no count at all discards the earlier ones: usage is unknown unless a
+/// later event reports it again.
+///
 /// Only [`Wire::usage_members`] are kept, so a provider's other members neither
-/// grow `merged` nor displace a count. A count that is malformed is kept as
-/// sent and fails the final judgment. A report with no count at all replaces
-/// everything before it: the stream's usage is then unknown, unless a later
-/// event reports it again.
+/// grow `merged` nor displace a count. A malformed count is kept as sent and
+/// fails the final judgment.
 fn merge_usage(wire: Wire, event: &Value, merged: &mut Map<String, Value>) {
     let Some(usage) = wire.event_usage(event) else {
         return;
     };
-    let mut counted = false;
-    for (member, value) in usage.as_object().into_iter().flatten() {
-        if wire.usage_members().contains(&member.as_str()) {
-            counted = true;
-            if !wire.provisional_usage(event, member) {
-                merged.insert(member.clone(), value.clone());
-            }
-        }
-    }
-    if !counted {
+    let counts = || {
+        usage
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(member, _)| wire.usage_members().contains(&member.as_str()))
+    };
+    if !wire.splits_usage() || counts().next().is_none() {
         merged.clear();
+    }
+    for (member, value) in counts() {
+        if !wire.provisional_usage(event, member) {
+            merged.insert(member.clone(), value.clone());
+        }
     }
 }
 
@@ -889,94 +896,119 @@ mod tests {
     use super::{MediaCapture, StreamCapture, Wire, merge_usage};
 
     /// A provider's other usage members are never kept, so however many it
-    /// sends, they cannot displace a count.
+    /// sends, they cannot displace a count, in one report or over several.
     #[test]
     fn merged_usage_keeps_only_counts() {
+        let crowded = |counts: Value| {
+            let mut usage = Map::new();
+            for member in 0..1_000 {
+                usage.insert(format!("a_member_{member}"), json!(member));
+            }
+            usage.extend(counts.as_object().expect("object").clone());
+            usage
+        };
+        let counts = json!({"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10});
         let mut merged = Map::new();
-        for member in 0..1_000 {
-            merge_usage(
-                Wire::OpenAi,
-                &json!({"usage": {format!("member_{member}"): member, "prompt_tokens": member}}),
-                &mut merged,
-            );
+        let event = json!({"usage": crowded(counts.clone())});
+        merge_usage(Wire::OpenAi, &event, &mut merged);
+        assert_eq!(Value::Object(merged), counts);
+
+        let mut merged = Map::new();
+        let start = crowded(json!({"input_tokens": 9, "output_tokens": 4}));
+        let end = crowded(json!({"output_tokens": 1}));
+        for event in [
+            json!({"type": "message_start", "message": {"usage": start}}),
+            json!({"type": "message_delta", "usage": end}),
+        ] {
+            merge_usage(Wire::Anthropic, &event, &mut merged);
         }
-        merge_usage(
-            Wire::OpenAi,
-            &json!({"usage": {"completion_tokens": 1, "total_tokens": 1_000}}),
-            &mut merged,
-        );
         assert_eq!(
             Value::Object(merged),
-            json!({"prompt_tokens": 999, "completion_tokens": 1, "total_tokens": 1_000})
+            json!({"input_tokens": 9, "output_tokens": 1})
         );
     }
 
-    /// The last usage a stream reports decides: one that is malformed or counts
-    /// nothing leaves no earlier count behind, a later valid one is read again,
-    /// and the `null` `OpenAI` sends before it has usage reports nothing.
+    /// Whether the usage of a `wire` stream of `events` is known at its end.
+    fn known(wire: Wire, events: &[Value]) -> bool {
+        let mut merged = Map::new();
+        for event in events {
+            merge_usage(wire, event, &mut merged);
+        }
+        wire.counts(&Value::Object(merged)).is_some()
+    }
+
+    /// The last usage a stream reports decides, whatever came before it and
+    /// however that spelled its counts: a valid one is read on its own, and one
+    /// that is malformed or counts nothing leaves no earlier count behind.
     #[test]
-    fn malformed_usage_replaces_earlier_counts() {
-        let google = |usage: Value| json!({"usageMetadata": usage});
-        let chat = |usage: Value| json!({"usage": usage});
+    fn a_later_usage_report_replaces_earlier_ones() {
         let counted = json!({"promptTokenCount": 3, "candidatesTokenCount": 1});
+        let camel = json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4});
+        let snake =
+            json!({"prompt_token_count": 3, "candidates_token_count": 1, "total_token_count": 4});
+        let reports = |earlier: &Value, last: &Value| {
+            [
+                json!({"usageMetadata": earlier}),
+                json!({"usageMetadata": last}),
+            ]
+        };
+        for (earlier, last) in [
+            (json!({"totalTokenCount": null}), &counted),
+            (json!({"total_token_count": null}), &counted),
+            (json!({"total_token_count": null}), &camel),
+            (json!({"totalTokenCount": null}), &snake),
+            (json!({"totalTokenCount": 2}), &counted),
+            (json!({"trafficType": "ON_DEMAND"}), &counted),
+            (camel.clone(), &snake),
+        ] {
+            let sent = reports(&earlier, last);
+            assert!(known(Wire::Google, &sent), "{sent:?}");
+        }
+        for last in [
+            json!({"totalTokenCount": null}),
+            json!({"trafficType": "ON_DEMAND"}),
+            json!({}),
+            json!([3, 1]),
+            json!("4"),
+            Value::Null,
+        ] {
+            let sent = reports(&camel, &last);
+            assert!(!known(Wire::Google, &sent), "{sent:?}");
+        }
+    }
+
+    /// `OpenAI` usage is whole in each report, and the `null` it sends before it
+    /// has any reports nothing. Anthropic's start and end counts are one report,
+    /// lost when a later event garbles it.
+    #[test]
+    fn each_protocol_reports_usage_its_own_way() {
+        let chat = |usage: &Value| json!({"usage": usage});
         let completed = json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4});
-        for (wire, sent, known) in [
-            (Wire::Google, vec![google(counted.clone())], true),
+        let garbled = json!({"prompt_tokens": 3, "completion_tokens_details": [1]});
+        let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}});
+        let end = |usage: Value| json!({"type": "message_delta", "usage": usage});
+        let answered = end(json!({"output_tokens": 1}));
+        for (wire, sent, expected) in [
+            (Wire::OpenAi, vec![chat(&garbled), chat(&completed)], true),
             (
-                Wire::Google,
-                vec![
-                    google(counted.clone()),
-                    google(json!({"totalTokenCount": null})),
-                ],
-                false,
-            ),
-            (
-                Wire::Google,
-                vec![google(counted.clone()), google(json!("4"))],
-                false,
-            ),
-            (
-                Wire::Google,
-                vec![google(counted.clone()), google(json!([3, 1]))],
-                false,
-            ),
-            (
-                Wire::Google,
-                vec![google(counted.clone()), google(json!({}))],
-                false,
-            ),
-            (
-                Wire::Google,
-                vec![google(counted.clone()), google(Value::Null)],
-                false,
-            ),
-            (
-                Wire::Google,
-                vec![google(json!({"trafficType": "ON_DEMAND"})), google(counted)],
+                Wire::OpenAi,
+                vec![chat(&completed), chat(&Value::Null)],
                 true,
             ),
+            (Wire::OpenAi, vec![chat(&completed), chat(&garbled)], false),
             (
                 Wire::OpenAi,
-                vec![chat(completed.clone()), chat(Value::Null)],
-                true,
-            ),
-            (
-                Wire::OpenAi,
-                vec![chat(completed.clone()), chat(json!([3, 1, 4]))],
+                vec![chat(&completed), chat(&json!([3, 1, 4]))],
                 false,
             ),
+            (Wire::Anthropic, vec![start.clone(), answered.clone()], true),
             (
-                Wire::OpenAi,
-                vec![chat(completed), chat(json!({"completion_tokens": "1"}))],
+                Wire::Anthropic,
+                vec![start, answered, end(json!([1]))],
                 false,
             ),
         ] {
-            let mut merged = Map::new();
-            for event in &sent {
-                merge_usage(wire, event, &mut merged);
-            }
-            let counts = wire.counts(&Value::Object(merged));
-            assert_eq!(counts.is_some(), known, "{sent:?}");
+            assert_eq!(known(wire, &sent), expected, "{sent:?}");
         }
     }
 

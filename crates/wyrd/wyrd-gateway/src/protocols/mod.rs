@@ -228,6 +228,13 @@ impl Wire {
         self == Self::Anthropic && anthropic::provisional_usage(event, member)
     }
 
+    /// Whether the usage of one stream is spread over its events, each adding
+    /// to or replacing counts of the ones before. Everywhere else each report is
+    /// whole and stands alone.
+    pub(crate) fn splits_usage(self) -> bool {
+        self == Self::Anthropic
+    }
+
     /// The members of a streamed usage object that carry its counts, every
     /// spelling included. Empty for a protocol that never streams.
     pub(crate) const fn usage_members(self) -> &'static [&'static str] {
@@ -442,7 +449,7 @@ fn present(value: Option<&Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::Wire;
     use super::usage::accounted;
@@ -565,5 +572,24 @@ mod tests {
         }
         let counts = Wire::Anthropic.counts(&json!({"input_tokens": 3, "output_tokens": 1}));
         assert_eq!(accounted(counts).normalized, Some(tokens(3, 1)));
+    }
+
+    /// Decisions usage is known when its total is left out or is its input plus
+    /// output. A `null`, zero or other total is unknown, never settled.
+    #[test]
+    fn decisions_totals_must_account_for_every_part() {
+        let usage = |total: Option<Value>| {
+            let mut usage = json!({"total_input_tokens": 90, "total_output_tokens": 0});
+            if let Some(total) = total {
+                usage["total_tokens"] = total;
+            }
+            accounted(Wire::GoogleDecisions.counts(&usage)).normalized
+        };
+        for total in [None, Some(json!(90))] {
+            assert_eq!(usage(total.clone()), Some(tokens(90, 0)), "{total:?}");
+        }
+        for total in [json!(null), json!(0), json!(89), json!(91), json!("90")] {
+            assert_eq!(usage(Some(total.clone())), None, "{total}");
+        }
     }
 }

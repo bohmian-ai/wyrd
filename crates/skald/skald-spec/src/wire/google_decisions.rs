@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::wire::common::TokenUsage;
+use crate::wire::common::{TokenUsage, present};
 
 /// Most questions one request may ask.
 pub const GOOGLE_DECISIONS_MAX_QUESTIONS: usize = 1_000;
@@ -282,9 +282,14 @@ pub struct GoogleDecisionsUsage {
     pub input_tokens_by_modality: Vec<GoogleDecisionsModalityTokens>,
     /// Output tokens; always zero today.
     pub total_output_tokens: u64,
-    /// Input plus output tokens.
-    #[serde(default)]
-    pub total_tokens: u64,
+    /// Input plus output tokens, or `None` when not reported; it may not be
+    /// `null`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_tokens: Option<u64>,
 }
 
 /// Input tokens of one modality.

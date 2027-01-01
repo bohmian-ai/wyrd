@@ -82,14 +82,27 @@ impl JevClient {
     /// Posts a caller-built `systemone` `body` and returns the successful
     /// answer as text without validating it as JSON, for a caller that decodes
     /// it in its own single pass. The body is not validated here. Retries
-    /// follow the client's policy.
+    /// follow the client's policy, so Jev may receive and answer the questions
+    /// more than once.
     ///
     /// # Errors
     ///
     /// Returns [`ProviderError::Status`] for a non-success answer,
     /// [`ProviderError::Decode`] when the credential is not a valid header, and
     /// [`ProviderError::Connect`], [`ProviderError::Timeout`], or
-    /// [`ProviderError::Upstream`] when the exchange fails.
+    /// [`ProviderError::Upstream`] when the exchange fails. After a timeout or a
+    /// broken exchange Jev may still have answered, and billed, the request.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// exchange needs both, and a retry waits on the timer.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the exchange, any partly read answer and any
+    /// retry still due. Jev may already have received the request and may bill
+    /// it, so a cancelled send is not known to be unsent.
     pub async fn send_raw_text(&self, body: Vec<u8>) -> ProviderResult<String> {
         crate::raw::send_raw_text(
             &self.transport,

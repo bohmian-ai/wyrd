@@ -1,7 +1,7 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::wire::common::{SharedSchema, TokenUsage};
+use crate::wire::common::{SharedSchema, TokenUsage, present};
 
 /// `POST /v1beta/models/{model}:generateContent`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -475,18 +475,6 @@ pub struct GoogleUsageMetadata {
     /// Reasoning tokens; decodes from `thoughts_token_count` or `thoughtsTokenCount`.
     #[serde(default, alias = "thoughtsTokenCount")]
     pub thoughts_token_count: u64,
-}
-
-/// Decodes a member that was sent, so `null` is refused like any other value
-/// that is not a `T` and only an omitted member reads as `None`.
-///
-/// # Errors
-///
-/// Returns the deserializer's error for a value that is not a `T`.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
 }
 
 impl From<GoogleUsageMetadata> for TokenUsage {

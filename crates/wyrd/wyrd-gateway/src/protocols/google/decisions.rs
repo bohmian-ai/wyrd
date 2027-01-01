@@ -29,13 +29,14 @@ pub(crate) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRe
 }
 
 /// Token counts of a Decisions usage `object`, or `None` when it does not
-/// decode or overflows.
+/// decode, overflows, or reports a total other than its input plus output. A
+/// total Google leaves out contradicts nothing.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<GoogleDecisionsUsage>(object)?;
     TokenCounts::new(
         usage.total_input_tokens,
         Some(usage.total_output_tokens),
-        None,
+        usage.total_tokens,
         TokenSubsets::default(),
         json,
     )

@@ -2,6 +2,8 @@
 //! guided setup handoff. Durable operations remain the installed server's
 //! `migrate` and `setup` commands.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::HashMap;
 use std::io::{IsTerminal as _, Write as _};
 use std::net::SocketAddr;
@@ -23,13 +25,13 @@ use wyrd_client::saved_login::{SavedLogins, canonical_origin};
 use wyrd_client::{Gateway, GlobalConfig, WyrdClient};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::gateway::ProviderDeploymentsApply;
-use wyrd_spec::ids::TenantSlug;
+use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, TenantSlug};
 use wyrd_spec::registry::ListCardsRequest;
 
 use crate::card::OutputFormat;
 use crate::client::map_client_error;
 use crate::error::WyrdCliError;
-use crate::gateway::{AuthoringApply, DeploymentFile, apply_deployments_with};
+use crate::gateway::{AuthoringApply, BUILT_INS, BuiltIn, DeploymentFile, apply_deployments_with};
 use crate::mcp::{self, McpHost, McpInstallReport};
 use crate::platform::credential::PlatformEndpoint;
 use crate::server::{InstalledServer, ServerInstaller, compatible};
@@ -559,26 +561,14 @@ impl InitArgs {
         Ok(Some(host))
     }
 
-    /// Resolve every input before any side effect, asking for a missing
-    /// database URL (concealed) and tenant only on a usable terminal.
-    ///
-    /// Unattended runs report all unresolved inputs together. Unset storage
-    /// selects absolute defaults beneath the server directory `root`, which
-    /// are created; an existing working-directory `.wyrd` is never adopted.
+    /// Selects the loopback HTTP and gRPC listeners, each from its argument,
+    /// its variable, `saved` or the default, and refuses an unsafe
+    /// `--storage-url` argument.
     ///
     /// # Errors
-    /// Refuses unsafe local files, invalid or missing inputs, a saved key or
-    /// login that belongs to another tenant, a saved key with no saved
-    /// `[dev]` tenant, a remote selection without one, and an unreadable
-    /// gateway file.
-    async fn resolve(&self, root: &Path) -> Result<DevInputs, WyrdCliError> {
-        // Check local files before any server operation can issue a key.
-        let environment = Environment::Process;
-        let key = GlobalConfig::local_api_key(&environment).map_err(map_client_error)?;
-        let global = GlobalConfig::load().map_err(|_| dev_error("local config", "config.toml is invalid; correct it or use a separate WYRD_CONFIG_HOME; no server setup has run"))?;
-        let (saved_database, saved_platform) =
-            GlobalConfig::local_databases(&environment).map_err(map_client_error)?;
-        let saved = global.dev;
+    /// Refuses a listener that is not loopback with a nonzero port, and a storage
+    /// URL carrying credentials, a query or a fragment.
+    fn listeners(&self, saved: &DevSection) -> Result<(SocketAddr, SocketAddr), WyrdCliError> {
         let bind = loopback(
             first(
                 self.bind.as_deref(),
@@ -610,8 +600,16 @@ impl InitArgs {
                 "--storage-url must be a URL without credentials, query, or fragment; supply credential-bearing storage through WYRD_STORAGE_URL and its provider's environment",
             ));
         }
-        let gateway = self
-            .gateway_file
+        Ok((bind, grpc))
+    }
+
+    /// Reads the `--gateway-file` document, if one is named, as the composite
+    /// document it stands for.
+    ///
+    /// # Errors
+    /// Returns what [`DeploymentFile::read`] returns.
+    fn gateway_document(&self) -> Result<Option<ProviderDeploymentsApply>, WyrdCliError> {
+        self.gateway_file
             .as_deref()
             .map(|path| {
                 Ok::<_, WyrdCliError>(match DeploymentFile::read(path)? {
@@ -626,7 +624,38 @@ impl InitArgs {
                     },
                 })
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    /// Resolve every input before any side effect, asking for a missing
+    /// database URL (concealed) and tenant only on a usable terminal.
+    ///
+    /// Unattended runs report all unresolved inputs together. Unset storage
+    /// selects absolute defaults beneath the server directory `root`, which
+    /// are created; an existing working-directory `.wyrd` is never adopted.
+    ///
+    /// The only wait is for a typed answer, and it comes before those
+    /// directories are created: dropping this there, or an answer that cannot
+    /// be used, changes nothing and keeps no answer. No server, database or
+    /// saved configuration is written at any point, so a failed resolution can
+    /// be rerun. It asks again for whatever is still not supplied, and default
+    /// directories an earlier run created are reused.
+    ///
+    /// # Errors
+    /// Refuses unsafe local files, invalid or missing inputs, a saved key or
+    /// login that belongs to another tenant, a saved key with no saved
+    /// `[dev]` tenant, a remote selection without one, and an unreadable
+    /// gateway file.
+    async fn resolve(&self, root: &Path) -> Result<DevInputs, WyrdCliError> {
+        // Check local files before any server operation can issue a key.
+        let environment = Environment::Process;
+        let key = GlobalConfig::local_api_key(&environment).map_err(map_client_error)?;
+        let global = GlobalConfig::load().map_err(|_| dev_error("local config", "config.toml is invalid; correct it or use a separate WYRD_CONFIG_HOME; no server setup has run"))?;
+        let (saved_database, saved_platform) =
+            GlobalConfig::local_databases(&environment).map_err(map_client_error)?;
+        let saved = global.dev;
+        let (bind, grpc) = self.listeners(&saved)?;
+        let gateway = self.gateway_document()?;
         let saved_tenant = saved
             .tenant
             .as_deref()
@@ -639,49 +668,7 @@ impl InitArgs {
             && std::io::stdin().is_terminal();
         let database = secret_var("WYRD_DATABASE_URL").or(saved_database);
         let tenant = self.tenant.clone().or_else(|| saved_tenant.clone());
-        let (database, tenant) = match (database, tenant) {
-            (Some(database), Some(tenant)) => (database, tenant),
-            #[cfg(unix)]
-            (database, tenant) if interactive => {
-                let terminal = Terminal::open().map_err(|source| WyrdCliError::Io { source })?;
-                let database = match database {
-                    Some(database) => database,
-                    None => terminal
-                        .conceal("PostgreSQL URL for WYRD_DATABASE_URL (input hidden): ")
-                        .await
-                        .map_err(|source| WyrdCliError::Io { source })?,
-                };
-                let tenant = match tenant {
-                    Some(tenant) => tenant,
-                    None => terminal
-                        .ask("Tenant slug to provision: ")
-                        .await
-                        .map_err(|source| WyrdCliError::Io { source })?
-                        .trim()
-                        .parse()
-                        .map_err(|_| dev_error("input", "the tenant slug must be 3-64 lowercase letters, digits, '_' or '-', starting with a letter"))?,
-                };
-                (database, tenant)
-            }
-            (None, None) => {
-                return Err(dev_error(
-                    "input",
-                    "unresolved inputs: set WYRD_DATABASE_URL and pass --tenant, or run on a terminal to be asked; nothing has run",
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(dev_error(
-                    "input",
-                    "unresolved input: set WYRD_DATABASE_URL to an externally managed PostgreSQL database, or run on a terminal to be asked; nothing has run",
-                ));
-            }
-            (Some(_), None) => {
-                return Err(dev_error(
-                    "input",
-                    "unresolved input: pass --tenant, or run on a terminal to be asked; nothing has run",
-                ));
-            }
-        };
+        let (database, tenant) = deployment_identity(database, tenant, interactive).await?;
         if !url::Url::parse(database.expose_secret())
             .is_ok_and(|url| matches!(url.scheme(), "postgres" | "postgresql"))
         {
@@ -748,6 +735,60 @@ impl InitArgs {
             gateway,
             interactive,
         })
+    }
+}
+
+/// The database URL and tenant to set up, asking on the terminal for what is
+/// missing when `interactive`.
+///
+/// Each question is asked once. Dropping this at a question discards the
+/// answers already typed and turns terminal echo back on; nothing is stored,
+/// so a rerun asks every question again.
+///
+/// # Errors
+/// Returns terminal failures, an invalid typed tenant, and every input still
+/// missing on an unattended run, reported together.
+async fn deployment_identity(
+    database: Option<SecretString>,
+    tenant: Option<TenantSlug>,
+    interactive: bool,
+) -> Result<(SecretString, TenantSlug), WyrdCliError> {
+    match (database, tenant) {
+        (Some(database), Some(tenant)) => Ok((database, tenant)),
+        #[cfg(unix)]
+        (database, tenant) if interactive => {
+            let terminal = Terminal::open().map_err(|source| WyrdCliError::Io { source })?;
+            let database = match database {
+                Some(database) => database,
+                None => terminal
+                    .conceal("PostgreSQL URL for WYRD_DATABASE_URL (input hidden): ")
+                    .await
+                    .map_err(|source| WyrdCliError::Io { source })?,
+            };
+            let tenant = match tenant {
+                Some(tenant) => tenant,
+                None => terminal
+                    .ask("Tenant slug to provision: ")
+                    .await
+                    .map_err(|source| WyrdCliError::Io { source })?
+                    .trim()
+                    .parse()
+                    .map_err(|_| dev_error("input", "the tenant slug must be 3-64 lowercase letters, digits, '_' or '-', starting with a letter"))?,
+            };
+            Ok((database, tenant))
+        }
+        (None, None) => Err(dev_error(
+            "input",
+            "unresolved inputs: set WYRD_DATABASE_URL and pass --tenant, or run on a terminal to be asked; nothing has run",
+        )),
+        (None, Some(_)) => Err(dev_error(
+            "input",
+            "unresolved input: set WYRD_DATABASE_URL to an externally managed PostgreSQL database, or run on a terminal to be asked; nothing has run",
+        )),
+        (Some(_), None) => Err(dev_error(
+            "input",
+            "unresolved input: pass --tenant, or run on a terminal to be asked; nothing has run",
+        )),
     }
 }
 
@@ -1579,35 +1620,6 @@ fn loopback(
         .ok_or_else(|| dev_error("input", refusal))
 }
 
-/// Builds a deployment's authentication naming its credential.
-type ProviderAuth = fn(&str) -> serde_json::Value;
-
-/// Known provider keys the gateway offer detects: provider (also its
-/// adapter and default deployment name), variables in precedence order, and
-/// the deployment authentication naming its credential.
-const PROVIDERS: [(&str, &[&str], ProviderAuth); 4] = [
-    (
-        "openai",
-        &["OPENAI_API_KEY"],
-        |credential| serde_json::json!({"bearer": {"credential": credential}}),
-    ),
-    (
-        "anthropic",
-        &["ANTHROPIC_API_KEY"],
-        |credential| serde_json::json!({"api_key_header": {"header": "x-api-key", "credential": credential}}),
-    ),
-    (
-        "gemini",
-        &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
-        |credential| serde_json::json!({"api_key_header": {"header": "x-goog-api-key", "credential": credential}}),
-    ),
-    (
-        "jev",
-        &["TYPESAFE_API_KEY"],
-        |credential| serde_json::json!({"bearer": {"credential": credential}}),
-    ),
-];
-
 impl DevInputs {
     /// Apply the explicitly requested gateway document, or on a fresh
     /// interactive setup the approved offer, through the same atomic owner as
@@ -1688,24 +1700,31 @@ async fn stored_deployments(
 #[cfg(unix)]
 async fn offer_gateway() -> Result<Option<ProviderDeploymentsApply>, WyrdCliError> {
     let io = |source| WyrdCliError::Io { source };
-    let detected: Vec<(&str, &str, ProviderAuth)> = PROVIDERS
+    let unusable = || {
+        dev_error(
+            "gateway",
+            "the selected provider keys did not form a valid gateway document; rerun or pass --skip-gateway",
+        )
+    };
+    let detected: Vec<(&BuiltIn, &str)> = BUILT_INS
         .iter()
-        .filter_map(|(provider, variables, auth)| {
-            variables
+        .filter_map(|built_in| {
+            built_in
+                .variables
                 .iter()
                 .find(|variable| secret_var(variable).is_some())
-                .map(|variable| (*provider, *variable, *auth))
+                .map(|variable| (built_in, *variable))
         })
         .collect();
     if detected.is_empty() {
         println!(
-            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY) are set; gateway setup skipped."
+            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY, DEEPSEEK_API_KEY) are set; gateway setup skipped."
         );
         return Ok(None);
     }
     let terminal = Terminal::open().map_err(io)?;
     println!("Detected provider keys:");
-    for (index, (provider, variable, _)) in detected.iter().enumerate() {
+    for (index, (BuiltIn { name: provider, .. }, variable)) in detected.iter().enumerate() {
         println!(
             "  {}) {provider} from {variable} as deployment {provider}",
             index + 1
@@ -1726,7 +1745,8 @@ async fn offer_gateway() -> Result<Option<ProviderDeploymentsApply>, WyrdCliErro
         return Ok(None);
     }
     let (mut credentials, mut deployments) = (Vec::new(), Vec::new());
-    for (provider, variable, auth) in chosen {
+    for (built_in, variable) in chosen {
+        let provider = built_in.name;
         let name = terminal
             .ask(&format!("Deployment name for {provider} [{provider}]: "))
             .await
@@ -1734,17 +1754,22 @@ async fn offer_gateway() -> Result<Option<ProviderDeploymentsApply>, WyrdCliErro
         let name = Some(name.trim())
             .filter(|name| !name.is_empty())
             .unwrap_or(provider);
-        let credential = format!("{provider}-key");
-        credentials.push(serde_json::json!({"name": credential, "provider": provider, "source": {"local_env": variable}}));
-        deployments.push(
-            serde_json::json!({"name": name, "adapter": provider, "auth": auth(&credential)}),
-        );
+        let name = ProviderDeploymentName::new(name)
+            .map_err(|_| dev_error("gateway", "a deployment name is invalid; use 3-64 lowercase letters, digits, '_' or '-', starting with a letter"))?;
+        let credential =
+            ProviderCredentialName::new(format!("{provider}-key")).map_err(|_| unusable())?;
+        let (credential, deployment) = built_in
+            .author(name, None, credential, variable.to_owned())
+            .map_err(|_| unusable())?;
+        credentials.push(credential);
+        deployments.push(deployment);
     }
-    let document = serde_json::json!({"credentials": credentials, "deployments": deployments});
-    let apply = serde_json::from_value::<AuthoringApply>(document)
-        .map_err(|_| dev_error("gateway", "a deployment name is invalid; use 3-64 lowercase letters, digits, '_' or '-', starting with a letter"))?
-        .resolve(&Environment::Process)
-        .map_err(|_| dev_error("gateway", "the selected provider keys did not form a valid gateway document; rerun or pass --skip-gateway"))?;
+    let apply = AuthoringApply {
+        credentials,
+        deployments,
+    }
+    .resolve(&Environment::Process)
+    .map_err(|_| unusable())?;
     let names: Vec<String> = apply
         .deployments
         .iter()

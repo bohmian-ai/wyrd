@@ -1099,6 +1099,56 @@ mod tests {
         );
     }
 
+    /// `DeepSeek` is priced by its own catalog entries, cached input at its own
+    /// rate and counted once; a tenant's endpoint of that name inherits none,
+    /// and an entry priced by time of day stays unpriced.
+    ///
+    /// # Panics
+    /// Panics when a price applies elsewhere or a cost differs.
+    #[test]
+    fn deepseek_is_priced_from_its_own_entries_only() {
+        let now = "2026-11-25T02:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("time");
+        let prices = json!({"input_mtok": 0.15, "cache_read_mtok": 0.003, "output_mtok": 0.6});
+        let peak = json!({"input_mtok": 0.3, "cache_read_mtok": 0.006, "output_mtok": 1.2});
+        let parsed = |prices: serde_json::Value| {
+            let document = json!([
+                {"id": "openai", "models": [{"id": "x", "match": {"equals": "x"}, "prices": {"input_mtok": 1}}]},
+                {"id": "deepseek", "models": [
+                    {"id": "deepseek-flash", "match": {"equals": "deepseek-flash"}, "prices": prices},
+                ]},
+            ]);
+            PriceCatalog::parse(document.to_string().as_bytes(), "abc", now).expect("catalog")
+        };
+        let plain = parsed(prices.clone());
+        let builtin = served(json!("deepseek"));
+        let cost = plain
+            .price(&builtin, "deepseek-flash", now)
+            .expect("priced")
+            .cost(&usage(&[
+                ("input_tokens", "tokens", "1000000"),
+                ("output_tokens", "tokens", "1000000"),
+                ("cache_read_input_tokens", "tokens", "400000"),
+                ("reasoning_output_tokens", "tokens", "900000"),
+            ]))
+            .expect("cost");
+        // 600k at 0.15, 400k at 0.003 and 1M output at 0.6, all per million.
+        assert_eq!(cost.to_decimal().as_str(), "0.6912");
+        assert_eq!(plain.price(&builtin, "deepseek-flash-2", now), None);
+        let compatible = json!({"openai_compatible": {"base_url": "https://api.deepseek.com"}});
+        assert_eq!(
+            plain.price(&served(compatible), "deepseek-flash", now),
+            None
+        );
+
+        let scheduled = parsed(json!([
+            {"prices": prices},
+            {"constraint": {"start_time": "01:00:00Z", "end_time": "04:00:00Z"}, "prices": peak},
+        ]));
+        assert_eq!(scheduled.price(&builtin, "deepseek-flash", now), None);
+    }
+
     /// A tenant price wins over the catalog, which prices the models the tenant
     /// does not; a document without usable entries is no catalog.
     #[test]

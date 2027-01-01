@@ -23,7 +23,7 @@ use crate::request::RequestJson;
 
 /// Members that make a call continue a conversation, or use a prompt, one
 /// provider account holds.
-const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
+pub(crate) const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 
 /// Request members a response object repeats, each with the value it reports
 /// when the caller gave none.

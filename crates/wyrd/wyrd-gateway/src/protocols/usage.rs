@@ -536,6 +536,79 @@ mod tests {
         }
     }
 
+    /// `DeepSeek`'s top-level prompt cache counts are one more report of the same
+    /// prompt: the cached count is recorded from either place, and counts that
+    /// are malformed or disagree with each other or the prompt leave usage
+    /// unknown. The recorded provider usage holds each cache count exactly as
+    /// reported, so it never adds a zero that contradicts the accounted one.
+    #[test]
+    fn prompt_cache_counts_must_agree() {
+        let nested = |tokens: u64| json!({"prompt_tokens_details": {"cached_tokens": tokens}});
+        let hit = |value: Value| json!({"prompt_cache_hit_tokens": value});
+        let miss = |value: Value| json!({"prompt_cache_miss_tokens": value});
+        let all = |parts: &[Value]| {
+            let mut usage =
+                json!({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12});
+            let object = usage.as_object_mut().expect("object");
+            for part in parts {
+                object.extend(part.as_object().expect("object").clone());
+            }
+            usage
+        };
+        for (parts, cached) in [
+            (vec![hit(json!(4)), miss(json!(6)), nested(4)], 4),
+            (vec![hit(json!(4)), miss(json!(6))], 4),
+            (vec![hit(json!(10))], 10),
+            (vec![hit(json!(4)), json!({"prompt_tokens_details": {}})], 4),
+            (vec![nested(4), miss(json!(6))], 4),
+            (vec![hit(json!(0)), miss(json!(10)), nested(0)], 0),
+            // How much was cached is unreported, so none is claimed.
+            (vec![miss(json!(6))], 0),
+            (
+                vec![miss(json!(6)), json!({"prompt_tokens_details": {}})],
+                0,
+            ),
+        ] {
+            let usage = all(&parts);
+            let accounting = accounted(Wire::OpenAi.counts(&usage));
+            let subsets = [("cache_read_input_tokens", cached)];
+            let subsets = if cached > 0 { &subsets[..] } else { &[] };
+            let expected = tokens_with(10, 2, subsets);
+            assert_eq!(accounting.normalized, Some(expected), "{usage}");
+            let kept = accounting.provider_usage_json.expect("usage kept");
+            let kept: Value = serde_json::from_str(&kept).expect("JSON");
+            for count in [
+                "/prompt_cache_hit_tokens",
+                "/prompt_cache_miss_tokens",
+                "/prompt_tokens_details/cached_tokens",
+            ] {
+                assert_eq!(
+                    kept.pointer(count),
+                    usage.pointer(count),
+                    "{count}: {usage}"
+                );
+            }
+        }
+        let mut refused = vec![
+            vec![hit(json!(4)), miss(json!(5))],
+            vec![hit(json!(4)), miss(json!(7))],
+            vec![hit(json!(u64::MAX)), miss(json!(11))],
+            vec![hit(json!(11))],
+            vec![miss(json!(11))],
+            vec![hit(json!(4)), nested(3)],
+            vec![hit(json!(4)), nested(0)],
+            vec![nested(4), miss(json!(5))],
+        ];
+        for bad in [Value::Null, json!(-1), json!(4.5), json!("4"), json!([4])] {
+            refused.push(vec![hit(bad.clone())]);
+            refused.push(vec![miss(bad)]);
+        }
+        for parts in refused {
+            let usage = all(&parts);
+            assert_eq!(Wire::OpenAi.counts(&usage), None, "{usage}");
+        }
+    }
+
     /// Details of another operation's schema are unknown members: they neither
     /// supply nor override a count.
     #[test]

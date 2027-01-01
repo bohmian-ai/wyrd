@@ -5,15 +5,19 @@
 //! as JSON on stdout. `deployment put` also accepts a nonempty list of
 //! deployments, validated whole before it writes each one in order, and a
 //! composite `{credentials, deployments}` document applied in one server
-//! transaction, whose credentials may name local environment variables.
+//! transaction, whose credentials may name local environment variables. Named
+//! flags build that composite document for one built-in provider instead.
 //! Authorization, validation, audit, and persistence stay on the server;
 //! failures keep their originating stable problem.
+
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::builder::PossibleValuesParser;
 use clap::{Args, Subcommand};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -25,12 +29,13 @@ use wyrd_client::{Gateway, WyrdClient};
 use wyrd_spec::auth::SecretBearer;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
-    GatewayContractError, ProviderCredentialView, ProviderCredentialWrite,
-    ProviderCredentialWriteSource, ProviderDeployment, ProviderDeploymentsApplied,
-    ProviderDeploymentsApply,
+    DeploymentAccess, GatewayContractError, ProviderAdapter, ProviderAuth, ProviderAuthHeader,
+    ProviderCredentialView, ProviderCredentialWrite, ProviderCredentialWriteSource,
+    ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
-use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, ProviderId};
+use wyrd_spec::ids::{ModelId, ProviderCredentialName, ProviderDeploymentName, ProviderId};
 
+use crate::card::invalid_argument;
 use crate::error::{CliBoundaryError, WyrdCliError};
 
 /// Tenant gateway administration against one Wyrd server.
@@ -92,7 +97,11 @@ pub enum DeploymentVerb {
     /// deployment of a nonempty JSON list in order, or apply a
     /// `{credentials, deployments}` document in one transaction; its
     /// credentials may use `{"local_env": "VARIABLE"}` sources.
-    Put(DocumentArg),
+    ///
+    /// Without `--file`, configure one built-in provider from its key in a
+    /// local environment variable: `put NAME --adapter ADAPTER --model MODEL
+    /// --key-name CREDENTIAL --key-env VARIABLE`.
+    Put(DeploymentPutArgs),
     /// Read one deployment.
     Get(DeploymentNameArg),
     /// List deployments.
@@ -129,6 +138,142 @@ pub struct DocumentArg {
     pub file: PathBuf,
 }
 
+/// The deployments to put: a JSON document, or one built-in provider.
+#[derive(Debug, Args)]
+pub struct DeploymentPutArgs {
+    /// Path to the JSON request body, or `-` to read it from standard input.
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "name",
+        conflicts_with = "BuiltInArgs"
+    )]
+    pub file: Option<PathBuf>,
+    /// The built-in provider to configure instead of a document.
+    #[command(flatten)]
+    pub built_in: Option<BuiltInArgs>,
+}
+
+/// One built-in provider deployment and the local key it authenticates with.
+///
+/// Everything else follows from the adapter: its endpoint, how the key is
+/// sent, and the credential identity. The key itself is never an argument.
+#[derive(Debug, Args)]
+pub struct BuiltInArgs {
+    /// Tenant-scoped deployment name, the first segment of every model address.
+    #[arg(value_parser = |raw: &str| ProviderDeploymentName::new(raw))]
+    pub name: ProviderDeploymentName,
+    /// Built-in provider serving the deployment.
+    #[arg(long, value_parser = PossibleValuesParser::new(BUILT_INS.iter().map(|built_in| built_in.name)))]
+    pub adapter: String,
+    /// Exact provider model callers may address; repeat for more.
+    #[arg(long = "model", value_name = "MODEL", required = true, value_parser = |raw: &str| ModelId::new(raw))]
+    pub models: Vec<ModelId>,
+    /// Name of the credential to create, or to rotate when it exists.
+    #[arg(long, value_name = "CREDENTIAL", value_parser = |raw: &str| ProviderCredentialName::new(raw))]
+    pub key_name: ProviderCredentialName,
+    /// Name of the local environment variable holding the provider key.
+    #[arg(long, value_name = "VARIABLE")]
+    pub key_env: String,
+}
+
+/// A built-in provider this CLI can configure from one API key.
+#[derive(Debug)]
+pub(crate) struct BuiltIn {
+    /// Adapter name, also the default deployment name.
+    pub(crate) name: &'static str,
+    /// Adapter of the deployment.
+    adapter: ProviderAdapter,
+    /// Variables the provider's key is conventionally exported as, in
+    /// precedence order.
+    pub(crate) variables: &'static [&'static str],
+    /// Header carrying the key, or `None` for bearer authentication.
+    header: Option<&'static str>,
+}
+
+/// Every built-in provider one API key configures. Vertex also needs a project
+/// and location, so only a document configures it.
+pub(crate) const BUILT_INS: [BuiltIn; 5] = [
+    BuiltIn {
+        name: "openai",
+        adapter: ProviderAdapter::OpenAi,
+        variables: &["OPENAI_API_KEY"],
+        header: None,
+    },
+    BuiltIn {
+        name: "anthropic",
+        adapter: ProviderAdapter::Anthropic,
+        variables: &["ANTHROPIC_API_KEY"],
+        header: Some("x-api-key"),
+    },
+    BuiltIn {
+        name: "gemini",
+        adapter: ProviderAdapter::Gemini,
+        variables: &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+        header: Some("x-goog-api-key"),
+    },
+    BuiltIn {
+        name: "jev",
+        adapter: ProviderAdapter::Jev,
+        variables: &["TYPESAFE_API_KEY"],
+        header: None,
+    },
+    BuiltIn {
+        name: "deepseek",
+        adapter: ProviderAdapter::DeepSeek,
+        variables: &["DEEPSEEK_API_KEY"],
+        header: None,
+    },
+];
+
+impl BuiltIn {
+    /// The credential and deployment that serve this provider as `name`, with
+    /// the key read later from the local environment `variable`.
+    ///
+    /// The deployment is open to every caller whose grant covers it and limited
+    /// to `models` when given; neither creates a grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayContractError`] when the provider's reserved identity
+    /// or header is not a valid contract value.
+    pub(crate) fn author(
+        &self,
+        name: ProviderDeploymentName,
+        models: Option<Vec<ModelId>>,
+        credential: ProviderCredentialName,
+        variable: String,
+    ) -> Result<(AuthoringCredential, ProviderDeployment), GatewayContractError> {
+        let provider = self.adapter.builtin_provider().unwrap_or(self.name);
+        let provider = ProviderId::new(provider)
+            .map_err(|_| GatewayContractError::new("provider", "is not a provider identity"))?;
+        let auth = match self.header {
+            None => ProviderAuth::Bearer {
+                credential: credential.clone(),
+            },
+            Some(header) => ProviderAuth::ApiKeyHeader {
+                header: ProviderAuthHeader::new(header)?,
+                credential: credential.clone(),
+            },
+        };
+        Ok((
+            AuthoringCredential {
+                name: credential,
+                provider,
+                source: AuthoringSource::LocalEnv(variable),
+            },
+            ProviderDeployment {
+                name,
+                adapter: self.adapter.clone(),
+                auth,
+                models,
+                capabilities: None,
+                access: DeploymentAccess::default(),
+            },
+        ))
+    }
+}
+
 /// A provider credential name.
 #[derive(Debug, Args)]
 pub struct CredentialNameArg {
@@ -160,38 +305,9 @@ impl GatewayCommand {
         let client = crate::client::from_global(self.server.as_deref())?;
         let gateway = Gateway::connect_with(&client).await?;
         match self.resource {
-            // Credential mutation runs on the handle no SDK re-exports: a
-            // submission can carry a key value, and a name-only revoke or
-            // delete cannot be told apart from one aimed at a managed secret.
-            // The mutating verbs render the in-process command functions.
-            GatewayResource::Credential(verb) => match verb {
-                CredentialVerb::Put(arg) => {
-                    print(&put_credential_with(client, &read_document(&arg.file)?).await?)
-                }
-                CredentialVerb::Get(arg) => print(&gateway.credential(&arg.name).await?),
-                CredentialVerb::List => print(&gateway.credentials().await?),
-                CredentialVerb::Revoke(arg) => {
-                    print(&revoke_credential_with(client, &arg.name).await?)
-                }
-                CredentialVerb::RenewEncryption(arg) => print(
-                    &CredentialWriter::new(client)
-                        .renew_credential_encryption(&arg.name)
-                        .await?,
-                ),
-                CredentialVerb::Delete(arg) => Ok(delete_credential_with(client, &arg.name).await?),
-            },
+            GatewayResource::Credential(verb) => verb.run(&gateway, client).await,
             GatewayResource::Deployment(verb) => match verb {
-                DeploymentVerb::Put(arg) => match DeploymentFile::read(&arg.file)? {
-                    DeploymentFile::One(deployment) => {
-                        print(&gateway.put_deployment(&deployment).await?)
-                    }
-                    DeploymentFile::Many(deployments) => {
-                        put_deployments(&gateway, &deployments).await
-                    }
-                    DeploymentFile::Apply(apply) => {
-                        print(&apply_deployments_with(client, &apply).await?)
-                    }
-                },
+                DeploymentVerb::Put(args) => args.put(&gateway, client).await,
                 DeploymentVerb::Get(arg) => print(&gateway.deployment(&arg.name).await?),
                 DeploymentVerb::List => print(&gateway.deployments().await?),
                 DeploymentVerb::Delete(arg) => Ok(gateway.delete_deployment(&arg.name).await?),
@@ -225,6 +341,156 @@ impl GatewayCommand {
             GatewayResource::Status => print(&gateway.status().await?),
         }?;
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+impl CredentialVerb {
+    /// Runs the verb and prints its redacted answer; a delete prints nothing.
+    ///
+    /// Mutation runs on the handle no SDK re-exports: a submission can carry a
+    /// key value, and a name-only revoke or delete cannot be told apart from
+    /// one aimed at a managed secret. The mutating verbs render the in-process
+    /// command functions.
+    ///
+    /// Each verb is one request. Dropping this after the request was sent, or
+    /// losing its answer, leaves a change that may have committed; read the
+    /// credential back to learn which. Nothing is retried here, and repeating a
+    /// verb converges: a put stores the submitted source again, a repeated
+    /// revoke answers the same revocation, and deleting an absent name succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local file or parse error before anything is sent, or the
+    /// server's stable problem. An output error comes after the server
+    /// answered, so the change it could not print is committed.
+    async fn run(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
+        match self {
+            CredentialVerb::Put(arg) => {
+                print(&put_credential_with(client, &read_document(&arg.file)?).await?)
+            }
+            CredentialVerb::Get(arg) => print(&gateway.credential(&arg.name).await?),
+            CredentialVerb::List => print(&gateway.credentials().await?),
+            CredentialVerb::Revoke(arg) => print(&revoke_credential_with(client, &arg.name).await?),
+            CredentialVerb::RenewEncryption(arg) => print(
+                &CredentialWriter::new(client)
+                    .renew_credential_encryption(&arg.name)
+                    .await?,
+            ),
+            CredentialVerb::Delete(arg) => Ok(delete_credential_with(client, &arg.name).await?),
+        }
+    }
+}
+
+impl DeploymentPutArgs {
+    /// Puts the named document, or the built-in provider the flags describe,
+    /// and prints the server's redacted answer.
+    ///
+    /// One deployment or a composite document is one request the server
+    /// applies whole or not at all. A list is written one deployment at a time,
+    /// so a failure, or dropping this, keeps those already written. Dropping
+    /// this with a request in flight leaves that request's outcome unknown.
+    /// Nothing is retried here; repeating the same put replaces each named
+    /// resource with the same content.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local file, document or environment error before anything is
+    /// sent, or the server's stable problem. An output error comes after the
+    /// server answered, so the change it could not print is committed.
+    async fn put(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
+        let apply = match (self.built_in, self.file) {
+            (Some(built_in), _) => return built_in.put(gateway, client).await,
+            (None, file) => match DeploymentFile::read(&file.unwrap_or_else(|| "-".into()))? {
+                DeploymentFile::One(deployment) => {
+                    return print(&gateway.put_deployment(&deployment).await?);
+                }
+                DeploymentFile::Many(deployments) => {
+                    return put_deployments(gateway, &deployments).await;
+                }
+                DeploymentFile::Apply(apply) => apply,
+            },
+        };
+        print(&apply_deployments_with(client, &apply).await?)
+    }
+}
+
+impl BuiltInArgs {
+    /// Creates the built-in deployment and its credential together, or rotates
+    /// the key of one already stored exactly as the flags describe, and prints
+    /// the server's redacted answer.
+    ///
+    /// Rotation writes only the credential, so it never rewrites access or
+    /// capabilities an administrator set, however recently. A stored
+    /// deployment that differs is refused rather than replaced. Creation is an
+    /// upsert, so of two administrators first creating one name at once, the
+    /// last committed wins.
+    ///
+    /// Either way there is one write: creation commits the credential and the
+    /// deployment together, and rotation commits the credential alone. Dropping
+    /// this before that write is sent changes nothing; dropping it later leaves
+    /// the outcome unknown. Nothing is retried here. Repeating the command is
+    /// safe: once the deployment exists it stores the same key again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WyrdCliError::InvalidArgument`] for an unusable variable, a
+    /// taken name or an invalid document before anything is written, or the
+    /// server's stable problem. An output error comes after the server
+    /// answered, so the key or deployment it could not print is committed.
+    async fn put(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
+        let apply = self.resolve()?;
+        let stored = gateway.deployments().await?;
+        let Some(stored) = stored.iter().find(|stored| stored.name == self.name) else {
+            return print(&apply_deployments_with(client, &apply).await?);
+        };
+        for deployment in &apply.deployments {
+            if (&stored.adapter, &stored.auth, &stored.models)
+                != (&deployment.adapter, &deployment.auth, &deployment.models)
+            {
+                return Err(invalid_argument(
+                    "NAME",
+                    self.name.as_str(),
+                    "a new name, or a deployment with this adapter, credential and models; \
+                         use --file to change one",
+                )
+                .into());
+            }
+        }
+        for credential in &apply.credentials {
+            print(&put_credential_with(client.clone(), credential).await?)?;
+        }
+        Ok(())
+    }
+
+    /// The composite document these flags stand for, its key read from the
+    /// local environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WyrdCliError::InvalidArgument`] for an unusable variable or an
+    /// invalid document.
+    fn resolve(&self) -> Result<ProviderDeploymentsApply, WyrdCliError> {
+        let invalid = |error: GatewayContractError| {
+            invalid_argument("NAME", self.name.as_str(), &error.to_string())
+        };
+        let built_in = BUILT_INS
+            .iter()
+            .find(|built_in| built_in.name == self.adapter)
+            .ok_or_else(|| invalid_argument("--adapter", &self.adapter, "a built-in provider"))?;
+        let (credential, deployment) = built_in
+            .author(
+                self.name.clone(),
+                Some(self.models.clone()),
+                self.key_name.clone(),
+                self.key_env.clone(),
+            )
+            .map_err(invalid)?;
+        AuthoringApply {
+            credentials: vec![credential],
+            deployments: vec![deployment],
+        }
+        .resolve(&Environment::Process)
+        .map_err(invalid)
     }
 }
 
@@ -696,6 +962,38 @@ mod tests {
             GatewayResource::Credential(CredentialVerb::Revoke(_))
         ));
         assert!(TestCli::try_parse_from(["wyrd", "credential", "get", "Bad Name"]).is_err());
+    }
+
+    /// A put takes a document or the whole built-in form, never both, neither or
+    /// a part, and offers no argument for a key value or an address.
+    ///
+    /// # Panics
+    /// Panics when a form parses or is refused otherwise.
+    #[test]
+    fn deployment_put_takes_a_document_or_one_built_in() {
+        let built_in = "deepseek --adapter deepseek --model deepseek-flash \
+            --key-name deepseek-key --key-env DEEPSEEK_API_KEY";
+        for (args, accepted) in [
+            ("--file a.json".to_owned(), true),
+            (built_in.to_owned(), true),
+            (format!("{built_in} --model deepseek-v4-pro"), true),
+            (String::new(), false),
+            (format!("{built_in} --file a.json"), false),
+            ("deepseek --file a.json".to_owned(), false),
+            ("deepseek --adapter deepseek".to_owned(), false),
+            (built_in.replace("--model deepseek-flash", ""), false),
+            (
+                built_in.replace("--adapter deepseek", "--adapter grok"),
+                false,
+            ),
+            (format!("{built_in} --api-key sk-value"), false),
+            (format!("{built_in} --base-url https://x.example"), false),
+        ] {
+            let words = ["wyrd", "deployment", "put"]
+                .into_iter()
+                .chain(args.split_whitespace());
+            assert_eq!(TestCli::try_parse_from(words).is_ok(), accepted, "{args}");
+        }
     }
 
     /// Capture policy has no delete verb; other policies do; status only

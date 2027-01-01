@@ -308,7 +308,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the request cannot be sent.
-    async fn try_put_as(&self, admin: &str, route: &str, body: Value) -> Response {
+    pub async fn try_put_as(&self, admin: &str, route: &str, body: Value) -> Response {
         let tenant = crate::human_login::token_tenant(&self.http, &self.base, admin).await;
         self.http
             .put(format!(

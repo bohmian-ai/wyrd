@@ -12,8 +12,7 @@ use wiremock::{Mock, ResponseTemplate};
 use crate::harness::{Journey, PROVIDER_KEY, chat};
 
 /// Each adapter with the exact model a later release serves on it.
-const ADAPTERS: [(&str, &str); 4] = [
-    ("deepseek", "deepseek-flash"),
+const ADAPTERS: [(&str, &str); 3] = [
     ("grok", "grok-4.7"),
     ("mistral", "mistral-large-4-0"),
     ("meta", "muse-spark-1.3"),
@@ -27,7 +26,7 @@ const ADAPTERS: [(&str, &str); 4] = [
 ///
 /// # Panics
 /// Panics when the request cannot be sent or read.
-async fn administer(
+pub(crate) async fn administer(
     journey: &Journey,
     method: Method,
     route: &str,
@@ -51,7 +50,7 @@ async fn administer(
 ///
 /// # Panics
 /// Panics when the read is refused or discloses a provider key.
-async fn read(journey: &Journey, route: &str) -> Value {
+pub(crate) async fn read(journey: &Journey, route: &str) -> Value {
     let (status, text) = administer(journey, Method::GET, route, None).await;
     assert_eq!(status, StatusCode::OK, "{route}: {text}");
     assert!(!text.contains("sk-"), "{route} is redacted: {text}");
@@ -62,7 +61,7 @@ async fn read(journey: &Journey, route: &str) -> Value {
 ///
 /// # Panics
 /// Panics when a list is refused.
-async fn stored(journey: &Journey) -> [Value; 2] {
+pub(crate) async fn stored(journey: &Journey) -> [Value; 2] {
     [
         read(journey, "provider-credentials").await,
         read(journey, "provider-deployments").await,
@@ -85,26 +84,26 @@ async fn offered(journey: &Journey, route: &str, header: &str, bearer: &str) -> 
     answer.json().await.expect("listing is JSON")
 }
 
-/// Both listings as the administrator, who may invoke every open deployment:
-/// the native model list and capability discovery with its prices and payers.
+/// Both listings as the holder of `bearer` is offered them: the native model
+/// list and capability discovery with its prices and payers.
 ///
 /// # Panics
 /// Panics when a listing is refused.
-async fn listings(journey: &Journey) -> [Value; 2] {
+pub(crate) async fn listings(journey: &Journey, bearer: &str) -> [Value; 2] {
     [
-        offered(journey, "/v1/models", "authorization", &journey.admin).await,
+        offered(journey, "/v1/models", "authorization", bearer).await,
         offered(
             journey,
             "/v1/gateway/capabilities",
             "x-wyrd-access-token",
-            &journey.admin,
+            bearer,
         )
         .await,
     ]
 }
 
 /// Calls `model` as `bearer` and returns the answer's status.
-async fn call(journey: &Journey, bearer: &str, model: &str) -> StatusCode {
+pub(crate) async fn call(journey: &Journey, bearer: &str, model: &str) -> StatusCode {
     let headers = [("authorization", format!("Bearer {bearer}"))];
     journey
         .post("/v1/chat/completions", &headers, &chat(model))
@@ -171,7 +170,7 @@ async fn store_new_identities(journey: &Journey) {
 ///
 /// # Panics
 /// Panics when a write is refused.
-async fn configure(journey: &Journey) {
+pub(crate) async fn configure(journey: &Journey) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -221,7 +220,11 @@ async fn configure(journey: &Journey) {
 /// Panics when an offer changes, an existing call fails, or a new model is
 /// offered or reaches the supplier.
 async fn assert_unaffected(journey: &Journey, before: &[Value; 2]) {
-    assert_eq!(&listings(journey).await, before, "offers are unchanged");
+    assert_eq!(
+        &listings(journey, &journey.admin).await,
+        before,
+        "offers are unchanged"
+    );
     let earlier = journey.upstream_calls().await.len();
     for model in ["openai/gpt-4o", "acme-first/deepseek-flash"] {
         let status = call(journey, &journey.caller, model).await;
@@ -261,10 +264,10 @@ async fn assert_read_back(journey: &Journey) {
         assert_eq!(deployment["models"], json!([model]));
     }
     let [credentials, deployments] = stored(journey).await;
-    assert_eq!(credentials.as_array().map(Vec::len), Some(6));
-    assert_eq!(deployments.as_array().map(Vec::len), Some(6));
+    assert_eq!(credentials.as_array().map(Vec::len), Some(5));
+    assert_eq!(deployments.as_array().map(Vec::len), Some(5));
     let view = read(journey, "views/deployments").await;
-    assert_eq!(view["deployments"].as_array().map(Vec::len), Some(6));
+    assert_eq!(view["deployments"].as_array().map(Vec::len), Some(5));
     let pricing = read(journey, "views/pricing").await;
     for model in pricing["models"].as_array().expect("models") {
         let price = &model["analytics"]["rates"][0]["price"];
@@ -382,7 +385,7 @@ async fn new_identities_load_beside_a_working_tenant_and_accept_no_write() {
     configure(&journey).await;
     // Its five writes, so that none is later mistaken for the new rows.
     journey.settled(5).await;
-    let before = listings(&journey).await;
+    let before = listings(&journey, &journey.admin).await;
     assert_eq!(before[1]["items"].as_array().map(Vec::len), Some(2));
 
     let heard = journey.invalidations();

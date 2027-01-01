@@ -425,6 +425,7 @@ mod tests {
                     json!({"vertex": {"project": "acme", "location": "us-central1"}}),
                 ),
                 native("judge", json!("jev")),
+                native("deepseek", json!("deepseek")),
             ],
             json!({"rules": [{"scope": "global", "candidates": [model("claude/m")]}]}),
         );
@@ -443,6 +444,8 @@ mod tests {
             ("vertex", "vertex", false),
             ("anthropic", "openai", false),
             ("jev", "openai", false),
+            ("openai", "deepseek", false),
+            ("deepseek", "deepseek", false),
         ] {
             let plan = chat(&snap, &format!("{deployment}/m"));
             let outcome = plan.require_compatible_initial(&provider(prompt));

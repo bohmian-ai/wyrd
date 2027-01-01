@@ -1,5 +1,7 @@
 //! OpenAI Chat, Responses, Embeddings, Images, Audio, Files, and Batches client.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::{self, Debug, Formatter};
 use std::io::{Cursor, SeekFrom};
 use std::sync::Arc;
@@ -9,6 +11,7 @@ use rand::Rng;
 use rand::distr::Alphanumeric;
 use reqwest::Method;
 use reqwest::header::HeaderValue;
+use serde::{Serialize as _, Serializer as _};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use skald_spec::{
@@ -299,8 +302,23 @@ impl RequestBody<'_> {
     ///
     /// Returns the serialization error of a member serde cannot write.
     pub fn to_json(self) -> serde_json::Result<Vec<u8>> {
+        self.to_json_without(None)
+    }
+
+    /// Serializes the body as [`Self::to_json`] does, leaving out the
+    /// top-level member of an object named `withheld`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialization error of a member serde cannot write.
+    pub fn to_json_without(self, withheld: Option<&str>) -> serde_json::Result<Vec<u8>> {
         let mut json = Vec::with_capacity(self.len_hint());
-        serde_json::to_writer(&mut json, &self)?;
+        let mut serializer = serde_json::Serializer::new(&mut json);
+        match self {
+            Self::Json(value) => value.serialize(&mut serializer)?,
+            Self::Object { members, model } => serializer
+                .collect_map(entries(members, model).filter(|(name, _)| Some(*name) != withheld))?,
+        }
         Ok(json)
     }
 
@@ -1366,17 +1384,9 @@ mod openai_batch {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Every lifecycle route uses its method and path: an upload is multipart
-    /// with its text fields and file, creation is JSON, and reads, content,
-    /// cancellation, and deletion send no body; answers return unchanged. An
-    /// id that could change the path is rejected before sending.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a request or answer differs from the expected exchange.
-    #[tokio::test]
-    async fn batch_routes_use_their_methods_and_bodies() {
-        let server = MockServer::start().await;
+    /// Mounts one answer for every Files and Batches route, each requiring the
+    /// client's own credential and creation requiring its JSON body.
+    async fn mount_batch_routes(server: &MockServer) {
         for (verb, route, answer) in [
             ("POST", "/files", r#"{"id":"file-up"}"#),
             ("GET", "/files/file-out/content", "{\"custom_id\":\"a\"}\n"),
@@ -1392,7 +1402,7 @@ mod openai_batch {
                 .and(path(route))
                 .and(header("authorization", "Bearer sk-test"))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(answer, "application/json"))
-                .mount(&server)
+                .mount(server)
                 .await;
         }
         Mock::given(method("POST"))
@@ -1403,8 +1413,22 @@ mod openai_batch {
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(r#"{"id":"batch_1"}"#, "application/json"),
             )
-            .mount(&server)
+            .mount(server)
             .await;
+    }
+
+    /// Every lifecycle route uses its method and path: an upload is multipart
+    /// with its text fields and file, creation is JSON, and reads, content,
+    /// cancellation, and deletion send no body; answers return unchanged. An
+    /// id that could change the path is rejected before sending.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a request or answer differs from the expected exchange.
+    #[tokio::test]
+    async fn batch_routes_use_their_methods_and_bodies() {
+        let server = MockServer::start().await;
+        mount_batch_routes(&server).await;
         let client = common::openai_client(&server.uri());
         let file = UploadFile {
             field: "file".to_owned(),

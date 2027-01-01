@@ -117,7 +117,7 @@ pub(crate) fn native_json(prepared: &Prepared<'_>) -> Value {
     let Prepared::Native(body) = prepared else {
         panic!("native request expected, got {prepared:?}");
     };
-    serde_json::to_value(body).expect("native body serializes")
+    serde_json::from_slice(&body.to_json().expect("native body serializes")).expect("JSON")
 }
 
 /// Bearer authentication through credential `cred`.
@@ -143,7 +143,8 @@ pub(crate) fn dispatch(server: &MockServer) -> HttpProviderDispatch {
             anthropic: Some(base.clone()),
             gemini: Some(base.clone()),
             vertex: Some(base.clone()),
-            jev: Some(base),
+            jev: Some(base.clone()),
+            deepseek: Some(base),
         },
     )
     .expect("dispatch builds")
@@ -431,8 +432,8 @@ async fn request_preparation_avoids_duplicate_body_materialization() {
         let mut expected = object.clone();
         expected.insert("model".to_owned(), json!(native));
         assert_eq!(
-            serde_json::to_string(native_body).expect("serializes"),
-            serde_json::to_string(&expected).expect("serializes"),
+            native_body.to_json().expect("serializes"),
+            serde_json::to_vec(&expected).expect("serializes"),
             "only the model changes, in place"
         );
     }
@@ -441,10 +442,11 @@ async fn request_preparation_avoids_duplicate_body_materialization() {
     let applied = NativeBody {
         body: &modelless,
         model: Some("first-model"),
+        withheld: None,
     };
     assert_eq!(
-        serde_json::to_string(&applied).expect("serializes"),
-        r#"{"input":"hi","model":"first-model"}"#,
+        applied.to_json().expect("serializes"),
+        br#"{"input":"hi","model":"first-model"}"#,
         "an absent model follows the caller's members"
     );
 

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use skald_spec::wire::openai_chat::{
     OpenAiCompletionTokensDetails, OpenAiPromptTokensDetails, OpenAiUsage,
 };
@@ -288,6 +288,23 @@ impl TokenCounts {
             }),
         }
     }
+
+    /// The same counts as a translated response reports them. Responses always
+    /// details its totals, so a part the provider does not count is zero.
+    pub(crate) fn responses(&self) -> Value {
+        json!({
+            "input_tokens": self.input,
+            "input_tokens_details": {
+                "cached_tokens": self.subsets.cache_read.unwrap_or(0),
+                "cache_write_tokens": self.subsets.cache_write.unwrap_or(0),
+            },
+            "output_tokens": self.output,
+            "output_tokens_details": {
+                "reasoning_tokens": self.subsets.reasoning.unwrap_or(0),
+            },
+            "total_tokens": self.total,
+        })
+    }
 }
 
 /// Decodes `object` as the typed usage `T` and serializes that projection as
@@ -305,7 +322,6 @@ pub(crate) fn typed<T: DeserializeOwned + Serialize>(object: &Value) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     use crate::adapter::tests::{tokens, tokens_with};
 

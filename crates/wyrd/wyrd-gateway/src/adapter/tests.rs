@@ -158,7 +158,11 @@ pub(crate) async fn attempt(
     credential: Option<&str>,
     body: &Value,
 ) -> AttemptResult {
-    attempt_mode(dispatch, ingress, deployment, credential, body, false).await
+    let operation = GatewayOperation::ChatCompletions;
+    attempt_mode(
+        dispatch, operation, ingress, deployment, credential, body, false,
+    )
+    .await
 }
 
 /// An empty charge on an unbounded process memory ledger, for attempts whose
@@ -167,10 +171,11 @@ pub(crate) fn unbounded() -> ByteCharge {
     ByteLedger::new(u64::MAX).empty_charge()
 }
 
-/// Runs one chat attempt of `body` in `ingress` against `deployment`,
+/// Runs one `operation` attempt of `body` in `ingress` against `deployment`,
 /// streamed when `stream` is set.
 pub(crate) async fn attempt_mode(
     dispatch: &HttpProviderDispatch,
+    operation: GatewayOperation,
     ingress: IngressDialect,
     deployment: &PreparedDeployment,
     credential: Option<&str>,
@@ -183,7 +188,7 @@ pub(crate) async fn attempt_mode(
         .dispatch(ProviderAttempt {
             call_id: GatewayCallId::from_uuid(uuid::Uuid::from_u128(0xabc)),
             ordinal: NonZeroU32::MIN,
-            operation: GatewayOperation::ChatCompletions,
+            operation,
             ingress,
             deployment,
             model: model_of(deployment),
@@ -214,7 +219,12 @@ pub(crate) async fn streamed(
     credential: &str,
     body: &Value,
 ) -> (Vec<u8>, StreamEnd) {
-    let result = attempt_mode(dispatch, ingress, deployment, Some(credential), body, true).await;
+    let operation = GatewayOperation::ChatCompletions;
+    let credential = Some(credential);
+    let result = attempt_mode(
+        dispatch, operation, ingress, deployment, credential, body, true,
+    )
+    .await;
     let (bytes, aborted, end) = collect(result).await;
     assert!(!aborted, "stream ends terminated");
     (bytes, end)
@@ -1696,6 +1706,7 @@ async fn dropping_a_stream_aborts_the_upstream_request() {
             .expect("dispatch builds");
     let result = attempt_mode(
         &dispatch,
+        GatewayOperation::ChatCompletions,
         IngressDialect::OpenAi,
         &compatible,
         Some("sk"),
@@ -1817,7 +1828,7 @@ pub(crate) fn adapters() -> [(&'static str, PreparedDeployment); 5] {
         ),
         (
             "anthropic",
-            deployment("anthropic/m", json!("anthropic"), bearer()),
+            deployment("anthropic/claude-sonnet-4-6", json!("anthropic"), bearer()),
         ),
         ("gemini", deployment("gemini/m", json!("gemini"), bearer())),
         (
@@ -1844,9 +1855,11 @@ fn representative(operation: GatewayOperation, stream: bool) -> (Value, Option<M
             json!({"model": "m", "max_completion_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}),
             None,
         ),
-        GatewayOperation::Responses | GatewayOperation::Embeddings => {
-            (json!({"model": "m", "input": "hi"}), None)
-        }
+        GatewayOperation::Responses => (
+            json!({"model": "m", "input": "hi", "max_output_tokens": 16, "store": false}),
+            None,
+        ),
+        GatewayOperation::Embeddings => (json!({"model": "m", "input": "hi"}), None),
         GatewayOperation::Images => (
             json!({"model": "m", "prompt": "a cat"}),
             media(OpenAiMediaRoute::ImageGenerations),

@@ -271,18 +271,23 @@ pub enum GatewayFeature {
     ParallelToolCalls,
     /// `parallel_tool_calls: false`.
     SequentialToolCalls,
-    /// Any JSON object: `response_format` of type `json_object`, or `text.format`
-    /// in Responses.
+    /// The supplier may keep the answer: `store: true`, or in Responses no
+    /// `store: false`.
+    StoredOutput,
+    /// `store: false`, with the whole conversation sent in every request.
+    StatelessReplay,
+    /// Any JSON object: `response_format`, or Responses `text.format`, of type
+    /// `json_object`.
     JsonObject,
-    /// Output under a JSON Schema: `response_format` of type `json_schema`, or
-    /// `text.format` in Responses. A request translated for another supplier is
-    /// refused, naming the keyword, when that supplier would not enforce its
-    /// schema as written. Closed objects with required scalar properties and
-    /// string enums are always accepted. Anthropic does not guarantee the
-    /// capitalization of enum values on `claude-sonnet-4-6`, so compare them
-    /// there without regard to case.
+    /// Output under a JSON Schema: `response_format`, or Responses
+    /// `text.format`, of type `json_schema`. A request translated for another
+    /// supplier is refused, naming the keyword, when that supplier would not
+    /// enforce its schema as written. Closed objects with required scalar
+    /// properties and string enums are always accepted where the feature is.
+    /// Anthropic does not guarantee the capitalization of enum values on
+    /// `claude-sonnet-4-6`, so compare them there without regard to case.
     JsonSchema,
-    /// `reasoning_effort`, or `reasoning.effort` in Responses.
+    /// `reasoning_effort`, or Responses `reasoning`.
     ReasoningEffort,
     /// Image content parts.
     ImageInput,

@@ -142,6 +142,8 @@ A chat request with a `json_schema` is translated for Anthropic and Gemini model
 
 A truncated answer can still be valid JSON, and the OpenAI client may parse it. Use a structured answer only when `status` is `completed` in Responses, or `finish_reason` is `stop` in Chat, and the model didn't refuse.
 
+The OpenAI Responses API also reaches Anthropic models whose `verified` lists `stateless_replay`. Anthropic keeps no response for you, so set `store` to `false`, set `max_output_tokens`, set `strict` to `false` on each function, and send the whole conversation in every request. Wyrd refuses `previous_response_id` and any other stored state there.
+
 Any value that is `null` is unknown too. `payer` is `workspace` because the supplier bills the key you stored. `rates` says how much is known about the price:
 
 | `basis` | Meaning |

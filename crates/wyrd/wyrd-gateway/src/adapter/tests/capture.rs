@@ -20,7 +20,7 @@ use super::{
 };
 use crate::PreparedDeployment;
 use crate::adapter::{
-    Answer, HttpProviderDispatch, Unmapped, complete, holds_encoded_secret, without_secret,
+    Answer, Caller, HttpProviderDispatch, Unmapped, complete, holds_encoded_secret, without_secret,
 };
 use crate::credential::ProviderSecret;
 use crate::engine::{
@@ -29,6 +29,7 @@ use crate::engine::{
 use crate::protocols::openai::media::MediaRequest;
 use crate::protocols::usage::{accounted, reported, usage_member};
 use crate::protocols::{IngressDialect, Wire};
+use crate::request::RequestJson;
 
 /// Credential scrubbing of a captured answer edits it in place.
 ///
@@ -108,7 +109,7 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
             complete(
                 Answer::Native(body.clone()),
                 wire,
-                false,
+                Caller::Native,
                 capture,
                 "id",
                 "m",
@@ -155,18 +156,27 @@ fn a_typed_answer_survives_malformed_usage() {
         json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}]});
     let jev = json!({"model": "jev", "answers": {"q": {"type": "noul", "noul": 0.5}}});
     let anthropic_usage = json!({"input_tokens": 3, "output_tokens": 1});
-    for (wire, translated, answer, name, counted, garbled) in [
+    let request = RequestJson::from(json!({"model": "m", "input": "hi"}));
+    for (wire, caller, answer, name, counted, garbled) in [
         (
             Wire::Anthropic,
-            true,
+            Caller::Chat,
             &anthropic,
             "usage",
             anthropic_usage.clone(),
             json!({"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": null}),
         ),
         (
+            Wire::Anthropic,
+            Caller::Responses(&request),
+            &anthropic,
+            "usage",
+            anthropic_usage.clone(),
+            json!({"input_tokens": 3, "output_tokens": "1"}),
+        ),
+        (
             Wire::Google,
-            true,
+            Caller::Chat,
             &google,
             "usageMetadata",
             json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4}),
@@ -174,7 +184,7 @@ fn a_typed_answer_survives_malformed_usage() {
         ),
         (
             Wire::Jev,
-            true,
+            Caller::Chat,
             &jev,
             "usage",
             anthropic_usage.clone(),
@@ -182,7 +192,7 @@ fn a_typed_answer_survives_malformed_usage() {
         ),
         (
             Wire::Jev,
-            false,
+            Caller::Native,
             &jev,
             "usage",
             anthropic_usage,
@@ -195,9 +205,8 @@ fn a_typed_answer_survives_malformed_usage() {
                 answer[name] = usage;
             }
             let text = answer.to_string();
-            let (body, usage, _) =
-                complete(Answer::Typed(text), wire, translated, false, "id", "m")
-                    .expect("the answer maps");
+            let (body, usage, _) = complete(Answer::Typed(text), wire, caller, false, "id", "m")
+                .expect("the answer maps");
             let body: Value = serde_json::from_str(body.get()).expect("json");
             (body, usage.normalized)
         };
@@ -208,17 +217,17 @@ fn a_typed_answer_survives_malformed_usage() {
             let (body, accounted) = map(usage.clone());
             assert_eq!(accounted, None, "{wire:?} {usage:?}");
             assert!(body["usage"].is_null(), "{usage:?}: {body}");
-            let kept = if translated {
-                body["choices"][0]["message"]["content"].is_string()
-            } else {
-                body["answers"] == jev["answers"]
+            let kept = match caller {
+                Caller::Chat => body["choices"][0]["message"]["content"].is_string(),
+                Caller::Responses(_) => body["output"][0]["content"][0]["text"] == "hi",
+                Caller::Native => body["answers"] == jev["answers"],
             };
             assert!(kept, "{usage:?}: {body}");
         }
         let broken = complete(
             Answer::Typed("\"hi\"".to_owned()),
             wire,
-            translated,
+            caller,
             false,
             "id",
             "m",
@@ -297,7 +306,14 @@ fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
             let mut text = String::with_capacity(body.len() + 64);
             text.push_str(body);
             let (backing, capacity) = (text.as_ptr(), text.capacity());
-            let single = complete(Answer::Native(text), wire, false, capture, "id", "m");
+            let single = complete(
+                Answer::Native(text),
+                wire,
+                Caller::Native,
+                capture,
+                "id",
+                "m",
+            );
             let kept = matches!(&single, Ok((answer, ..)) if answer.get().as_ptr() == backing);
             let single: Mapped = match single {
                 Ok((answer, usage, decoded)) => {
@@ -572,7 +588,7 @@ async fn selected_capture_is_scrubbed_bounded_and_leaves_answers_unchanged() {
         let (bytes, mapped, decoded) = complete(
             Answer::Native(answer.clone()),
             Wire::OpenAi,
-            false,
+            Caller::Native,
             selected,
             "c1",
             "m",

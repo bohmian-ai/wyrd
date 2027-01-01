@@ -49,7 +49,11 @@ COMPILED_IN = re.compile(rb"/target/cutover/source/([0-9a-f]{40})(?![0-9a-f])")
 NEW_ADAPTERS = ("deepseek", "grok", "mistral", "meta")
 """Built-in adapters whose credentials carry a ``builtin:`` identity."""
 
-SERVED = {"deepseek": "deepseek-flash"}
+SERVED = {
+    "deepseek": "deepseek-flash",
+    "mistral": "mistral-large-4-0",
+    "meta": "muse-spark-1.3",
+}
 """The model traffic calls on each adapter a release enables."""
 
 INVALID = "WYRD_GATEWAY_400_INVALID_CONFIGURATION"

@@ -53,8 +53,8 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 ## Execution record
 
-Base `08f60d687f`. Tested code revision `98ecb72c25`; the later commit changes
-this file only.
+Original base `08f60d687f`; `main` at `83719c25a0` is merged in `13b69b466b`.
+Tested code revision `3e10e30d1e`; the later commit changes this file only.
 
 - **Design.** Responses converts to Messages directly, in
   `wyrd-gateway/src/protocols/anthropic/responses.rs`. `Wire::dialects` still
@@ -68,8 +68,9 @@ this file only.
   which changes the served OpenAPI schema. On Anthropic, Chat discovery now also
   lists `stored_output` as refused.
 - **Caller rules.** Anthropic needs `store: false`, `max_output_tokens`, and
-  `strict: false` on each function. Responses functions are strict by default,
-  so a missing `strict` is refused rather than weakened. An item closes only
+  `strict: false` on each function. OpenAI attempts strict mode when it is left
+  out, and only non-strict functions are verified here, so a missing `strict` is
+  refused. An item closes only
   once another block opens or the answer stops, so a truncated call never looks
   runnable.
 - **Item 1.** `test_openai_client_replays_a_stateless_responses_tool_turn`
@@ -81,13 +82,15 @@ this file only.
 - **Item 2.** The first journey runs the functions locally and replays the SDK's
   own output items with results in reverse order. Usage and limits count both
   calls. The second journey ends a bounded answer as `response.incomplete` and a
-  cut one as `error`; both are recorded as failed.
+  cut one as `error`. Buffered, an answer cut at its limit or by a refusal keeps
+  its HTTP 200 body and usage. All four are recorded as failed.
 - **Item 3.** `test_stateful_or_unrepresentable_responses_never_reach_anthropic`
   sends 13 refused turns, an item ID in place of a call ID among them, and
   checks code, field and no delivery. Unit tests hold the longer list.
-  `test_provider_held_response_state_never_moves_to_another_target` throttles a
-  call naming `previous_response_id` beside a second capable OpenAI account: it
-  is sent once. The same call without that reference moves on, to Anthropic.
+  `test_provider_held_response_state_never_moves_to_another_target` throttles
+  calls naming `previous_response_id`, a file as an item, a file in a message,
+  and a vector store, beside a second capable OpenAI account: each is sent once.
+  The same call without a reference moves on, to Anthropic.
 - **Item 4.** Open. The Grok and DeepSeek storage checks need TASK-004 and
   TASK-005, so they run at integrated review. The existing OpenAI native
   journeys pass unchanged.
@@ -97,21 +100,36 @@ this file only.
   failed; the pinned-state one passed, because Anthropic refuses
   `previous_response_id` by itself. It gained the second OpenAI account and then
   failed on that fault alone. All faults were removed and the extension rebuilt.
-- **Commands on the tested code revision, all exit 0.** `mise run py:setup`;
-  `test_gateway_openai_client.py` under Postgres (33); `py:lints`,
-  `py:typecheck`.
-- **Commands on `df66fef243`, which differs only in one Python test, all exit 0.**
-  `mise run dev:test -- wyrd-gateway 'all()'` (134); `mise run lints`;
-  `fmt:check`.
-- **Commands on `17bc0a24c8`, which differs from that only in one split Rust
-  test, all exit 0.** `mise run dev:test -- wyrd-skald-spec 'all()'` (120) and
-  `-- wyrd-spec 'test(/gateway::/)'` (25); `check:deps`, `docs:check`,
-  `codegen:check`, `lint:workspace:governance`; `test:gateway:native:inner` (33)
-  and `py:test:gateway:journey:inner` (118) under Postgres;
+- **Review round 1, state references.** A call naming an uploaded file, a vector
+  store, a code container, or a reasoning item without its encrypted content now
+  stays on the requested deployment, like one naming a stored response. The body
+  is read for this only when the plan has another candidate.
+- **Review round 1, incomplete answers.** The translated answer carries whether
+  the provider cut it short; the engine then records the attempt and call as
+  failed after output, as the stream relay does, bills its usage, tries no
+  fallback, and still returns it. A native buffered answer's own status is not
+  read, as before this task, so a native incomplete answer is still recorded as
+  succeeded.
+- **Review round 1, falsification.** With both repairs disabled in the server,
+  the two unit tests and the two journeys that cover them failed: the
+  calls moved to the second account, and the cut answers were recorded as
+  succeeded.
+- **Commands on `3e10e30d1e`, all exit 0.** `mise run test:ingress:journey` (the
+  Rust, Python and TypeScript traffic and trust controls, and both
+  stream-disconnect tests); `test_gateway_openai_client.py` under Postgres on the
+  rebuilt extension (47, with the cases of TASK-001, 002, 007 and 011);
+  `mise run dev:test -- wyrd-gateway 'all()'` (143),
+  `-- wyrd-spec 'test(/gateway::/)'` (25) and `-- wyrd-skald-spec 'all()'` (121);
+  `wyrd-server-gateway --lib` (117) and `test:gateway:native:inner` (33) under
+  Postgres; `mise run lints`; `fmt:check`; `lint:workspace:governance` on
+  `83719c25a0`; `check:deps`; `codegen:check`; `docs:check`; `py:lints`;
+  `py:typecheck`; `git diff --check origin/main HEAD`.
+- **Commands before the merge, all exit 0.** On `17bc0a24c8`:
+  `py:test:gateway:journey:inner` (118) under Postgres and
   `test:principals:integration` (185 in 13 test runs, plus 2 migration checks).
+  Neither the merge nor the repairs changed a served schema.
 - **Baseline.** No base comparison was needed: no required check still fails.
-  The one gate failure, Clippy's line cap on a new test, was fixed by splitting
-  that test. Three existing capability unit tests failed on the first candidate
-  and were updated to the new contract.
+  Two gate failures were fixed on the way: Clippy's line cap on a new test, and
+  governance on test files an earlier form of the repair had touched.
 - **Not run.** TypeScript, Vault, CLI and MCP gateway journeys; live suppliers.
   Backpressure and cancellation reuse TASK-001's evidence for the shared relay.

@@ -256,7 +256,16 @@ export const hasOtherRates = (rates: readonly GatewayPriceRate[]): boolean =>
 
 export function adapterLabel(adapter: ProviderAdapter): string {
   if (typeof adapter !== 'string') return 'vertex' in adapter ? 'Google Vertex' : 'OpenAI-compatible';
-  return { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Google Gemini', jev: 'Jev' }[adapter];
+  return {
+    openai: 'OpenAI',
+    anthropic: 'Anthropic',
+    gemini: 'Google Gemini',
+    jev: 'Jev',
+    deepseek: 'DeepSeek',
+    grok: 'xAI Grok',
+    mistral: 'Mistral',
+    meta: 'Meta',
+  }[adapter];
 }
 
 /** The credential a deployment authenticates with, if it needs one. */

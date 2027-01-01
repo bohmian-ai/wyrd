@@ -141,7 +141,9 @@ class OpenAiCompatibleAdapter(TypedDict):
 
 
 ProviderAdapter = (
-    Literal["openai", "anthropic", "gemini", "jev"] | VertexAdapter | OpenAiCompatibleAdapter
+    Literal["openai", "anthropic", "gemini", "jev", "deepseek", "grok", "mistral", "meta"]
+    | VertexAdapter
+    | OpenAiCompatibleAdapter
 )
 """Upstream protocol family a deployment speaks.
 
@@ -155,6 +157,8 @@ by typed ``answers`` and Google's usage. The Jev adapter serves ``system_one``, 
 a ``chat_completions`` pass-through whose last user message is the JSON text of
 ``{"state", "questions"}`` and whose answer content is Jev's answer as JSON.
 Jev calls carry no usage bound, so a rejecting budget or token limit refuses them.
+``"deepseek"``, ``"grok"``, ``"mistral"`` and ``"meta"`` are read but not yet
+written: this release serves nothing on them and refuses to store one.
 """
 
 

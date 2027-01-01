@@ -141,7 +141,8 @@ pub async fn gateway_capabilities(
 /// Describes the models of `selection` that `caller` may invoke.
 ///
 /// Candidates are the exact models deployments list, or only the filtered
-/// address when its deployment permits it; an open deployment lists none. Each
+/// address when its deployment permits it; an open deployment lists none, and
+/// a built-in provider this release only reads is never a candidate. Each
 /// candidate is authorized and audited as [`GatewayInvocation::models`] does,
 /// until one model past the page is visible, so the cursor is always an
 /// address the caller already received. Everything is read from the tenant
@@ -182,7 +183,7 @@ async fn capabilities_page(
     let candidates: BTreeSet<ModelRef> = match &selection.model {
         Some(model) => snapshot
             .deployment(&model.deployment)
-            .filter(|deployment| deployment.permits(&model.model))
+            .filter(|deployment| deployment.adapter.enabled() && deployment.permits(&model.model))
             .map(|_| model.clone())
             .into_iter()
             .collect(),

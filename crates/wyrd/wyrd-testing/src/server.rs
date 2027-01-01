@@ -5292,9 +5292,16 @@ impl WyrdTestServer {
     ) -> JoinHandle<Result<BifrostShutdownReport, wyrd_server::BootExit>> {
         if let Some(aborted) = self.stalled_drain_for_test.take() {
             wyrd_runtime::runtime().spawn(async move {
-                struct AbortObservation(Arc<AtomicBool>);
+                /// Tells a teardown test that the stalled serve task was
+                /// aborted. The task never finishes by itself, so its future
+                /// is dropped only by an abort.
+                struct AbortObservation(
+                    /// Flag the teardown test reads, false until the abort.
+                    Arc<AtomicBool>,
+                );
 
                 impl Drop for AbortObservation {
+                    /// Records the abort as the serve task's future is dropped.
                     fn drop(&mut self) {
                         self.0.store(true, Ordering::SeqCst);
                     }
@@ -5322,6 +5329,19 @@ impl WyrdTestServer {
     }
 
     /// Bind an already-constructed server to OS-assigned HTTP and gRPC ports.
+    ///
+    /// Dropping this at any point drops the server it consumes, whose [`Drop`]
+    /// aborts and joins whatever was already started; nothing is left serving
+    /// and there is nothing to retry.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Start`] when the production server cannot
+    /// be built, or [`WyrdTestServerError::Bind`] when a listener cannot bind or
+    /// the bound server never becomes ready; the latter is rolled back first.
+    ///
+    /// # Panics
+    /// Panics if peer TLS is set without a reserved peer address. Composition
+    /// reserves one whenever peer TLS is set, so a built server has both.
     pub(crate) async fn bind(mut self) -> Result<WyrdTestServer, WyrdTestServerError> {
         // Reuse the production composition's shutdown token so the harness
         // drives the exact same immutable Bifrost owner as mounted routes.
@@ -6277,7 +6297,9 @@ impl WyrdTestServerBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if the static test signing key id is rejected as invalid.
+    /// Panics if the static test signing key id is rejected as invalid, or if
+    /// the storage owner does not wrap the store its object-read probe was
+    /// given.
     pub(crate) async fn start_with_resources(
         mut self,
         fixture: Arc<PgFixture>,

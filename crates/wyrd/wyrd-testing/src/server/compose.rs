@@ -51,6 +51,11 @@ impl WyrdTestServerBuilder {
     /// Opens the runtime Postgres pools over `fixture`, through the stall proxy
     /// when a journey asked for one.
     ///
+    /// The Wyrd and Vala pools connect one after the other. When either fails,
+    /// or this is dropped between them, a pool already opened is closed with
+    /// it. Connecting writes nothing to the fixture, so calling this again
+    /// opens a fresh pair.
+    ///
     /// # Errors
     /// Returns [`WyrdTestServerError::Start`] when a DSN cannot be routed or a
     /// pool cannot connect.

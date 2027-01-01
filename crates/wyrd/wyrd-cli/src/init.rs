@@ -634,6 +634,13 @@ impl InitArgs {
     /// selects absolute defaults beneath the server directory `root`, which
     /// are created; an existing working-directory `.wyrd` is never adopted.
     ///
+    /// The only wait is for a typed answer, and it comes before those
+    /// directories are created: dropping this there, or an answer that cannot
+    /// be used, changes nothing and keeps no answer. No server, database or
+    /// saved configuration is written at any point, so a failed resolution can
+    /// be rerun. It asks again for whatever is still not supplied, and default
+    /// directories an earlier run created are reused.
+    ///
     /// # Errors
     /// Refuses unsafe local files, invalid or missing inputs, a saved key or
     /// login that belongs to another tenant, a saved key with no saved
@@ -733,6 +740,10 @@ impl InitArgs {
 
 /// The database URL and tenant to set up, asking on the terminal for what is
 /// missing when `interactive`.
+///
+/// Each question is asked once. Dropping this at a question discards the
+/// answers already typed and turns terminal echo back on; nothing is stored,
+/// so a rerun asks every question again.
 ///
 /// # Errors
 /// Returns terminal failures, an invalid typed tenant, and every input still

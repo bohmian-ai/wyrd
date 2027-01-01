@@ -352,10 +352,17 @@ impl CredentialVerb {
     /// one aimed at a managed secret. The mutating verbs render the in-process
     /// command functions.
     ///
+    /// Each verb is one request. Dropping this after the request was sent, or
+    /// losing its answer, leaves a change that may have committed; read the
+    /// credential back to learn which. Nothing is retried here, and repeating a
+    /// verb converges: a put stores the submitted source again, a repeated
+    /// revoke answers the same revocation, and deleting an absent name succeeds.
+    ///
     /// # Errors
     ///
-    /// Returns a local file, parse or output error, or the server's stable
-    /// problem.
+    /// Returns a local file or parse error before anything is sent, or the
+    /// server's stable problem. An output error comes after the server
+    /// answered, so the change it could not print is committed.
     async fn run(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
         match self {
             CredentialVerb::Put(arg) => {
@@ -378,10 +385,18 @@ impl DeploymentPutArgs {
     /// Puts the named document, or the built-in provider the flags describe,
     /// and prints the server's redacted answer.
     ///
+    /// One deployment or a composite document is one request the server
+    /// applies whole or not at all. A list is written one deployment at a time,
+    /// so a failure, or dropping this, keeps those already written. Dropping
+    /// this with a request in flight leaves that request's outcome unknown.
+    /// Nothing is retried here; repeating the same put replaces each named
+    /// resource with the same content.
+    ///
     /// # Errors
     ///
     /// Returns a local file, document or environment error before anything is
-    /// sent, or the server's stable problem.
+    /// sent, or the server's stable problem. An output error comes after the
+    /// server answered, so the change it could not print is committed.
     async fn put(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
         let apply = match (self.built_in, self.file) {
             (Some(built_in), _) => return built_in.put(gateway, client).await,
@@ -410,11 +425,18 @@ impl BuiltInArgs {
     /// upsert, so of two administrators first creating one name at once, the
     /// last committed wins.
     ///
+    /// Either way there is one write: creation commits the credential and the
+    /// deployment together, and rotation commits the credential alone. Dropping
+    /// this before that write is sent changes nothing; dropping it later leaves
+    /// the outcome unknown. Nothing is retried here. Repeating the command is
+    /// safe: once the deployment exists it stores the same key again.
+    ///
     /// # Errors
     ///
     /// Returns [`WyrdCliError::InvalidArgument`] for an unusable variable, a
     /// taken name or an invalid document before anything is written, or the
-    /// server's stable problem.
+    /// server's stable problem. An output error comes after the server
+    /// answered, so the key or deployment it could not print is committed.
     async fn put(self, gateway: &Gateway, client: WyrdClient) -> Result<(), CliBoundaryError> {
         let apply = self.resolve()?;
         let stored = gateway.deployments().await?;

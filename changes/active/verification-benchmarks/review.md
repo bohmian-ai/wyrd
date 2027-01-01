@@ -172,3 +172,16 @@ Open blocking findings returned to the writer:
 
 - **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
 - **Verdict:** `PASS` — Zero blocking findings. Live L2 tasks, CLI dispatch, workloads, client queue, competing query, calibration, and stale references removed with no executable L2 path remaining; historical L1/L2 readers, comparison, and history eligibility preserved; pre- and post-removal debug smokes verified both surviving consumer paths (`direct-verify-model-c1` Gateway wait metrics and `ui-sql/memtable-ui-c1` real Gateway seeding + query validation); zero production server crate changes; 261 focused tests + Clippy + fmt + `deps.sh` + `check:workspace-hack` clean; Linux deferral for optimized `dist` builds and live sweeps honored.
+
+### TASK-005 Round 1 — `FIX_REQUIRED` (`9947d11e8..06e86a0aa`)
+
+- **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
+- **Verdict:** `FIX_REQUIRED` — Clean macOS `--smoke`, 3 disclosed stack/product decisions (Kong 3.17, Wyrd nginx proxy, native Wyrd + containerized competitors), synthetic PSS collector, and zero production server edits accepted; 8 confirmed blocking findings:
+  1. **CI governance gate (`AGENTS.md`, `agent_docs/rust.md`):** Editing `wyrd-capacity/src/bin/capacity/main.rs` fails required `mise run lint:workspace:governance` (missing complexity lints on modified binary root).
+  2. **REQ-015 (Entry 1):** Streaming validation in `leaderboard/client.rs` parses `data:` lines independently without enforcing blank-line SSE event framing, allowing malformed SSE and premature first-content timestamps.
+  3. **REQ-015, 016 (Entries 2–3):** 60 s persistence deadline starts after client drain instead of scheduled admission stop, and full per-mode reconciliation happens only after both modes instead of before starting streaming (and Wyrd Scribe drain is not independently established per mode).
+  4. **REQ-018 (Entry 3):** `pilot.rs` skips `ran.faults()` when `overloaded()` fires (masking same-path parity/log failures as `Retry`) and treats generic 500s as capacity exhaustion.
+  5. **REQ-018 (Entry 3):** Sub-microsecond send-lateness truncation via `as_micros()`, fixed 8-core headroom threshold ignoring actual host CPU count, elapsed time captured before writing/regenerating reports, and pilot boundary test missing exact 99% passing boundary & 200/s (2,000/6,000) schedule.
+  6. **REQ-018, 019 (Entries 3, 5):** Pilot/record qualification accepts arbitrary rates/clocks and inherits prior pilot decisions without checking method version; reversed-order confirmation checks opposite `reversed` flags without verifying distinct passes, actual opposite path order, matching deployments, or matching hardware.
+  7. **REQ-015, 019 (Entries 1, 5):** Completed calls omit scheduled index and question index, and provider receipts record only a boolean recognition, preventing exact scheduled-sequence reconstruction and mismatch detection.
+  8. **AGENTS.md Rustdoc & cleanup (`agent.rs`, `stack.rs`, `mod.rs`, `client.rs`, `corpus.rs`):** Interrupted `Remove` in `agent.rs` drops the stack before awaiting `down()` (breaking interrupted-cleanup guarantee), four missing rustdoc invariants/preconditions, and `TASK-005-gateway-leaderboard.md` elapsed time mismatch (276 s vs 230.44 s in clean smoke record).

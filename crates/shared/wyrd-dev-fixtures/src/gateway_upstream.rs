@@ -217,9 +217,12 @@ pub type Reply = Arc<dyn Fn(&[u8]) -> Option<Bytes> + Send + Sync>;
 struct Paced {
     /// The answer shape.
     pacing: Pacing,
-    /// The buffered answer's body, identical on every call, so it is built
-    /// once.
+    /// The buffered answer's body, built once.
     buffered: Bytes,
+    /// Where a sized answer's content starts in `buffered`, which each call
+    /// overwrites with its marker ([`Self::marked`]); `None` for a fixed
+    /// answer.
+    content: Option<usize>,
     /// Builds each buffered answer from its request instead, when set.
     reply: Option<Reply>,
     /// Frame send times of calls not yet taken.
@@ -235,7 +238,9 @@ struct Paced {
 /// It serves `POST /v1/chat/completions` under any path prefix. The call's
 /// marker is its first message's content, which the caller makes unique. A
 /// buffered call waits [`Pacing::buffered_delay`] and answers a sized
-/// completion, or what its [`Reply`] builds from the request; a `stream: true` call waits [`Pacing::stream_delay`], then
+/// completion whose content starts with the marker, so two calls never share
+/// an answer though every answer has the same size, or what its [`Reply`]
+/// builds from the request; a `stream: true` call waits [`Pacing::stream_delay`], then
 /// writes [`chat_event_frames`] with the marker as its id,
 /// [`Pacing::chunk_interval`] apart. Just before handing each data event (or
 /// the buffered body) to the connection it records [`Instant::now`] under
@@ -264,8 +269,11 @@ impl PacedUpstream {
     /// # Errors
     /// Returns the bind failure.
     pub async fn start(pacing: Pacing, bound: usize) -> std::io::Result<Self> {
-        let completion = sized_completion(pacing.buffered_bytes);
-        Self::answering(pacing, bound, &completion).await
+        let completion = sized_completion(pacing.buffered_bytes).to_string();
+        let content = completion
+            .find(CONTENT_MEMBER)
+            .map(|at| at + CONTENT_MEMBER.len());
+        Self::serve(pacing, bound, Bytes::from(completion), content, None).await
     }
 
     /// [`Self::start`], answering every buffered call with `completion`
@@ -278,7 +286,14 @@ impl PacedUpstream {
         bound: usize,
         completion: &Value,
     ) -> std::io::Result<Self> {
-        Self::serve(pacing, bound, Bytes::from(completion.to_string()), None).await
+        Self::serve(
+            pacing,
+            bound,
+            Bytes::from(completion.to_string()),
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::start`], answering every buffered call with what `reply`
@@ -289,12 +304,12 @@ impl PacedUpstream {
     /// # Errors
     /// Returns the bind failure.
     pub async fn replying(pacing: Pacing, bound: usize, reply: Reply) -> std::io::Result<Self> {
-        Self::serve(pacing, bound, Bytes::new(), Some(reply)).await
+        Self::serve(pacing, bound, Bytes::new(), None, Some(reply)).await
     }
 
     /// Binds a loopback port and serves `pacing` with the buffered answer
-    /// `buffered`, or what `reply` builds, holding at most `bound` calls'
-    /// send times.
+    /// `buffered`, marked at `content` when given, or what `reply` builds,
+    /// holding at most `bound` calls' send times.
     ///
     /// # Errors
     /// Returns the bind failure.
@@ -302,6 +317,7 @@ impl PacedUpstream {
         pacing: Pacing,
         bound: usize,
         buffered: Bytes,
+        content: Option<usize>,
         reply: Option<Reply>,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -312,6 +328,7 @@ impl PacedUpstream {
             .with_state(Paced {
                 pacing,
                 buffered,
+                content,
                 reply,
                 sends: Arc::clone(&sends),
                 bound,
@@ -367,7 +384,25 @@ impl Drop for PacedUpstream {
     }
 }
 
+/// What precedes a serialized completion's message content.
+const CONTENT_MEMBER: &str = "\"content\":\"";
+
 impl Paced {
+    /// The buffered answer of the call `marker`: a sized one with the first
+    /// bytes of its content replaced by the marker, at an unchanged size. A
+    /// marker that needs JSON escaping or exceeds the content is not echoed.
+    fn marked(&self, marker: &str) -> Bytes {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+        match self.content {
+            Some(at) if marker.len() <= self.pacing.buffered_bytes && marker.bytes().all(plain) => {
+                let mut answer = self.buffered.to_vec();
+                answer[at..at + marker.len()].copy_from_slice(marker.as_bytes());
+                Bytes::from(answer)
+            }
+            _ => self.buffered.clone(),
+        }
+    }
+
     /// Records one send for `marker` now, unless `bound` calls are held.
     fn record(&self, marker: &str) {
         let mut sends = self.sends.lock().unwrap_or_else(PoisonError::into_inner);
@@ -426,7 +461,7 @@ async fn answer(State(paced): State<Paced>, headers: HeaderMap, body: Bytes) -> 
         paused(pacing.buffered_delay, &mut observation).await;
         let started = observation.now();
         let buffered = match &paced.reply {
-            None => Some(paced.buffered.clone()),
+            None => Some(paced.marked(&marker)),
             Some(reply) => reply(&body),
         };
         let Some(buffered) = buffered else {
@@ -784,7 +819,10 @@ mod tests {
         let buffered = send(body.clone()).await.expect("answers");
         assert_eq!(buffered.status(), 200);
         let answer: Value = buffered.json().await.expect("json answer");
-        assert_eq!(answer, sized_completion(16), "the buffered answer");
+        let mut marked = sized_completion(16);
+        marked["choices"][0]["message"]["content"] =
+            Value::from(format!("marker-1{}", &prose(16)[8..]));
+        assert_eq!(answer, marked, "the answer names its call at the same size");
         assert_eq!(upstream.take("marker-1").len(), 1, "one buffered send");
         let streamed = send(r#"{"messages":[{"content":"q\"m"}],"stream":true}"#.to_owned())
             .await

@@ -25,7 +25,7 @@ use wyrd_capacity::experiment::{
 };
 use wyrd_capacity::profile::ProfileMode;
 
-use crate::cases::{Case, Category, SHARED_FAMILY};
+use crate::cases::{Case, Category, Clock, SHARED_FAMILY};
 
 /// The protocol id a case record carries.
 pub const CASE_PROTOCOL: &str = "wyrd-l1-case";
@@ -49,8 +49,7 @@ pub const SUMMARY_FILE: &str = "summary.md";
 pub enum SweepMode {
     /// The standardized performance clock.
     Standard,
-    /// The standard clock with profilers attached: readings marked
-    /// diagnostic.
+    /// Profilers attached, or arrivals paced: readings marked diagnostic.
     Diagnostic,
     /// The harness smoke: short windows and small fixtures, judging
     /// workflow and evidence integrity only.
@@ -154,10 +153,12 @@ impl CaseRecord {
         }
     }
 
-    /// Sets the engine record's persistence time from the entry naming the
-    /// case file at `path` in the sweep record beside it: keeping a case
-    /// record is timed only once it is written, so its sweep entry holds
-    /// that time. It stays unavailable without such an entry.
+    /// Applies the final disposition of the entry naming the case file at
+    /// `path` in the sweep record beside it: keeping a case record is timed
+    /// and judged only once it is written, so its sweep entry holds that
+    /// time, and a case the sweep does not hold VALID is INVALID here too,
+    /// for the entry's reasons. Without such an entry the time stays
+    /// unavailable and the verdict is the record's own.
     fn persisted(&mut self, path: &Path) {
         let name = path.file_name().and_then(|name| name.to_str());
         let sweep = path.parent().map(|directory| directory.join(SWEEP_FILE));
@@ -168,12 +169,18 @@ impl CaseRecord {
                 .cases
                 .iter()
                 .find(|entry| entry.record.as_deref() == Some(name))
-            && let Some(lifecycle) = self
+        {
+            if entry.status != CaseStatus::Valid {
+                self.verdict = Verdict::Invalid;
+                self.reasons.clone_from(&entry.reasons);
+            }
+            if let Some(lifecycle) = self
                 .record
                 .as_mut()
                 .and_then(|record| record.lifecycle.as_mut())
-        {
-            lifecycle.persist_seconds = entry.persist_seconds;
+            {
+                lifecycle.persist_seconds = entry.persist_seconds;
+            }
         }
     }
 }
@@ -244,6 +251,10 @@ pub struct SweepRecord {
     /// Whether `--cases` chose the selection, rather than the routine
     /// sweep.
     pub explicit: bool,
+    /// The clock every case ran on; `None` in a record kept before a
+    /// category had two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<Clock>,
     /// When the sweep started.
     pub started_at: DateTime<Utc>,
     /// When its last case ended.
@@ -428,8 +439,8 @@ impl Headline {
 
 /// The performance columns of a category's table, in order, after Case,
 /// Tier (reads only) and Status: [`cells`] fills exactly these. Verification
-/// shows its server overhead and client round trip in their own columns;
-/// every other category names its one latency inside the Headline latency
+/// shows its server overhead and client round trip in their own columns,
+/// and Gateway its two handoffs, backlog and drain; every other category names its one latency inside the Headline latency
 /// cell. Reads also show the as-loaded cases' cold request and layout.
 fn columns(category: Option<Category>) -> &'static [&'static str] {
     match category {
@@ -455,7 +466,16 @@ fn columns(category: Option<Category>) -> &'static [&'static str] {
             "Layout before → after",
             "Target",
         ],
-        Some(Category::Gateway) | None => &[
+        Some(Category::Gateway) => &[
+            "Throughput",
+            "Server CPU per unit",
+            "Added overhead p99",
+            "Final frame overhead p99",
+            "Peak backlog",
+            "Longest drain",
+            "Target",
+        ],
+        None => &[
             "Throughput",
             "Server CPU per unit",
             "Headline latency",
@@ -576,8 +596,23 @@ fn opening(case: &CaseRecord, record: &Record) -> [String; 2] {
     ]
 }
 
+/// The largest exact reading of `id` over a case's measured windows, or why
+/// there is none.
+fn largest(record: &Record, id: &str) -> Result<f64, String> {
+    record
+        .steps
+        .iter()
+        .find(|step| step.status == Status::Measured)
+        .map(|step| step.repetitions.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|window| exact(&window.reading(id)))
+        .reduce(|most, next| Ok(most?.max(next?)))
+        .unwrap_or_else(|| Err("no measured window".to_owned()))
+}
+
 /// The performance cells of a VALID case's row: throughput, CPU per unit,
-/// headline latency, a read's cold request and layout ([`opening`]),
+/// headline latency, a Gateway case's final frame, backlog and drain, a read's cold request and layout ([`opening`]),
 /// input when the category has the column, and target.
 fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
     let headline = Headline::of(category, &case.family, &case.case);
@@ -617,6 +652,17 @@ fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
         ]);
     } else if category == Category::Verification {
         row.extend([latency, interval(&aggregate.reading("client_p99_ms"))]);
+    } else if category == Category::Gateway {
+        row.extend([
+            latency,
+            if case.case.starts_with("streamed-") {
+                interval(&aggregate.reading("overhead_end_p99_ms"))
+            } else {
+                "n/a: buffered".to_owned()
+            },
+            fixed(largest(record, "backlog_peak"), 0, "items"),
+            fixed(largest(record, "drain_s"), 3, "s"),
+        ]);
     } else {
         row.push(format!("{}: {latency}", headline.label));
     }
@@ -690,8 +736,8 @@ fn cell(text: &str) -> String {
 /// The sweep's Markdown summary: coverage, mode and `path`, then one row
 /// per selected case in saved order. `read` loads a case record by its
 /// file name beside the sweep. Invalid and unstarted rows give their reason
-/// and withhold performance cells; a profiled sweep marks every reading
-/// diagnostic. Derived Bifrost readings follow, each naming the inputs it
+/// and withhold performance cells; a profiled or paced sweep marks every
+/// reading diagnostic. Derived Bifrost readings follow, each naming the inputs it
 /// lacks, then the category's definitions ([`glossary`]).
 #[must_use]
 pub fn render_sweep(
@@ -716,11 +762,15 @@ pub fn render_sweep(
                 profile.name()
             )
         }
+        (SweepMode::Diagnostic, None) => "diagnostic (paced; readings are diagnostic)".to_owned(),
         (mode, _) => mode.label().to_owned(),
     };
+    let clock = sweep
+        .clock
+        .map_or_else(String::new, |clock| format!("Clock: {}\n", clock.name()));
     let reads = category == Some(Category::BifrostReads);
     let mut out = format!(
-        "L1 {} sweep\n\nCoverage: {coverage}\nMode: {mode}\nSweep: {path}\n\n",
+        "L1 {} sweep\n\nCoverage: {coverage}\nMode: {mode}\n{clock}Sweep: {path}\n\n",
         sweep.category
     );
     let mut header = vec!["Case"];
@@ -806,9 +856,11 @@ fn glossary(category: Option<Category>) -> String {
             "- **Server overhead p99**: per direct verification, the server's time from the request's HTTP arrival until the execution finished (`verification.direct`), less the time spent inside its Verifier blocks: what Wyrd adds around the Verifier's own work. Network and client time are excluded.",
             "- **Client round trip p99**: per direct verification, the caller's time from immediately before the SDK's public `verify` call until its decoded result returns: SDK serialization, transport, the whole server execution including the Verifier, and decoding. Compare the `rust`, `python` and `typescript` `r3000` cases here: they run at one shared rate, so this is where each SDK's cost shows. A `queued-` case shows its *submission to commit* p99 here instead: the server's time from admitting an execution until its completion committed; its throughput counts only completions committed inside the windows.",
         ]),
-        Some(Category::Gateway) => lines.push(
-            "- **Headline latency**, *added overhead p99*: per model call, the server's time from handler entry until the answer is handed off (a buffered response, or a stream's first bytes), less the time the call waited on the model provider: what the gateway adds on top of the provider. Network and client time are excluded.",
-        ),
+        Some(Category::Gateway) => lines.extend([
+            "- **Added overhead p99**: per model call, the server's time from handler entry until the answer is handed off (a buffered response, or a stream's first bytes), less the time the call waited on the model provider: what the gateway adds on top of the provider. Network and client time are excluded.",
+            "- **Final frame overhead p99**: streams only: the same time until the stream's last frame is handed off, less all of its provider waits, so a fast start cannot hide a slow relay.",
+            "- **Peak backlog**: the most records waiting for the server's background writer at any one-second sample of the three windows. **Longest drain**: the longest any window took, from when it stopped starting calls, until no call was active and no record was waiting.",
+        ]),
         Some(Category::BifrostWrites) => lines.extend([
             "- **Headline latency**, *durable ACK p99*: per write request, the server's time from its gRPC handler entry until the rows are durably acknowledged (Gate's acknowledgement for native writes, the export response for OTLP): when the rows are safe to call stored. Network and client time are excluded.",
             "- **Input**: OTLP writes only: encoded OTLP bytes accepted per second, and per server CPU-second. Native writes do not measure input bytes.",
@@ -984,10 +1036,11 @@ pub fn render_case(case: &CaseRecord) -> String {
         case.protocol,
         case.protocol_version,
         case.mode.label(),
-        case.profile.map_or_else(String::new, |profile| format!(
-            " (profile {}; readings are diagnostic)",
-            profile.name()
-        )),
+        match (case.mode, case.profile) {
+            (_, Some(profile)) => format!(" (profile {}; readings are diagnostic)", profile.name()),
+            (SweepMode::Diagnostic, None) => " (paced; readings are diagnostic)".to_owned(),
+            _ => String::new(),
+        },
         case.started_at.to_rfc3339(),
         case.verdict.label(),
     );
@@ -1133,8 +1186,98 @@ pub fn report(path: &Path) -> Result<Option<String>, String> {
     })
 }
 
-/// Reads the case record at `path`, with its engine record's persistence
-/// time from the sweep record beside it.
+/// The VALID case records of the L1 record at `path`, a sweep's own cases or
+/// one case, or `None` when it is no L1 protocol record.
+///
+/// # Errors
+///
+/// Returns a message when a record is unreadable or a case is not VALID.
+fn comparable(path: &Path) -> Result<Option<Vec<CaseRecord>>, String> {
+    let fail = |error: String| format!("{}: {error}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|error| fail(error.to_string()))?;
+    let cases = match parse(&text).map_err(fail)? {
+        None => return Ok(None),
+        Some(Saved::Case(mut case)) => {
+            case.persisted(path);
+            vec![*case]
+        }
+        Some(Saved::Sweep(sweep)) => {
+            let directory = path.parent().unwrap_or(Path::new("."));
+            sweep
+                .cases
+                .iter()
+                .map(|entry| match (&entry.record, entry.status) {
+                    (Some(name), CaseStatus::Valid) => read_case(&directory.join(name)),
+                    (_, status) => Err(format!("`{}` is {}", entry.selector, status.label())),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(fail)?
+        }
+    };
+    if let Some(case) = cases.iter().find(|case| case.verdict != Verdict::Valid) {
+        return Err(fail(format!("`{}` is INVALID", case.selector)));
+    }
+    Ok(Some(cases))
+}
+
+/// Compares the L1 records at `before` and `after`, sweeps or single cases:
+/// one [`Record::compare`] per case both measured, in `after`'s order, and
+/// the cases only one did. `None` when neither is an L1 protocol record.
+///
+/// # Errors
+///
+/// Returns a message when a record is unreadable, holds a case that is not
+/// VALID, or is no L1 record while the other is; when the two share no case;
+/// or when a shared case's records differ in mode, profilers, host, clock,
+/// workload, fixture, load or build settings.
+pub fn compare(before: &Path, after: &Path) -> Result<Option<String>, String> {
+    let (was, now) = match (comparable(before)?, comparable(after)?) {
+        (Some(was), Some(now)) => (was, now),
+        (None, None) => return Ok(None),
+        _ => {
+            return Err("an L1 record never compares with an earlier experiment record".to_owned());
+        }
+    };
+    let same = |a: &CaseRecord, b: &CaseRecord| {
+        (&a.category, &a.family, &a.case) == (&b.category, &b.family, &b.case)
+    };
+    let mut out = String::new();
+    for case in &now {
+        let Some(earlier) = was.iter().find(|earlier| same(earlier, case)) else {
+            continue;
+        };
+        let refused = |why: String| format!("`{}`: {why}", case.selector);
+        if (earlier.mode, earlier.profile) != (case.mode, case.profile) {
+            return Err(refused(
+                "the runs are not comparable: different mode or profilers".to_owned(),
+            ));
+        }
+        let (Some(earlier), Some(later)) = (&earlier.record, &case.record) else {
+            return Err(refused("a run kept no engine record".to_owned()));
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&earlier.compare(later).map_err(refused)?);
+    }
+    if out.is_empty() {
+        return Err("the two records share no case".to_owned());
+    }
+    for (label, only, other) in [("before", &was, &now), ("after", &now, &was)] {
+        let only: Vec<&str> = only
+            .iter()
+            .filter(|case| !other.iter().any(|measured| same(measured, case)))
+            .map(|case| case.selector.as_str())
+            .collect();
+        if !only.is_empty() {
+            let _ = writeln!(out, "\nMeasured only {label}: {}", only.join(", "));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Reads the case record at `path`, with its persistence time and final
+/// disposition from the sweep record beside it.
 ///
 /// # Errors
 ///

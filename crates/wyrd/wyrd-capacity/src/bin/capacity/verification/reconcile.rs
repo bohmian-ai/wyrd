@@ -3,7 +3,7 @@
 //!
 //! After the last window drained, the acknowledged executions of every
 //! window and warmup are sorted and read in slices of [`SLICE`] consecutive
-//! ids, [`READERS`] at a time, two statements a slice: the published
+//! ids, [`READERS`](crate::readback::READERS) at a time, two statements a slice: the published
 //! executions, then their retained inputs and outputs. The first and last
 //! slice are open-ended, so together the slices cover everything the tenant
 //! ever ran and an execution nobody was acknowledged for is found too.
@@ -14,16 +14,10 @@
 //! Verifier must record.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
-use arrow::array::{Array as _, RecordBatch};
-use arrow::compute::cast;
-use arrow::datatypes::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use wyrd_client::Bifrost;
 use wyrd_client::state::WyrdState;
@@ -32,27 +26,15 @@ use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{RequirementDetails, VerificationOutcome};
 
+use crate::readback::{NAMED_PROBLEMS, Reader, VISIBLE_POLL, VISIBLE_WAIT, name, range, sliced};
 use crate::verification::Result;
 use crate::verification::run::Op;
 
 /// Acknowledged executions one slice reads back.
 const SLICE: usize = 16_384;
 
-/// Slices read at once.
-const READERS: usize = 8;
-
-/// How long a slice still missing rows is read again, for publication that
-/// trails the drained backlog.
-const VISIBLE_WAIT: Duration = Duration::from_secs(10);
-
-/// Pause between two reads of one slice.
-const VISIBLE_POLL: Duration = Duration::from_millis(250);
-
 /// The statuses of a published version that a later one replaces.
 const UNFINISHED: [&str; 3] = ["pending", "running", "retrying"];
-
-/// Problems a readback names before it only counts.
-const NAMED_PROBLEMS: usize = 8;
 
 /// One acknowledged call whose execution must be retained.
 #[derive(Debug, Clone, Copy)]
@@ -301,60 +283,30 @@ impl<'a> Slice<'a> {
     }
 }
 
-/// The readback shared by its [`READERS`].
+/// The readback shared by its readers.
 struct Readback {
     /// The reader of the benchmark tenant.
-    bifrost: Bifrost,
+    reader: Reader,
     /// The Cards everything owed must name.
     cards: Identities,
     /// Everything owed, in id order.
     owed: Vec<Owed>,
-    /// The next slice to read.
-    next: AtomicUsize,
-    /// Bytes read so far, kept when time runs out inside a slice.
-    bytes: AtomicU64,
-    /// Statements run so far.
-    statements: AtomicU64,
     /// The slices judged so far.
     total: Mutex<Reconciled>,
 }
 
 impl Readback {
-    /// Runs `sql` and hands every row's text columns to `row`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a refused or broken query, or a column that is not text.
-    async fn rows(&self, sql: &str, mut row: impl FnMut(&[&str])) -> Result<()> {
-        self.statements.fetch_add(1, Ordering::Relaxed);
-        let mut stream = self.bifrost.stream(sql, &[], None).await?;
-        let mut read = 0;
-        while let Some(batch) = stream.next_batch().await? {
-            let bytes = stream.encoded_bytes();
-            self.bytes
-                .fetch_add((bytes - read) as u64, Ordering::Relaxed);
-            read = bytes;
-            each(&batch, &mut row)?;
-        }
-        Ok(())
-    }
-
     /// Reads and judges the slice starting at `from`, again while it only
     /// trails its publication, and adds it to the total.
     ///
     /// # Errors
     ///
-    /// Returns a [`Self::rows`] failure.
+    /// Returns a [`Reader::rows`] failure.
     async fn slice(&self, from: usize) -> Result<()> {
         let to = (from + SLICE).min(self.owed.len());
-        let from_id = match from {
-            0 => String::new(),
-            _ => format!(" AND execution_id >= '{}'", self.owed[from].execution),
-        };
-        let to_id = self.owed.get(to).map_or_else(String::new, |following| {
-            format!(" AND execution_id < '{}'", following.execution)
+        let range = range("execution_id", &self.owed, from, to, |owed| {
+            owed.execution.to_string()
         });
-        let range = format!("TRUE{from_id}{to_id}");
         let summaries = format!(
             "SELECT execution_id, status, verdict, verifier_card_uid, subject_card_uid FROM bifrost.verification.executions WHERE {range}"
         );
@@ -365,11 +317,13 @@ impl Readback {
         let until = Instant::now() + VISIBLE_WAIT;
         let slice = loop {
             let mut slice = Slice::new(&self.cards, &self.owed[from..to]);
-            self.rows(&summaries, |row| {
-                slice.summary([row[0], row[1], row[2], row[3], row[4]]);
-            })
-            .await?;
-            self.rows(&history, |row| slice.history(row[0], row[1], row[2]))
+            self.reader
+                .rows(&summaries, |row| {
+                    slice.summary([row[0], row[1], row[2], row[3], row[4]]);
+                })
+                .await?;
+            self.reader
+                .rows(&history, |row| slice.history(row[0], row[1], row[2]))
                 .await?;
             if !slice.trails() || Instant::now() >= until {
                 break slice;
@@ -380,60 +334,14 @@ impl Readback {
         let mut total = self.total();
         total.matched += matched;
         total.unexpected += unexpected;
-        let room = NAMED_PROBLEMS.saturating_sub(total.problems.len());
-        total.problems.extend(problems.into_iter().take(room));
+        name(&mut total.problems, problems);
         Ok(())
-    }
-
-    /// Reads slices until none is left.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`Self::slice`] failure.
-    async fn read(&self) -> Result<()> {
-        loop {
-            let from = self.next.fetch_add(SLICE, Ordering::Relaxed);
-            if from >= self.owed.len() {
-                return Ok(());
-            }
-            self.slice(from).await?;
-        }
     }
 
     /// The running total.
     fn total(&self) -> std::sync::MutexGuard<'_, Reconciled> {
         self.total.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// Hands each row of `batch` to `row` as text; a null is empty.
-///
-/// # Errors
-///
-/// Returns the cast failure of a column that is not text.
-fn each(batch: &RecordBatch, row: &mut impl FnMut(&[&str])) -> Result<()> {
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| cast(column, &DataType::LargeUtf8))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let columns: Vec<_> = columns
-        .iter()
-        .map(arrow::array::AsArray::as_string::<i64>)
-        .collect();
-    let mut texts = Vec::with_capacity(columns.len());
-    for index in 0..batch.num_rows() {
-        texts.clear();
-        texts.extend(columns.iter().map(|column| {
-            if column.is_null(index) {
-                ""
-            } else {
-                column.value(index)
-            }
-        }));
-        row(&texts);
-    }
-    Ok(())
 }
 
 /// Reads back everything `owed` of `cards` through `bifrost` until done or
@@ -458,8 +366,9 @@ pub(super) async fn reconcile(
         ));
     }
     let twice = !problems.is_empty();
+    let slices = owed.len();
     let readback = Arc::new(Readback {
-        bifrost,
+        reader: Reader::new(bifrost),
         cards,
         total: Mutex::new(Reconciled {
             expected: owed.len() as u64,
@@ -467,40 +376,18 @@ pub(super) async fn reconcile(
             ..Reconciled::default()
         }),
         owed,
-        next: AtomicUsize::new(0),
-        bytes: AtomicU64::new(0),
-        statements: AtomicU64::new(0),
     });
-    let mut readers = JoinSet::new();
-    for _ in 0..READERS {
-        let readback = Arc::clone(&readback);
-        readers.spawn(async move { readback.read().await.map_err(|error| error.to_string()) });
-    }
-    let finished = tokio::time::timeout_at(deadline, async {
-        let mut finished = !twice;
-        while let Some(joined) = readers.join_next().await {
-            let outcome = joined.unwrap_or_else(|error| Err(error.to_string()));
-            if let Err(error) = outcome {
-                finished = false;
-                readback
-                    .total()
-                    .problems
-                    .push(format!("a slice could not be read: {error}"));
-            }
-        }
-        finished
+    let shared = Arc::clone(&readback);
+    let unread = sliced(slices, SLICE, deadline, move |from| {
+        let readback = Arc::clone(&shared);
+        async move { readback.slice(from).await }
     })
     .await;
-    readers.shutdown().await;
     let mut total = readback.total().clone();
-    if finished.is_err() {
-        total
-            .problems
-            .push("the drain and capture allowance ran out before every slice was read".to_owned());
-    }
-    total.complete = finished.unwrap_or(false);
-    total.bytes = readback.bytes.load(Ordering::Relaxed);
-    total.statements = readback.statements.load(Ordering::Relaxed);
+    total.complete = !twice && unread.is_empty();
+    total.problems.extend(unread);
+    total.bytes = readback.reader.bytes();
+    total.statements = readback.reader.statements();
     total.seconds = started.elapsed().as_secs_f64();
     total
 }

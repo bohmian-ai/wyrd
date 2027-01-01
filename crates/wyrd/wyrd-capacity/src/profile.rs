@@ -956,7 +956,8 @@ pub(crate) mod fixture {
     /// `directory`. It exits 3 unless asked to presymbolicate, marks
     /// `<output>.ready` once it can be interrupted, and on interruption
     /// waits `save_seconds`, then saves the gzipped capture to its
-    /// `--output` with `kind`'s sidecar.
+    /// `--output` with `kind`'s sidecar. It idles in `wait`, because a shell
+    /// can lose an interrupt that arrives as it starts a foreground child.
     ///
     /// # Panics
     /// Panics when the script cannot be written or made executable.
@@ -974,7 +975,7 @@ pub(crate) mod fixture {
                  while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n[ -n \"$flag\" ] || exit 3\n\
                  capture='{}'\nsidecar='{}'\n\
                  trap 'rm -f \"$out.ready\"; sleep {}; printf %s \"$capture\" | gzip > \"$out\"; [ -z \"$sidecar\" ] || printf %s \"$sidecar\" > \"${{out%.gz}}.syms.json\"; exit 0' INT\n\
-                 : > \"$out.ready\"\nwhile :; do sleep 0.02; done\n",
+                 : > \"$out.ready\"\nwhile :; do sleep 0.02 & wait $!; done\n",
                 capture(&script),
                 sidecar(kind),
                 save_seconds

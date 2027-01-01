@@ -6,7 +6,7 @@
 //! times it for the overload phase, and the declared rate again for
 //! recovery, whose calls after [`RECOVERY_GRACE`] are judged. [`Schedule`]
 //! places every arrival in advance and [`open_loop`] launches each at its
-//! instant whatever the responses do: an arrival more than [`MISS_AFTER`]
+//! instant whatever the responses do: an arrival more than [`MISS_AFTER`](crate::gateway::schedule::MISS_AFTER)
 //! late is missed and one beyond [`MAX_IN_FLIGHT`] open calls is capped,
 //! //! never replayed or queued. Every call declares its mode's case and the
 //! phase that admitted it. Work, seconds, and CPU stop at the schedule's
@@ -45,6 +45,7 @@ use wyrd_client::transport::trace::with_benchmark_labels;
 use crate::gateway::run::{
     BUFFERED, Drain, Durable, Integrity, STREAM_END, STREAM_HEAD, SUCCEEDED, outcome_key, settle,
 };
+use crate::gateway::schedule::{Driven, Planned, Schedule, open_loop};
 use crate::gateway::workload::{Caller, CapturePolicy, Shape, Tenant, Timed, call, http};
 use crate::gateway::{Case, PROCESS, Result, param, shutdown};
 
@@ -61,9 +62,6 @@ pub const EDGE: Duration = Duration::from_secs(3);
 
 /// Calls the driver holds open at once; an arrival beyond it is capped.
 pub const MAX_IN_FLIGHT: usize = 16_384;
-
-/// Lateness past which an arrival is missed rather than sent late.
-pub const MISS_AFTER: Duration = Duration::from_millis(20);
 
 /// Warmed keys each tenant's arrivals rotate through.
 pub const KEYS_PER_TENANT: usize = 8;
@@ -275,126 +273,6 @@ pub fn cohort(population: &Population, phase: Period) -> Population {
     let streamed = population.only(mode(true).id(), phase.label());
     cohort.series.extend(streamed.series);
     cohort
-}
-
-/// Every arrival of a run of fixed-rate segments, placed in advance.
-#[derive(Debug, Clone)]
-pub struct Schedule {
-    /// Segments in order: aggregate rate and duration.
-    segments: Vec<(f64, Duration)>,
-}
-
-/// One scheduled arrival.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Planned {
-    /// Index across the whole schedule.
-    pub index: u64,
-    /// Its offset from the schedule's start.
-    pub offset: Duration,
-}
-
-impl Schedule {
-    /// The arrivals of `segments` in order, each `1 / rate` apart.
-    #[must_use]
-    pub const fn new(segments: Vec<(f64, Duration)>) -> Self {
-        Self { segments }
-    }
-
-    /// Every arrival in order: `rate * duration` per segment, rounded, the
-    /// first at the segment's start.
-    #[must_use]
-    pub fn planned(&self) -> Vec<Planned> {
-        let mut planned = Vec::new();
-        let mut start = Duration::ZERO;
-        for (rate, duration) in &self.segments {
-            let count = (rate * duration.as_secs_f64())
-                .round()
-                .to_u64()
-                .unwrap_or(0);
-            for step in 0..count {
-                planned.push(Planned {
-                    index: planned.len() as u64,
-                    offset: start + Duration::from_secs_f64(step as f64 / rate),
-                });
-            }
-            start += *duration;
-        }
-        planned
-    }
-}
-
-/// What the open-loop driver did with every scheduled arrival.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Driven {
-    /// Arrivals scheduled.
-    pub scheduled: u64,
-    /// Arrivals sent.
-    pub sent: u64,
-    /// Arrivals dropped for being more than [`MISS_AFTER`] late, or for
-    /// waking at or after the schedule's end, when measurement stopped.
-    pub missed: u64,
-    /// Arrivals dropped because [`MAX_IN_FLIGHT`] calls were open.
-    pub capped: u64,
-    /// Send lateness of each sent arrival, microseconds.
-    pub lateness_us: Vec<u64>,
-    /// Most calls open at once.
-    pub peak_in_flight: usize,
-}
-
-/// Launches every arrival of `schedule` from `start` as its instant comes,
-/// never waiting on a response: each sent arrival runs in `calls`, the
-/// measurement's owned task set, and holds one of `slots` (sized `cap`)
-/// until the future `launch` returns for it completes; an arrival whose
-/// wake comes at or after the schedule's end is missed, never sent. Returns
-/// once every sent call has completed. Dropping the future stops launching at once;
-/// calls still in flight stay in `calls` for their owner to abort and join.
-pub async fn open_loop<F, Fut>(
-    schedule: &Schedule,
-    start: Instant,
-    slots: Arc<Semaphore>,
-    cap: usize,
-    calls: &Mutex<JoinSet<()>>,
-    mut launch: F,
-) -> Driven
-where
-    F: FnMut(Planned) -> Fut,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let mut driven = Driven::default();
-    let end = start
-        + schedule
-            .segments
-            .iter()
-            .map(|(_, length)| *length)
-            .sum::<Duration>();
-    for planned in schedule.planned() {
-        let at = start + planned.offset;
-        tokio::time::sleep_until(at).await;
-        driven.scheduled += 1;
-        let woke = Instant::now();
-        let late = woke.saturating_duration_since(at);
-        if late > MISS_AFTER || woke >= end {
-            driven.missed += 1;
-            continue;
-        }
-        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-            driven.capped += 1;
-            continue;
-        };
-        driven.peak_in_flight = driven.peak_in_flight.max(cap - slots.available_permits());
-        driven.lateness_us.push(crate::gateway::run::micros(late));
-        driven.sent += 1;
-        let call = launch(planned);
-        let mut calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
-        while calls.try_join_next().is_some() {}
-        calls.spawn(async move {
-            call.await;
-            drop(slot);
-        });
-    }
-    let cap = u32::try_from(cap).unwrap_or(u32::MAX);
-    let _all = slots.acquire_many(cap).await;
-    driven
 }
 
 /// One completed call.
@@ -651,7 +529,8 @@ impl Observed {
                 scheduled: self.driven.scheduled,
                 sent: self.driven.sent,
                 completed: self.calls.len() as u64,
-                missed: self.driven.missed + self.driven.capped,
+                missed: self.driven.missed,
+                capped: Some(self.driven.capped),
                 lateness_p99_us: Percentiles::raw(&self.driven.lateness_us, 1.0).p99,
             }),
             ..Repetition::default()
@@ -853,9 +732,14 @@ impl Driver {
             );
             async move {
                 let caller = &callers[tenant][caller];
-                let timed =
-                    with_benchmark_labels(labels.0, labels.1, call(caller, &shape, body)).await;
+                let timed = with_benchmark_labels(
+                    labels.0,
+                    labels.1,
+                    call(caller, &shape, body, Some(&marker)),
+                )
+                .await;
                 let sends = upstream.take(&marker);
+                let started = timed.sent.into();
                 arrived
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -866,6 +750,7 @@ impl Driver {
                         timed,
                         sends,
                     });
+                Some(started)
             }
         };
         let schedule = phases.schedule(rate);
@@ -873,6 +758,12 @@ impl Driver {
         let arrived = std::mem::take(&mut *arrived.lock().unwrap_or_else(PoisonError::into_inner));
         (driven, arrived)
     }
+}
+
+/// The marker prefix of `step`'s calls in `phase`, of only the letters,
+/// digits and dashes its upstream echoes into a buffered answer.
+fn label(step: &Step, phase: Phase) -> String {
+    format!("{}-{phase:?}", step.id).replace(['(', ')'], "")
 }
 
 /// Reads [`Backlog`] every [`SAMPLE_EVERY`] from `start` until `stop`.
@@ -1017,7 +908,7 @@ impl Capacity {
         let timings = server.timings().await?;
         let (traffic, baseline) = Window::open(server).await?;
         let start = Instant::now() + LEAD;
-        let label = format!("{}-{phase:?}", step.id);
+        let label = label(step, phase);
         let driving = async {
             let driven = driver
                 .drive(
@@ -1042,7 +933,7 @@ impl Capacity {
         let ((driven, backlog, boundaries), usage, stopped) =
             traffic.measure(server, end, work).await?;
         let (driven, calls) = driven;
-        let drain = settle(server).await?;
+        let drain = settle(server, end).await?;
         let last = server.metrics().await?;
         if phase == Phase::Warmup {
             return Ok(Repetition::default());
@@ -1178,131 +1069,54 @@ impl Workload for Capacity {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use tokio::sync::Semaphore;
-    use tokio::task::JoinSet;
-    use tokio::time::Instant;
+    use secrecy::SecretString;
     use wyrd_benchmark::{Distribution, IntervalSeries};
     use wyrd_capacity::capacity::{Population, UNLABELLED, Usage};
-    use wyrd_capacity::experiment::Reading;
+    use wyrd_capacity::experiment::{Phase, Reading, Step};
+    use wyrd_capacity::gateway_upstream::PacedUpstream;
 
     use super::{
-        Arrived, Backlog, Driven, Observed, Ownership, Period, Phases, Schedule, backlog_growth,
-        contention, misattributed, open_loop, worst,
+        Arrived, Backlog, Driven, Observed, Ownership, PACING, Period, Phases, backlog_growth,
+        contention, label, misattributed, worst,
     };
     use crate::gateway::run::{BUFFERED, Drain, Integrity, STREAM_END, STREAM_HEAD, SUCCEEDED};
-    use crate::gateway::workload::{Outcome, Timed};
+    use crate::gateway::workload::{Caller, Outcome, Shape, Timed, call, http};
 
-    /// The last due arrival, waking past the schedule's end but within
-    /// [`super::MISS_AFTER`] behind a stalled call, is missed and never
-    /// sent, while every earlier call is still joined.
+    /// A contention call's marker comes back in its upstream's buffered and
+    /// streamed answers, so each is validated as that call's own.
     ///
     /// # Panics
     ///
-    /// Panics when an arrival is admitted after the end or a call is lost.
-    #[tokio::test(start_paused = true)]
-    async fn the_last_arrival_waking_after_the_end_is_missed() {
-        let calls = Mutex::new(JoinSet::new());
-        let done = Arc::new(AtomicU64::new(0));
-        let schedule = Schedule::new(vec![(100.0, Duration::from_secs(1))]);
-        let driven = open_loop(
-            &schedule,
-            Instant::now(),
-            Arc::new(Semaphore::new(1_000)),
-            1_000,
-            &calls,
-            |planned| {
-                let done = Arc::clone(&done);
-                async move {
-                    if planned.index == 98 {
-                        tokio::time::advance(Duration::from_millis(25)).await;
-                    }
-                    done.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            (driven.scheduled, driven.sent, driven.missed, driven.capped),
-            (100, 99, 1, 0)
-        );
-        assert_eq!(done.load(Ordering::SeqCst), 99);
+    /// Panics when the upstream cannot start or a call's answer is refused.
+    #[tokio::test]
+    async fn contention_markers_come_back_in_every_answer() {
+        wyrd_tls::install_crypto_provider().expect("install rustls crypto provider");
+        let upstream = PacedUpstream::start(PACING, 2).await.expect("upstream");
+        let key = SecretString::from("wyrd_sk_contention".to_owned());
+        let caller = Caller::at(http().expect("client"), &upstream.uri(), &key).expect("caller");
+        let step = Step::measured(crate::gateway::CONTENTION, serde_json::json!({}));
+        for (stream, expected) in [(false, PACING.buffered_bytes), (true, PACING.chunks)] {
+            let shape = Shape {
+                model: "bench-chat/gpt-4o".to_owned(),
+                stream,
+                request_bytes: 64,
+                expected,
+            };
+            let marker = format!("{}-{expected}", label(&step, Phase::Repetition(1)));
+            let timed = call(&caller, &shape, shape.body(&marker), Some(&marker)).await;
+            assert_eq!(timed.outcome, Outcome::Answered, "stream {stream}");
+        }
     }
 
-    /// Cancelling the scheduler before a later due arrival launches nothing
-    /// more, leaves the calls in flight in the measurement's owned set, and
-    /// aborting and joining that set, as finish does before its drain,
-    /// leaves no live call.
+    /// Arrivals spread contention 70/10/10/10 with both modes per tenant.
     ///
     /// # Panics
     ///
-    /// Panics when an arrival launches after cancellation or a call
-    /// outlives the join.
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_scheduler_launches_nothing_and_its_calls_are_joined() {
-        let calls = Mutex::new(JoinSet::new());
-        let launched = AtomicU64::new(0);
-        let live = Arc::new(());
-        let schedule = Schedule::new(vec![(10.0, Duration::from_secs(1))]);
-        let driving = open_loop(
-            &schedule,
-            Instant::now(),
-            Arc::new(Semaphore::new(100)),
-            100,
-            &calls,
-            |_| {
-                launched.fetch_add(1, Ordering::Relaxed);
-                let held = Arc::clone(&live);
-                async move {
-                    std::future::pending::<()>().await;
-                    drop(held);
-                }
-            },
-        );
-        let cut = tokio::time::timeout(Duration::from_millis(250), driving).await;
-        assert!(cut.is_err(), "the schedule outlasts the cut");
-        let at_cancel = launched.load(Ordering::Relaxed);
-        assert_eq!(at_cancel, 3, "arrivals at 0, 100, and 200 ms");
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(launched.load(Ordering::Relaxed), at_cancel);
-        assert_eq!(Arc::strong_count(&live), 4, "three calls stay owned");
-        calls
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown()
-            .await;
-        assert_eq!(Arc::strong_count(&live), 1, "no call outlives the join");
-    }
-
-    /// Open-loop arrivals keep the offered rate whatever responses do,
-    /// plan nothing in an arrivals-free tail, count a stalled driver's late
-    /// arrivals missed instead of bursting them, count arrivals over the
-    /// in-flight bound capped, and spread
-    /// contention 70/10/10/10 with both modes per tenant.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a schedule, split, or driver count is wrong.
+    /// Panics when a tenant's share or mode split is wrong.
     #[test]
-    fn arrivals_preserve_offered_rate_and_contention() {
-        let planned = Schedule::new(vec![
-            (100.0, Duration::from_secs(1)),
-            (50.0, Duration::from_secs(2)),
-        ])
-        .planned();
-        assert_eq!(planned.len(), 200);
-        assert_eq!(planned[100].offset, Duration::from_secs(1));
-        assert_eq!(planned[101].offset, Duration::from_millis(1_020));
-        let tailed = Schedule::new(vec![
-            (100.0, Duration::from_secs(1)),
-            (0.0, Duration::from_millis(20)),
-        ])
-        .planned();
-        assert_eq!(tailed.len(), 100, "an arrivals-free tail plans nothing");
-
+    fn arrivals_spread_contention_across_tenants() {
         let split: Vec<(usize, bool)> = (0..1_000).map(contention).collect();
         for (tenant, share) in [(0, 700), (1, 100), (2, 100), (3, 100)] {
             let mine: Vec<bool> = split
@@ -1317,69 +1131,6 @@ mod tests {
                 "tenant {tenant}"
             );
         }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .expect("a paused test runtime");
-        runtime.block_on(async {
-            let calls = Mutex::new(JoinSet::new());
-            let schedule = Schedule::new(vec![(100.0, Duration::from_secs(1))]);
-            let slow = || async { tokio::time::sleep(Duration::from_secs(5)).await };
-            let driven = open_loop(
-                &schedule,
-                Instant::now(),
-                Arc::new(Semaphore::new(1_000)),
-                1_000,
-                &calls,
-                |_| slow(),
-            )
-            .await;
-            assert_eq!(
-                (driven.scheduled, driven.sent, driven.missed, driven.capped),
-                (100, 100, 0, 0)
-            );
-            assert_eq!(driven.peak_in_flight, 100);
-            assert!(driven.lateness_us.iter().all(|late| *late == 0));
-            let schedule = Schedule::new(vec![(100.0, Duration::from_millis(100))]);
-            let driven = open_loop(
-                &schedule,
-                Instant::now(),
-                Arc::new(Semaphore::new(2)),
-                2,
-                &calls,
-                |_| slow(),
-            )
-            .await;
-            assert_eq!((driven.scheduled, driven.sent, driven.capped), (10, 2, 8));
-        });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("a test runtime");
-        runtime.block_on(async {
-            let calls = Mutex::new(JoinSet::new());
-            let schedule = Schedule::new(vec![(1_000.0, Duration::from_millis(100))]);
-            let driven = open_loop(
-                &schedule,
-                Instant::now(),
-                Arc::new(Semaphore::new(1_000)),
-                1_000,
-                &calls,
-                |planned| {
-                    if planned.index == 10 {
-                        std::thread::sleep(Duration::from_millis(60));
-                    }
-                    async {}
-                },
-            )
-            .await;
-            assert_eq!(driven.scheduled, 100);
-            assert!(driven.missed >= 30, "{driven:?}");
-            assert_eq!(driven.sent + driven.missed + driven.capped, 100);
-            assert!(driven.lateness_us.iter().all(|late| *late <= 20_000));
-        });
     }
 
     /// A 360 s repetition splits 240/60/60 with a 30 s unjudged recovery
@@ -1499,6 +1250,7 @@ mod tests {
                 events,
                 done: at(done_ms),
                 outcome,
+                request: None,
             },
             sends,
         }

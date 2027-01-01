@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012, REQ-013, REQ-014]
@@ -108,3 +108,130 @@ body. Keep Verification's existing default until 003. Deletion belongs to
    reports. Reuse entry 1's evidence where equivalent. A focused selection
    alone cannot establish five-case sweep coverage. Exercise targeted
    selection and preserve these results for 003 and 004.
+
+## Execution record
+
+Base `aa3a52366`. The maintainer limited macOS to implementation and
+functional checks; official benchmarks run later on Linux. So no `dist`
+build, Full-clock sweep or unpaced readback ran here. The runs below used
+non-LTO `release` binaries, a dirty tree and `--pace`, and are functional
+evidence only, never a performance result.
+
+### Functional runs on macOS, Fast clock
+
+| Case, pace | Verdict | Matched / expected, measured and warmup | Bytes read | Readback | Drain and capture |
+|---|---|---|---:|---:|---:|
+| `buffered-64kib-capture-metadata.c64`, 120/s | VALID (diagnostic) | 3,600 / 3,600 and 1,200 / 1,200 | 426,235 | 0.06 s | 13.4 s |
+| `buffered-64kib-capture-payload.c64`, 120/s | VALID (diagnostic) | 3,600 / 3,600 and 1,200 / 1,200 | 632,376,253 | 0.45 s | 14.4 s |
+| `streamed-1kib-capture-metadata.c1`, 120/s | INVALID: 27 arrivals never sent | 3,573 / 3,573 and 1,199 / 1,199 | 419,067 | 0.03 s | 12.8 s |
+| `buffered-64kib-capture-payload.c64`, 120/s, `--profile` | INVALID: 7 arrivals never sent, lateness p99 7.2 ms | 3,592 / 3,592 and 968 / 968 | 600,753,401 | 6.19 s | 25.1 s |
+| `buffered-64kib-capture-payload.c64`, 20/s | INVALID: 200 samples a window | 600 / 600 and 198 / 198 | 105,141,327 | 0.14 s | 12.9 s |
+| `streamed-1kib-capture-metadata.c64`, 20/s | INVALID: 200 samples a window | 600 / 600 and 200 / 200 | 71,931 | 0.02 s | 11.6 s |
+
+Sweeps `20270101t132126158z`, `20270101t132717536z` and `20270101t133111880z`,
+run as `scripts/benchmarks/l1.sh gateway --release --allow-dirty --pace <rate>
+--cases <ids>`. Every INVALID reason is a pacing or sample-floor rule doing its
+job; no call, body or capture was wrong in any run.
+
+### By entry
+
+1. **Implemented; unpaced proof deferred to Linux.** Each call carries an
+   8-digit marker in its request and its answer at unchanged sizes. After the
+   last drain the driver reads `bifrost.gateway.calls` by request id in bounded
+   slices and requires one record per answered call, with its own two bodies
+   under payload capture and neither under metadata capture. The fixture
+   control names the marked bodies, so older results are refused in
+   comparisons. `payload_bodies_reconcile_by_request_id` fails on a removed
+   body and on swapped requests or swapped responses alone. The unpaced Full
+   check of the 150 s allowance has not run; nothing samples, lowers the load
+   or extends the deadline, and a readback that runs out is INVALID.
+2. **Pass.** Gateway runs Fast by default and Full with `--soak`, for the
+   routine and explicit selections. `scripts/benchmarks/l1.sh` refuses a bad
+   category, flag or selector, and `--soak` outside Gateway, before building.
+   `category_listing_scripts_build_nothing` covers the refusals and that
+   Gateway makes one build and no SDK build. Verification and both Bifrost
+   categories keep their clocks.
+3. **Pass.** The 500 µs target is gone. Each window needs 1,000 samples for
+   each handoff, on c1 and c64 alike.
+4. **Pass.** `capacity compare` reads L1 sweeps and case records, and refuses
+   each incompatibility by name. Only a Full, clean, routine `dist` sweep with
+   every case VALID enters history. Five cases with 60,000-sample histograms
+   over five decades published under 1 MiB a file and rendered the same table
+   from history. Real case files are 367 to 382 KB.
+5. **Implemented; CPU profiles deferred to Linux.** The scheduler and its
+   tests moved to `gateway/schedule.rs`, which L2 now uses. Exactly 5 ms p99
+   lateness passes; more, or one missed or capped arrival, is INVALID. Pace
+   alone is diagnostic in records and tables. Bare `--profile` captured server
+   and driver heaps, which nobody has inspected: `pprof` is not installed here
+   (see [Round 1 repairs](#round-1-repairs)). Neither is `samply`: both CPU
+   captures left a note and changed no verdict. Symbolized CPU and heap
+   profiles remain unproven.
+6. **Deferred to Linux.** The five-case Fast and Full sweeps have not run.
+
+### Remaining on Linux
+
+- `mise run benchmark:l1:gateway` and `mise run benchmark:l1:gateway -- --soak`
+  on `dist`: five VALID cases and 15 windows on each clock.
+- Entry 1's unpaced Full readback of `buffered-64kib-capture-payload.c64` and
+  `buffered-1kib-capture-metadata.c64`, within 150 s.
+- CPU profiles of the 64 KiB pair with `samply` installed.
+- `pprof` inspection of the server and driver heaps of that run: live and
+  cumulative bytes and objects, with symbols.
+
+### Round 1 repairs
+
+Every fix is in `wyrd-capacity`; no production crate changed. The functional
+runs above predate these repairs and were not repeated: the repairs are proved
+by focused tests only. A paced run may now report more lateness, because
+lateness includes the time before the request starts.
+
+| Finding | Repair | Regression test |
+|---|---|---|
+| 1. Lateness at the wake-up | `open_loop` measures from the scheduled instant to the instant each request starts. An arrival that starts no request is missed. | `a_request_delayed_after_an_on_time_wake_invalidates_the_case`: an on-time wake is VALID at 5 ms and INVALID at 6 ms. `an_arrival_that_starts_no_request_is_missed` |
+| 2. Arrival evidence discarded | The record keeps `missed` and `capped` apart and each window's lateness histogram. `capacity report` renders all three from the file. | `a_late_or_unsent_arrival_invalidates_a_paced_case`, `the_lateness_distribution_survives_a_saved_case` |
+| 3. Malformed answers accepted | Marked buffered content must match byte for byte. A stream needs exact chunk content, one `stop`, no later choice, then one usage event, then `[DONE]`. | `corrupted_answers_are_wrong_at_the_same_marker_length_and_count` |
+| 4. Drain missed client work | The drain and its 60 s limit run from the admission stop. New criterion `drained-in-time` fails a longer drain even when its last read finds nothing left. | `a_drain_runs_from_the_admission_stop_and_expires_at_its_limit`: delayed calls, delayed outbox, and an empty read after expiry |
+| 5. Late persistence ignored | Direct `report` and `compare` of a case file apply the status and reasons of its entry in the sweep record beside it. A case file moved away from its sweep has no such entry and keeps its own verdict. | `persistence_failures_invalidate_the_row`, extended to both readers |
+
+Two further defects were found and fixed:
+
+- L2 `capacity` markers held parentheses, which the fixture does not echo, so
+  marker checking from Round 0 would have refused every buffered L2 answer.
+  `contention_markers_come_back_in_every_answer` covers it against the real
+  fixture.
+- Two profiler tests failed intermittently. The stand-in profiler's shell could
+  lose the interrupt (3 of 1,099 tries; 0 of 1,121 after the fix), and the test
+  guessed its startup at 500 ms. It now waits for the stand-in to report ready.
+
+**Heap inspection: not done.** `go`, `pprof` and `samply` are not on the path,
+and `mise which` finds neither `pprof` nor `go`. The captures in
+`target/benchmarks/l1/gateway/20270101t133111880z/` are the server's
+(217,607 bytes) and the driver's (38,958 bytes). Their contents are unverified,
+so this is deferred to Linux with the CPU profiles.
+
+Checks:
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked -p wyrd-capacity -p wyrd-dev-fixtures -E 'not test(pg_)'` | 258 passed, 8 skipped |
+| `cargo nextest run --locked -p wyrd-capacity -E 'test(profil)' --stress-count 15` | 15 of 15 iterations passed |
+| `cargo clippy --locked -p wyrd-capacity -p wyrd-dev-fixtures --all-targets -- -D warnings` | clean |
+| `cargo fmt --all --check`, `git diff --check` | clean |
+
+### Round 2 repair
+
+The stream check read each `data:` line as its own event, so a stream missing
+the blank line between two events still passed. `EventReader::push` in
+`gateway/workload.rs` now joins an event's data lines with newlines and
+validates them as one payload. It also refuses any event line that is not data.
+
+`a_stream_missing_an_event_separator_is_wrong` takes the fixture's own stream
+and removes each of its five separators in turn, keeping every data line, the
+marker and the order. Each is refused, as is a non-data line, and the unchanged
+stream passes.
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked -p wyrd-capacity --bin capacity -E 'test(gateway::workload)'` | 7 passed |
+| `cargo clippy --locked -p wyrd-capacity --all-targets -- -D warnings` | clean |
+| `cargo fmt --all --check`, `git diff --check` | clean |

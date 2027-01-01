@@ -10,7 +10,8 @@ whoever runs it.
 - ALWAYS run L1 through its category task, `mise run
   benchmark:l1:<verification|gateway|bifrost-writes|bifrost-reads>`, narrowed only with its
   documented flags: `--list-cases`, `--cases <id>[,<id>...]`,
-  `--profile [cpu|heap|both]`, `--allow-dirty`, and Gateway's `--pace`.
+  `--profile [cpu|heap|both]`, `--allow-dirty`, and Gateway's `--soak` and
+  `--pace`.
   Run L2 through `mise run bench:l2:<engine>` with its documented flags
   (`--steps`, `--profile`, `--smoke`, `--allow-dirty`).
   Run ClickBench through `mise run benchmark:bifrost:clickbench -- <flags>`
@@ -43,9 +44,10 @@ whoever runs it.
   which renders the same table), then add interpretation in prose below it. Read a case's full
   evidence with `capacity report <case-record.json>`.
 - Report an L2 run by pasting its `capacity report <record.json>` output.
-  Compare two L2 runs with `capacity compare <before.json> <after.json>`
-  and paste its output as the Comparison; `mise run bench:results` charts a
-  metric across history. L1 case records have no comparison reader yet.
+  Compare two L2 runs, or two L1 sweeps or case records, with
+  `capacity compare <before.json> <after.json>` and paste its output as the
+  Comparison; it refuses runs that were not measured the same way.
+  `mise run bench:results` charts an L2 metric across history.
 - `capacity report` shows every series the server records for each step. A
   value the run keeps but the report omits is a reader defect: extend the
   reader.
@@ -76,13 +78,13 @@ order and nothing else:
    L2 run, the `capacity report <record.json>` output, pasted unedited. For
    a profiled run, also the `capacity profile` output for the frames the
    answer relies on.
-4. **Comparison.** For an L2 run, the named earlier record it is compared
+4. **Comparison.** The named earlier record the run is compared
    against (same task, same flags, same host), and for each metric the
    answer relies on: before, after, change, and whether the change is
    outside the repetitions' spread: the `capacity compare <before.json>
-   <after.json>` output, pasted unedited. Compare only VALID records. For an
-   L1 sweep, write "not available": the L1 comparison methodology is not
-   defined yet.
+   <after.json>` output, pasted unedited. Compare only VALID records. Without a
+   comparable earlier record, write "not available" and report the absolute
+   values alone.
 5. **Answer.** The conclusion in plain words, tied to the numbers above.
 6. **Unproven.** What the run does not show, and what would show it.
 
@@ -123,7 +125,8 @@ whether an existing reading already answers the question.
 `benchmarks/history/` is the `benchmark-records` branch. A clean,
 unprofiled, full L2 run enters it. Every L1 sweep writes its sweep and case
 records under `target/benchmarks/l1/<category>/<sweep>/`; a clean, unprofiled
-routine sweep (no `--cases` or `--pace`) whose every case is VALID is
+routine sweep on the full clock (no `--cases` or `--pace`, and Gateway with
+`--soak`) whose every case is VALID is
 published to history as `l1/<category>/<sweep>-<sha9>/`, holding
 `sweep.json` and its case records without their artifact directories;
 commit it on `benchmark-records` yourself. L1 records never feed L2

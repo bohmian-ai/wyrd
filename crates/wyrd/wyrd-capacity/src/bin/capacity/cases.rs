@@ -13,6 +13,7 @@
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
 use wyrd_capacity::experiment::{Allowances, Engine};
 use wyrd_capacity::profile::ProfileMode;
 
@@ -29,6 +30,36 @@ pub enum Category {
     BifrostWrites,
     /// Bifrost queries over each storage tier.
     BifrostReads,
+}
+
+/// How long a case warms up and measures; nothing else differs between two
+/// clocks of one case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Clock {
+    /// 10 s of warmup, then three 10 s windows: iterating on a change.
+    Fast,
+    /// The category's whole clock, the only one history accepts.
+    Full,
+}
+
+impl Clock {
+    /// The clock's label, and its `capacity case --clock` value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Full => "full",
+        }
+    }
+
+    /// The clock [`Self::name`] names.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Fast, Self::Full]
+            .into_iter()
+            .find(|clock| clock.name() == name)
+    }
 }
 
 /// One registered L1 case.
@@ -86,7 +117,7 @@ pub const SHARED_FAMILY: &str = "production";
 pub const LOAD_SECONDS: u64 = 480;
 
 /// Flags a category command accepts beside `--cases` and `--profile`.
-const SWITCHES: [&str; 2] = ["--list-cases", "--allow-dirty"];
+const SWITCHES: [&str; 3] = ["--list-cases", "--allow-dirty", "--soak"];
 
 impl Category {
     /// Every category, in documentation order.
@@ -126,13 +157,33 @@ impl Category {
         }
     }
 
-    /// The phase envelope every case of the category runs inside: the
-    /// writes clock for Bifrost writes, the standard L1 clock otherwise.
+    /// The clock a sweep runs on, with `--soak` when `soak`: Gateway
+    /// iterates on the fast clock and soaks on the full one; every other
+    /// category has only its full clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for `soak` in a category with one clock.
+    pub fn clock(self, soak: bool) -> Result<Clock, String> {
+        match (self, soak) {
+            (Self::Gateway, false) => Ok(Clock::Fast),
+            (Self::Gateway, true) | (_, false) => Ok(Clock::Full),
+            (_, true) => Err(format!(
+                "--soak is not a {} flag: its sweep always runs the full clock",
+                self.name()
+            )),
+        }
+    }
+
+    /// The phase envelope every case of the category runs inside on `clock`:
+    /// the writes envelope for Bifrost writes, which has no fast clock, and
+    /// the L1 one otherwise.
     #[must_use]
-    pub const fn allowances(self) -> Allowances {
-        match self {
-            Self::BifrostWrites => Allowances::L1_WRITES,
-            Self::Verification | Self::Gateway | Self::BifrostReads => Allowances::L1,
+    pub const fn allowances(self, clock: Clock) -> Allowances {
+        match (self, clock) {
+            (Self::BifrostWrites, _) => Allowances::L1_WRITES,
+            (_, Clock::Fast) => Allowances::L1_FAST,
+            (_, Clock::Full) => Allowances::L1,
         }
     }
 
@@ -252,12 +303,12 @@ impl Case {
         self.family == SHARED_FAMILY
     }
 
-    /// The phase allowances one case is judged against: its category's,
-    /// except that a shared case's setup is the shared load's
+    /// The phase allowances one case is judged against on `clock`: its
+    /// category's, except that a shared case's setup is the shared load's
     /// [`LOAD_SECONDS`].
     #[must_use]
-    pub fn allowances(&self) -> Allowances {
-        let allowances = self.category.allowances();
+    pub fn allowances(&self, clock: Clock) -> Allowances {
+        let allowances = self.category.allowances(clock);
         if self.shared() {
             Allowances {
                 setup_seconds: LOAD_SECONDS,
@@ -342,6 +393,8 @@ pub struct Selection {
     pub cases: Vec<Case>,
     /// Whether `--cases` selected them; otherwise the routine sweep.
     pub explicit: bool,
+    /// The clock every case runs on.
+    pub clock: Clock,
     /// The `--profile` mode, when profiling.
     pub profile: Option<ProfileMode>,
     /// Flags every case receives unchanged, such as `--allow-dirty` and
@@ -357,7 +410,8 @@ pub struct Selection {
 /// # Errors
 ///
 /// Returns a message for an unknown flag, an invalid `--profile`, a
-/// `--list-cases` combined with a selection, or an unknown, ambiguous,
+/// `--soak` the category has no clock for, a `--list-cases` combined with a
+/// selection, or an unknown, ambiguous,
 /// empty or repeated selector; nothing is built or launched.
 pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, String> {
     let valued: Vec<&str> = ["--cases"]
@@ -373,6 +427,8 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
     crate::levels::known(arguments, &valued, &SWITCHES)?;
     let profile = crate::levels::profile(arguments)?;
     let listing = arguments.iter().any(|argument| argument == "--list-cases");
+    let soak = arguments.iter().any(|argument| argument == "--soak");
+    let clock = category.clock(soak)?;
     let selected = flags::list(
         arguments,
         "--cases",
@@ -390,7 +446,7 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
             .unwrap_or(message)
     })?;
     if listing {
-        if selected.is_some() || profile.is_some() {
+        if selected.is_some() || profile.is_some() || soak {
             return Err("--list-cases runs nothing and takes no other flag".to_owned());
         }
         return Ok(Request::List);
@@ -410,6 +466,7 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
         category,
         cases: Case::units(&cases).concat(),
         explicit,
+        clock,
         profile,
         forwarded,
     }))
@@ -417,7 +474,8 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, Request, Selection, resolve};
+    use super::{Category, Clock, Request, Selection, resolve};
+    use wyrd_capacity::experiment::{Allowances, Level};
     use wyrd_capacity::profile::ProfileMode;
 
     /// A category command line of `rest` after the program name.
@@ -642,8 +700,63 @@ mod tests {
         assert!(refused(Category::Verification, &["--pace", "10"]).contains("unknown argument"));
     }
 
+    /// `--soak` changes only Gateway's clock: the same five routine cases,
+    /// and any explicit selection in its order, warm up 10 s and measure
+    /// 3 × 10 s by default and 30 s and 3 × 30 s with it, under the same
+    /// deadlines. Every other category keeps its one clock and refuses
+    /// `--soak`.
+    #[test]
+    fn soak_changes_only_the_gateway_clock() {
+        let targeted = "streamed-1kib-capture-metadata.c1,buffered-1kib-capture-metadata.c64,buffered-64kib-capture-payload.c1,buffered-64kib-capture-metadata.c1";
+        for rest in [&[][..], &["--cases", targeted]] {
+            let fast = sweep(Category::Gateway, rest);
+            let full = sweep(Category::Gateway, &[rest, &["--soak"]].concat());
+            assert_eq!((fast.clock, full.clock), (Clock::Fast, Clock::Full));
+            if !rest.is_empty() {
+                assert_eq!(selectors(&fast).join(","), targeted);
+            }
+            assert_eq!(
+                full,
+                Selection {
+                    clock: Clock::Full,
+                    ..fast
+                }
+            );
+        }
+        let clock = |clock| {
+            let timing = Level::case_timing(Category::Gateway.allowances(clock));
+            (
+                timing.warmup_seconds,
+                timing.repetitions,
+                timing.repetition_seconds,
+            )
+        };
+        assert_eq!(clock(Clock::Fast), (10, 3, 10));
+        assert_eq!(clock(Clock::Full), (30, 3, 30));
+        assert_eq!(
+            Allowances {
+                warmup_seconds: 30,
+                measurement_seconds: 90,
+                ..Category::Gateway.allowances(Clock::Fast)
+            },
+            Category::Gateway.allowances(Clock::Full)
+        );
+        for category in [
+            Category::Verification,
+            Category::BifrostWrites,
+            Category::BifrostReads,
+        ] {
+            assert_eq!(sweep(category, &[]).clock, Clock::Full);
+            let first = category.cases()[0].selector();
+            assert_eq!(sweep(category, &["--cases", &first]).clock, Clock::Full);
+            let refused = resolve(category, &line(&["--soak"])).expect_err("one clock");
+            assert!(refused.contains("--soak is not a"), "{refused}");
+        }
+        assert!(resolve(Category::Gateway, &line(&["--list-cases", "--soak"])).is_err());
+    }
+
     /// Every profile option applies through the same selection, with and
-    /// without `--cases`, and only changes the mode.
+    /// without `--cases`, on either clock, and only changes the mode.
     #[test]
     fn profiles_apply_with_and_without_selection() {
         for (flag, mode) in [
@@ -657,6 +770,9 @@ mod tests {
             let routine = sweep(Category::Gateway, &rest);
             assert_eq!(routine.profile, Some(mode));
             assert_eq!(routine.cases, Category::Gateway.routine());
+            rest.extend(["--soak"]);
+            let soaked = sweep(Category::Gateway, &rest);
+            assert_eq!((soaked.profile, soaked.clock), (Some(mode), Clock::Full));
             rest.extend(["--cases", "buffered-64kib-capture-payload.c1"]);
             let targeted = sweep(Category::Gateway, &rest);
             assert_eq!(targeted.profile, Some(mode));
@@ -723,10 +839,13 @@ mod tests {
             super::Case::plan_arguments(&units[1], &[]),
             ["capacity", "hot", "--steps", "point-staged-c1"]
         );
-        assert_eq!(units[0][0].allowances().setup_seconds, super::LOAD_SECONDS);
         assert_eq!(
-            units[1][0].allowances(),
-            Category::BifrostReads.allowances()
+            units[0][0].allowances(Clock::Full).setup_seconds,
+            super::LOAD_SECONDS
+        );
+        assert_eq!(
+            units[1][0].allowances(Clock::Full),
+            Category::BifrostReads.allowances(Clock::Full)
         );
     }
 }

@@ -41,6 +41,7 @@ mod flags;
 mod gateway;
 mod levels;
 mod query;
+mod readback;
 mod summary;
 mod sweep;
 mod verification;
@@ -263,7 +264,7 @@ mod tests {
     use loopback::{answered, serving};
 
     use super::dispatch;
-    use crate::cases::Category;
+    use crate::cases::{Category, Clock};
     use crate::levels::{self, Context};
     use crate::sweep;
     use crate::{gateway, query, verification};
@@ -364,6 +365,7 @@ mod tests {
                 sent: 10_000,
                 completed: 10_000,
                 missed: 0,
+                capped: None,
                 lateness_p99_us: Some(100.0),
             }),
             ..Repetition::default()
@@ -597,7 +599,13 @@ mod tests {
         let arguments = crate::cases::Case::plan_arguments(&[case], &[]);
         let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
         let mut declaration = declare(category.engine(), Level::One, &rest, HOST, &repository());
-        sweep::narrow(&mut declaration, &[case.id], case.allowances(), false).expect("narrows");
+        sweep::narrow(
+            &mut declaration,
+            &[case.id],
+            case.allowances(Clock::Full),
+            false,
+        )
+        .expect("narrows");
         let (record, _) = execute(declaration, script).await;
         crate::summary::CaseRecord {
             protocol: crate::summary::CASE_PROTOCOL.to_owned(),
@@ -632,7 +640,7 @@ mod tests {
     /// Runs `records` as the sweep `rest` of `category` under `root`, each
     /// launch returning the next record, and returns the sweep and its
     /// record.
-    async fn saved_sweep(
+    pub(crate) async fn saved_sweep(
         category: Category,
         rest: &[&str],
         root: &Path,
@@ -828,9 +836,10 @@ mod tests {
         assert_eq!(lines[0], "L1 bifrost-writes sweep");
         assert_eq!(lines[2], "Coverage: targeted selection of 2 cases");
         assert_eq!(lines[3], "Mode: standard");
-        assert_eq!(lines[4], format!("Sweep: {}", path.display()));
+        assert_eq!(lines[4], "Clock: full");
+        assert_eq!(lines[5], format!("Sweep: {}", path.display()));
         assert_eq!(
-            lines[6],
+            lines[7],
             "| Case | Status | Throughput | Server CPU per unit | Headline latency | Input | Target | Record |"
         );
         let rows = |printed: &str| -> Vec<String> {
@@ -1020,12 +1029,20 @@ mod tests {
             "a historical record calibrates"
         );
         assert!(legacy.compare(&legacy).is_ok());
+        let old = root.path().join("legacy.json");
+        std::fs::write(&old, serde_json::to_vec(&legacy).expect("json")).expect("saved");
+        assert!(
+            levels::compare(&path, &old)
+                .expect_err("one L1 record")
+                .contains("earlier experiment record")
+        );
+        let earlier = legacy.clone();
         legacy.lifecycle.clone_from(&engine.lifecycle);
         assert!(
             query::calibrate(std::slice::from_ref(&legacy), &base).is_err(),
             "a case-protocol record never calibrates"
         );
-        assert!(legacy.compare(&legacy).is_err());
+        assert!(earlier.compare(&legacy).is_err());
     }
 
     /// Previous performance targets apply in neither ordinary nor profiled
@@ -1188,12 +1205,14 @@ mod tests {
     /// lists from the registry without a prepared driver and without
     /// building: in a checkout holding only the script and the registry,
     /// with `cargo` and `mise` replaced by stubs that record any call, it
-    /// prints exactly the driver's listing, and `--list-cases` with another
-    /// flag is refused; neither calls a stub.
+    /// prints exactly the driver's listing, and a bad category, flag or
+    /// selector is refused; neither calls a stub. An accepted Gateway
+    /// command line makes the one optimized build, never an SDK one.
     ///
     /// # Panics
     ///
-    /// Panics when a listing differs or a build tool is called.
+    /// Panics when a listing differs, a build tool is called for a refused
+    /// command line, or an accepted one prepares anything else.
     #[test]
     fn category_listing_scripts_build_nothing() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1212,7 +1231,10 @@ mod tests {
             let stub = stubs.path().join(tool);
             std::fs::write(
                 &stub,
-                format!("#!/bin/sh\necho {tool} >> '{}'\nexit 1\n", calls.display()),
+                format!(
+                    "#!/bin/sh\necho {tool} \"$@\" >> '{}'\nexit 1\n",
+                    calls.display()
+                ),
             )
             .expect("stub");
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
@@ -1244,11 +1266,79 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&refused.stderr)
         );
+        for (arguments, named) in [
+            (&["gateways"][..], "not a category"),
+            (&["gateway", "--cases", "point-c1"], "`point-c1`"),
+            (&["gateway", "--cases", ""], "needs a value"),
+            (&["bifrost-reads", "--cases", "point-c1"], "ambiguous"),
+            (
+                &[
+                    "bifrost-reads",
+                    "--cases",
+                    "full-scan-c1,production/full-scan-c1",
+                ],
+                "full-scan-c1`",
+            ),
+            (
+                &[
+                    "verification",
+                    "--cases",
+                    "direct-verify-c1,direct-verify-c1",
+                ],
+                "more than once",
+            ),
+            (&["verification", "--soak"], "--soak"),
+            (
+                &["verification", "--soak", "--cases", "queued-verify-d64"],
+                "--soak",
+            ),
+            (&["bifrost-writes", "--soak"], "--soak"),
+            (&["verification", "--pace", "10"], "--pace"),
+            (&["gateway", "--profile", "wall"], "wall"),
+            (&["gateway", "--steps", "x"], "--steps"),
+        ] {
+            let refused = listing(arguments);
+            assert_eq!(refused.status.code(), Some(2), "{arguments:?}");
+            let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+            assert!(said.contains(named), "{arguments:?}: {said}");
+        }
         assert!(
             !calls.exists(),
             "a build tool was called: {}",
             std::fs::read_to_string(&calls).unwrap_or_default()
         );
+
+        let logged =
+            |name: &str| format!("#!/bin/sh\necho {name} \"$@\" >> '{}'\n", calls.display());
+        std::fs::write(stubs.path().join("mise"), logged("mise")).expect("stub");
+        let driver = checkout.path().join("target/profiling/dist/capacity");
+        std::fs::create_dir_all(driver.parent().expect("parent")).expect("directory");
+        std::fs::write(&driver, logged("capacity")).expect("driver");
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        for flags in [
+            &[][..],
+            &["--soak"],
+            &[
+                "--cases",
+                "streamed-1kib-capture-metadata.c1,buffered-1kib-capture-metadata.c64",
+                "--soak",
+            ],
+            &["--pace", "50", "--profile", "--allow-dirty"],
+        ] {
+            let _ = std::fs::remove_file(&calls);
+            let arguments: Vec<&str> = std::iter::once("gateway")
+                .chain(flags.iter().copied())
+                .collect();
+            assert!(listing(&arguments).status.success(), "{arguments:?}");
+            assert_eq!(
+                std::fs::read_to_string(&calls).expect("calls"),
+                format!(
+                    "mise run bench:build\ncapacity l1 {}\n",
+                    arguments.join(" ")
+                )
+            );
+        }
     }
 
     /// Every registered L1 case is a measured step its engine declares when
@@ -1270,8 +1360,13 @@ mod tests {
                     let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
                     let mut declaration =
                         declare(category.engine(), Level::One, &rest, HOST, &root);
-                    sweep::narrow(&mut declaration, &[case.id], case.allowances(), false)
-                        .expect("narrows");
+                    sweep::narrow(
+                        &mut declaration,
+                        &[case.id],
+                        case.allowances(Clock::Full),
+                        false,
+                    )
+                    .expect("narrows");
                     if let Some(timing) = declaration.controls.get_mut("timing") {
                         timing["timer_resolution_ns"] = json!("measured on this host");
                     }
@@ -1289,7 +1384,10 @@ mod tests {
                     case.selector()
                 );
                 assert_eq!(declaration.experiment, case.family, "{}", case.selector());
-                assert_eq!(declaration.timing, Level::case_timing(case.allowances()));
+                assert_eq!(
+                    declaration.timing,
+                    Level::case_timing(case.allowances(Clock::Full))
+                );
                 assert_eq!(declaration.selection, None);
                 assert!(
                     declaration
@@ -1788,19 +1886,11 @@ mod tests {
         shapes.extend(sweep("buffered-64kib-capture-payload", ".", &clients));
         assert_eq!(steps(&gateway, true), shapes);
         assert_eq!(
-            applies(&gateway, "overhead-p99"),
-            [
-                "buffered-1kib-capture-metadata.c64",
-                "streamed-1kib-capture-metadata.c64",
-                "buffered-64kib-capture-metadata.c64",
-                "buffered-64kib-capture-payload.c64"
-            ]
-        );
-        assert_eq!(
-            applies(&gateway, "overhead-end-p99"),
-            ["streamed-1kib-capture-metadata.c64"]
+            applies(&gateway, "overhead-end-samples"),
+            sweep("streamed-1kib-capture-metadata", ".", &clients)
         );
         for every in [
+            "overhead-samples",
             "capture-lost",
             "capture-shed",
             "capture-per-arrival",

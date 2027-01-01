@@ -5,7 +5,7 @@ status: superseded
 ---
 
 # Jev and DeepSeek gateway providers
-Superseded by [gateway provider expansion](../../active/gateway-provider-expansion/spec.md). Jev already ships.
+Superseded by [gateway provider expansion](../../completed/2027/gateway-provider-expansion.md). Jev already ships.
 
 ## Intent
 

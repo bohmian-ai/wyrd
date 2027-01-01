@@ -110,6 +110,26 @@ Repeat steps 1 and 2 with that provider's key and authentication:
 | Anthropic | `anthropic` | `{"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}}` |
 | Gemini | `gemini` | `{"api_key_header": {"header": "x-goog-api-key", "credential": "gemini-key"}}` |
 
+With one provider key in an environment variable, a single command does both steps. This one offers DeepSeek:
+
+```bash
+wyrd gateway deployment put deepseek --adapter deepseek --model deepseek-flash \
+  --credential deepseek-key --api-key-env DEEPSEEK_API_KEY
+```
+
+It prints the stored deployment, with the key redacted. `--api-key-env` takes the variable's name, so the key never appears in the command. Run it again after changing the variable to replace the key.
+
+Then call `deepseek/deepseek-flash` from the OpenAI client in step 4, with Chat Completions or Responses. DeepSeek stores nothing, so send the full conversation each time:
+
+- Wyrd refuses `store=True`, `previous_response_id`, and any Responses tool that is not a function.
+- When you return a tool result, send back the assistant message you received, including its `reasoning_content`. DeepSeek refuses the turn without it.
+
+<Aside type="note" title="Record DeepSeek's price yourself">
+
+DeepSeek charges by time of day, which Wyrd's price catalog can't value, so its calls have no cost until an administrator records a price in the governance policy. A policy that rejects unknown cost refuses them.
+
+</Aside>
+
 ## Find a model for your request
 
 Ask the server which models you may call and which request features work together on each one:

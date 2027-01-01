@@ -46,8 +46,10 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 Base: `2d5fbc8abde94517d2393f17e4b20b42b0fed2a0`. Pinned reader:
 `25287f079e5e89c937bc017d795c652301a009ee`. Final code commit:
-`68b83a5ff4`; the later commit changes this file only. Round 1 review findings were
-fixed after `3a091d760a`; the checks below say which commit each ran on.
+`68b83a5ff4`; later commits change documentation only. Round 1 review findings were
+fixed after `3a091d760a`; the checks below say which commit each ran on. Round 2
+corrected the setup guide, which had promised a refusal even where a configured
+fallback serves the call. Only `docs:check` and `git diff --check` were rerun for it.
 
 - **Design.** `grok` leaves the `wyrd-spec` list of read-only identities; `mistral`
   and `meta` stay on it. `providers/grok.rs` holds only the supplier's decisions.

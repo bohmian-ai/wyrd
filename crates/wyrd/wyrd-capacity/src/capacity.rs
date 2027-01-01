@@ -21,6 +21,10 @@
 //! reading the OS cannot supply, a counter that went backwards, or a lost
 //! process is `None`, never zero use.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
+pub mod schedule;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1454,21 +1458,18 @@ mod tests {
         assert_eq!(Percentiles::raw(&[], 1.0).p50, None);
     }
 
-    /// A snapshot window is invalid for every dropped, mislabelled, refused,
-    /// or inconsistent observation and for a short or extra count, and keeps
-    /// its standard metrics, an unregistered one missing; one case
-    /// and phase never satisfies another's count; scanned facts average as
-    /// bounds of their bucketed totals and a query without one is missing,
-    /// never zero.
+    /// The distribution of `samples`.
     ///
     /// # Panics
     ///
-    /// Panics when a reason, count, or reading is wrong.
-    #[test]
-    fn snapshot_windows_keep_classes_and_scans_apart() {
-        let durations =
-            |samples: &[u64]| Distribution::of_durations(samples).expect("in-range samples");
-        let series = |case: &str, phase: &str, samples: &[u64], out_of_range| IntervalSeries {
+    /// Panics when a sample is out of range.
+    fn durations(samples: &[u64]) -> Distribution {
+        Distribution::of_durations(samples).expect("in-range samples")
+    }
+
+    /// Successful query timings of `samples` and `out_of_range` more.
+    fn series(case: &str, phase: &str, samples: &[u64], out_of_range: u64) -> IntervalSeries {
+        IntervalSeries {
             boundary: "bifrost.query".to_owned(),
             outcome: "success".to_owned(),
             case: case.to_owned(),
@@ -1480,8 +1481,12 @@ mod tests {
             missing_excluded: 0,
             out_of_range,
             negative_residual: 0,
-        };
-        let scan = |rows: &[u64], missing_rows| IntervalScan {
+        }
+    }
+
+    /// The scans of point lookups reading `rows`, `missing_rows` unreported.
+    fn scan(rows: &[u64], missing_rows: u64) -> IntervalScan {
+        IntervalScan {
             outcome: "success".to_owned(),
             case: "point-lookup".to_owned(),
             phase: "steady".to_owned(),
@@ -1491,8 +1496,17 @@ mod tests {
             missing_rows,
             missing_bytes: 0,
             out_of_range: 0,
-        };
-        let interval = |series, scans, dropped, invalid_labels| BenchmarkInterval {
+        }
+    }
+
+    /// One window of `series` and `scans`, without standard metrics.
+    fn interval(
+        series: Vec<IntervalSeries>,
+        scans: Vec<IntervalScan>,
+        dropped: u64,
+        invalid_labels: u64,
+    ) -> BenchmarkInterval {
+        BenchmarkInterval {
             process: "p".to_owned(),
             nanos: 1,
             series,
@@ -1501,7 +1515,18 @@ mod tests {
             held: std::collections::BTreeMap::new(),
             dropped,
             invalid_labels,
-        };
+        }
+    }
+
+    /// A snapshot window is invalid for a short or extra count, one case and
+    /// phase never satisfies another's count, and scanned facts average as
+    /// bounds of their bucketed totals.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a reason, count, or reading is wrong.
+    #[test]
+    fn snapshot_windows_keep_classes_and_scans_apart() {
         let mut mixed = Population::from_interval(interval(
             vec![
                 series("point-lookup", "steady", &[3, 5], 0),
@@ -1548,7 +1573,18 @@ mod tests {
             "neither another class nor another phase satisfies a cohort's count"
         );
         assert_eq!(mixed.reconciliation[1].recorded, 1);
+    }
 
+    /// A snapshot window is invalid for every dropped, mislabelled, refused,
+    /// or inconsistent observation, and keeps its standard metrics, an
+    /// unregistered one missing; a query without its scan fact is missing,
+    /// never zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a reason or reading is wrong.
+    #[test]
+    fn snapshot_windows_name_every_broken_observation() {
         let mut broken = interval(
             vec![series(UNLABELLED, UNLABELLED, &[1], 1)],
             vec![scan(&[3], 1)],

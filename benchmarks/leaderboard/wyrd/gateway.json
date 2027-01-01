@@ -1,0 +1,28 @@
+{
+  "deployments": {
+    "credentials": [
+      {
+        "name": "documents-key",
+        "provider": "documents",
+        "source": {"managed_secret": {"secret": "${PROVIDER_KEY}"}}
+      }
+    ],
+    "deployments": [
+      {
+        "name": "documents",
+        "adapter": {"openai_compatible": {"base_url": "${PROVIDER_URL}/v1"}},
+        "auth": {"bearer": {"credential": "documents-key"}},
+        "models": ["doc-model", "other-model"],
+        "capabilities": ["chat_completions"],
+        "access": "granted"
+      }
+    ]
+  },
+  "capture": {"mode": "metadata", "payload_fields": []},
+  "role": {
+    "operations": [{"resource": "gateway", "action": "invoke"}],
+    "description": "Invokes one gateway model."
+  },
+  "caller_scope": {"gateway": {"model": {"deployment": "documents", "model": "doc-model"}}},
+  "outsider_scope": {"gateway": {"model": {"deployment": "documents", "model": "other-model"}}}
+}

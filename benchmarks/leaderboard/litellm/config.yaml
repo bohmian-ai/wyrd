@@ -1,0 +1,24 @@
+model_list:
+  - model_name: doc-model
+    litellm_params:
+      model: openai/doc-model
+      api_base: ${PROVIDER_URL}/v1
+      api_key: os.environ/PROVIDER_KEY
+  - model_name: other-model
+    litellm_params:
+      model: openai/other-model
+      api_base: ${PROVIDER_URL}/v1
+      api_key: os.environ/PROVIDER_KEY
+litellm_settings:
+  cache: false
+  num_retries: 0
+  request_timeout: 30
+  telemetry: false
+router_settings:
+  disable_cooldowns: true
+  num_retries: 0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  disable_spend_logs: false
+  store_prompts_in_spend_logs: false

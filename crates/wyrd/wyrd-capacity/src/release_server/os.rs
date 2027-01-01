@@ -3,6 +3,8 @@
 //! `sysinfo` so every supported OS shares one implementation. A reading the
 //! OS cannot supply is `None`, never zero.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,7 +122,8 @@ pub(crate) fn process_started(pid: u32) -> Option<u64> {
 
 /// Seconds of user plus system CPU this process has used, or `None` when
 /// unreadable.
-pub(crate) fn self_cpu_seconds() -> Option<f64> {
+#[must_use]
+pub fn self_cpu_seconds() -> Option<f64> {
     process_cpu_usec(std::process::id()).map(|usec| usec as f64 / 1e6)
 }
 

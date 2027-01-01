@@ -66,5 +66,12 @@ name = "capacity"
 path = "src/bin/capacity/main.rs"
 bench = false
 
+# The opt-in Gateway leaderboard, run only through
+# `mise run benchmark:gateway:leaderboard`.
+[[bin]]
+name = "leaderboard"
+path = "src/bin/leaderboard/main.rs"
+bench = false
+
 [lints]
 workspace = true

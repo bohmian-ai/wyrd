@@ -1,0 +1,25 @@
+services:
+  # The persistent collector HTTP Log posts every call's metadata to.
+  collector:
+    image: timberio/vector:0.64.0-alpine@sha256:27d3b143120b514d456d5bb0efbce544971321cbefe158c57995506fe45608c7
+    network_mode: host
+    volumes:
+      - ${CONFIG_DIR}/vector.yaml:/etc/vector/vector.yaml:ro
+      - data:/var/lib/vector
+  gateway:
+    image: kong/kong-gateway:3.17.0.0@sha256:dd9571f5b32fa8c5d288e9c459fbe65f9c3ad5458a5c9588c5466488cc64dfb2
+    network_mode: host
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong.yaml
+      KONG_PROXY_LISTEN: 0.0.0.0:18000
+      KONG_ADMIN_LISTEN: "off"
+      KONG_STATUS_LISTEN: "off"
+      KONG_ANONYMOUS_REPORTS: "off"
+      # A question is 46 KB; the default buffer spills it to a file.
+      KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE: 1m
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["${CONFIG_DIR}/kong.yaml:/kong.yaml:ro"]
+    depends_on: [collector]
+volumes:
+  data:

@@ -350,14 +350,18 @@ pub fn report(path: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Reads two persisted records of one experiment and returns
-/// [`Record::compare`] of `before` against `after`.
+/// Reads two persisted records and returns the comparison of `before`
+/// against `after`: [`crate::summary::compare`] of two L1 sweep or case
+/// records, or [`Record::compare`] of two records of one experiment.
 ///
 /// # Errors
 ///
 /// Returns a message when a record is unreadable, malformed, or of an
 /// unsupported schema version, or when the two do not compare.
 pub fn compare(before: &Path, after: &Path) -> Result<String, String> {
+    if let Some(comparison) = crate::summary::compare(before, after)? {
+        return Ok(comparison);
+    }
     let before = Record::read(before).map_err(|error| error.to_string())?;
     let after = Record::read(after).map_err(|error| error.to_string())?;
     before.compare(&after)

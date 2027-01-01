@@ -7,7 +7,8 @@ lane, `gate`, verify lane, or CI job.
 
 ```bash
 mise run benchmark:l1:verification   # L1: the 5 routine Verification cases
-mise run benchmark:l1:gateway        # L1: the 5 routine Gateway cases
+mise run benchmark:l1:gateway        # L1: the 5 routine Gateway cases, fast clock
+mise run benchmark:l1:gateway -- --soak  # the same cases on the full clock
 mise run benchmark:l1:bifrost-writes # L1: the 8 routine Bifrost write cases
 mise run benchmark:l1:bifrost-reads  # L1: the 12 routine Bifrost read cases
 mise run benchmark:l1:bifrost-reads -- --list-cases
@@ -56,9 +57,12 @@ and staged Variant filters), every `ui-sql` page, and the
 - `--cases <id>[,<id>...]` runs exactly those cases in the given order. A
   Bifrost id that recurs across families takes its family:
   `parquet/point-c1`, `ui-sql-10x/staged-ui-c8`; `family/id` is always
-  accepted. An unknown, ambiguous or repeated selector fails before any
-  case starts. Selected `production` cases run together after one load, at
+  accepted. An unknown, ambiguous or repeated selector, like any unknown
+  flag, fails before anything is built. Selected `production` cases run together after one load, at
   the position of the first of them.
+- `--soak` runs Gateway's sweep, routine or selected, on the full
+  [case clock](#the-case-clock) instead of its default fast one. Every other
+  category always runs its full clock and refuses the flag.
 - `--profile cpu|heap|both` attaches the profilers to the routine sweep or
   to a selection. The summary marks every reading diagnostic.
 - `--release` measures the non-LTO `bench:build:release` binaries instead of
@@ -66,7 +70,8 @@ and staged Variant filters), every `ui-sql` page, and the
   `build.profile` names the one measured; compare records of one profile. A
   sweep of any profile but `dist` is never published to history.
 - `--allow-dirty` records a dirty source (see [Source](#source)); Gateway's
-  `--pace <requests/s>` offers every window open loop at that rate.
+  `--pace <requests/s>` offers every window open loop at that rate and marks
+  every reading diagnostic.
 
 Every case's server runs the standard pod shape: 16 vCPUs
 (`WYRD_BIFROST_EFFECTIVE_CPU`, which sizes every server runtime and worker
@@ -122,6 +127,11 @@ its size, so it publishes nothing.
 
 Bifrost writes cases run the longer clock so several memtable flush cycles
 land inside the measured windows; every other category runs 590 s.
+
+Gateway runs a **fast** clock by default, for iterating on a change: a 10 s
+warmup and three 10 s windows, every other allowance, resource and fixture
+unchanged, 510 s in all. `--soak` runs the full one. Runs on different
+clocks never compare, and only the full clock enters history.
 
 The shared `production` reads run one envelope: setup, which holds the one
 load, at most 480 s, then each selected query's warmup, measurement, drain
@@ -182,22 +192,24 @@ shown as zero.
 
 ### The summary table
 
-A sweep ends with one Markdown table, printed with its coverage, mode and
-the saved sweep path, and saved as `summary.md` beside `sweep.json`; a
+A sweep ends with one Markdown table, printed with its coverage, mode,
+clock and the saved sweep path, and saved as `summary.md` beside `sweep.json`; a
 history entry carries the same file. Paste it verbatim and put interpretation in prose
 below it. It has one row per selected case in saved order. Bifrost reads
-add a Tier column after Case, and Verification shows its two latencies in
-their own columns:
+add a Tier column after Case, and Verification and Gateway show their two
+latencies in their own columns:
 
 | Column | Content |
 |---|---|
 | Case | The exact selector |
 | Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case forces before it queries, or `as loaded` for a `production` case, whose rows were loaded through production ingest and flushed once, so they are published |
-| Status | `VALID`, `VALID (diagnostic)` when profiled, `INVALID: <reason>`, or `NOT RUN: <reason>` |
+| Status | `VALID`, `VALID (diagnostic)` when profiled or paced, `INVALID: <reason>`, or `NOT RUN: <reason>` |
 | Throughput | Verifications/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |
 | Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count. A `queued-` case shows `n/a: queued` and its submission-to-commit p99 |
-| Headline latency | Gateway added overhead p99; Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
+| Added overhead p99, Final frame overhead p99 | Gateway only, in place of Headline latency: the server's time less the call's provider waits, until the answer or a stream's first bytes, and until a stream's last frame, are handed off. A buffered case shows `n/a: buffered` for the second |
+| Peak backlog, Longest drain | Gateway only: the most records waiting for the background writer at any one-second sample of the three windows, and the longest any window took to finish its calls and that backlog |
+| Headline latency | Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
 | Cold request | Bifrost reads only: the client milliseconds of the `production` case's one cold request; `n/a: forced tier` otherwise |
 | Layout before → after | Bifrost reads only: memtable MiB, staged runs and MiB, published objects, MiB and largest object, before the cold request and after the last window; `?` where a reading is unavailable, such as the largest object before anything is published; `n/a: forced tier` otherwise |
 | Input | Bifrost writes only: OTLP input MiB/s and input MiB per server CPU-second; `unavailable` for native writes, whose input bytes are not measured |
@@ -329,7 +341,7 @@ run is discarded.
 
 | Level | Shape | Windows | Budget |
 |---|---|---|---|
-| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
+| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Gateway without `--soak` 10 s, then 3 × 10 s; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 510 s on the fast clock, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
 | L2 | Competing open-loop work: every repetition runs capacity → overload → recovery from equivalent state | 120 s warmup, then 3 × 360 s | 1,800 s, at least 1,200 s |
 
 What each engine covers:
@@ -527,7 +539,18 @@ What each engine covers:
     retain bucket bounds rather than claiming exact precision.
 - **Gateway.**
   - L1 `overhead` runs buffered, streamed, and 64 KiB capture calls at
-    1 and 64 clients. Added overhead p99 must be below 500 µs at 64.
+    1 and 64 clients. It has no latency target. Every window of every case
+    needs 1,000 server timings behind its added overhead p99, and a stream
+    another 1,000 behind its final frame's, or the case is INVALID.
+  - Each call carries its own marker in its request and its answer, whose
+    sizes never change. The client checks the answer it got, and after the
+    last drain the driver reads back what Wyrd recorded, in bounded batches
+    by request id, outside measured time: one record per answered call,
+    holding exactly that call's request and answer under payload capture
+    and neither under metadata capture. A missing, extra or swapped body
+    makes the case INVALID. The case record keeps the expected and matched
+    counts, warmup apart from measured calls, the bytes read and the time
+    taken, all within the case's one drain and capture allowance.
   - L2 `capacity` runs four contending tenants. Default p99 limits:
     completion ≤ 200 ms, first token ≤ 350 ms, full stream ≤ 1,100 ms.
     Override them with `--max-*-ms`. Inter-chunk lag is diagnostic only.
@@ -548,9 +571,10 @@ Flags:
 | `--profile` | every command | Adds optional samply CPU captures and per-step server heap profiles under `target/benchmarks/` (see [Profiling](#profiling)). |
 | `--allow-dirty` | every command | Records a dirty source (see [Source](#source)). |
 | `--list-cases`, `--cases a,b` | `benchmark:l1:*` | Lists the category's selectors, or runs exactly the selected cases in order (see [L1 cases and sweeps](#l1-cases-and-sweeps)). |
+| `--soak` | `benchmark:l1:gateway` | Runs the full case clock instead of the fast one (see [The case clock](#the-case-clock)). |
 | `--steps a,b` | `bench:l2:*` | Runs a declared subset; the record lists every omitted step and never claims full coverage. |
 | `--smoke` | `bench:l2:*` | Runs the plan at smoke scale; the L1 smoke is `test:benchmark:l1`. |
-| `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, with each missed or capped arrival counted as an error. It is a matched-load diagnostic: the record names the rate in its `workload` control, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
+| `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, and one missed or capped arrival, or a start-lateness p99 over 5 ms, makes the case INVALID. It is a matched-load diagnostic: the record names the rate in its `workload` control, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
 
 The Bifrost experiments' server inherits `WYRD_SCRIBE_SHARD_COUNT` from the
 command's environment (default 1 shard). A set value is named in the record's
@@ -612,9 +636,9 @@ Neither record holds the window histograms the aggregate was pooled from or
 the raw timing snapshots. Those snapshots are local diagnostics, kept
 gzipped under the case's directory,
 `NN-<family>-<case>/timings/<step>/repetition-N.json.gz`, beside its
-server log and any profiles; they never enter history. The schema-3 comparison reader and the L2
-calibration refuse a case record,
-so new-protocol evidence never enters a reader that assumes the earlier
+server log and any profiles; they never enter history. L2 calibration
+refuses a case record, and a case record compares only with another, so
+new-protocol evidence never enters a reader that assumes the earlier
 protocol. Earlier schema-3 L1 records keep their original interpretation.
 
 Each L2 run appends one JSON record, schema version 3; a reader refuses any
@@ -696,6 +720,16 @@ shows its bucket; its change compares the bucket upper bounds and it has no
 spread verdict. Runs of different experiments, or an INVALID run, are
 refused with exit 2.
 
+Two L1 sweeps, two case records, or one of each compare the same way, one
+case at a time: each case both measured gets its table, and the cases only
+one measured are named. There `before` and `after` are the case's own
+values, a ratio of its windows' sums or a percentile of their pooled
+histograms, with the windows' range beside them. Two runs of a case compare
+only when they were measured the same way. A different host, clock, workload,
+fixture, offered load, build profile or flags, vCPU count, profiler or
+diagnostic mode is refused by name, as is a case that is not VALID. Without
+an earlier comparable record, report the absolute values alone.
+
 ## History
 
 History is the `benchmark-records` branch, which shares no commits with the
@@ -711,8 +745,8 @@ another checkout, move it there with `git worktree move`. The recorder writes
 history and `bench:results` and the Bifrost L2 calibration read it only
 there; neither reads any other location.
 
-A clean, standard, routine L1 sweep (no `--cases`, `--profile` or
-`--pace`) whose every case is VALID and was measured from one clean commit
+A clean, standard, routine L1 sweep on the full clock (no `--cases`,
+`--profile` or `--pace`, and Gateway with `--soak`) whose every case is VALID and was measured from one clean commit
 is published at its end to `l1/<category>/<sweep>-<sha9>/`: its
 `sweep.json` and case records, never their artifact directories or
 diagnostics. Each file must fit the pre-commit 1 MiB limit; a file over it,

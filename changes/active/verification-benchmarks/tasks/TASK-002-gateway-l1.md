@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012, REQ-013, REQ-014]
@@ -108,3 +108,68 @@ body. Keep Verification's existing default until 003. Deletion belongs to
    reports. Reuse entry 1's evidence where equivalent. A focused selection
    alone cannot establish five-case sweep coverage. Exercise targeted
    selection and preserve these results for 003 and 004.
+
+## Execution record
+
+Base `aa3a52366`. The maintainer limited macOS to implementation and
+functional checks; official benchmarks run later on Linux. So no `dist`
+build, Full-clock sweep or unpaced readback ran here. The runs below used
+non-LTO `release` binaries, a dirty tree and `--pace`, and are functional
+evidence only, never a performance result.
+
+### Functional runs on macOS, Fast clock
+
+| Case, pace | Verdict | Matched / expected, measured and warmup | Bytes read | Readback | Drain and capture |
+|---|---|---|---:|---:|---:|
+| `buffered-64kib-capture-metadata.c64`, 120/s | VALID (diagnostic) | 3,600 / 3,600 and 1,200 / 1,200 | 426,235 | 0.06 s | 13.4 s |
+| `buffered-64kib-capture-payload.c64`, 120/s | VALID (diagnostic) | 3,600 / 3,600 and 1,200 / 1,200 | 632,376,253 | 0.45 s | 14.4 s |
+| `streamed-1kib-capture-metadata.c1`, 120/s | INVALID: 27 arrivals never sent | 3,573 / 3,573 and 1,199 / 1,199 | 419,067 | 0.03 s | 12.8 s |
+| `buffered-64kib-capture-payload.c64`, 120/s, `--profile` | INVALID: 7 arrivals never sent, lateness p99 7.2 ms | 3,592 / 3,592 and 968 / 968 | 600,753,401 | 6.19 s | 25.1 s |
+| `buffered-64kib-capture-payload.c64`, 20/s | INVALID: 200 samples a window | 600 / 600 and 198 / 198 | 105,141,327 | 0.14 s | 12.9 s |
+| `streamed-1kib-capture-metadata.c64`, 20/s | INVALID: 200 samples a window | 600 / 600 and 200 / 200 | 71,931 | 0.02 s | 11.6 s |
+
+Sweeps `20270101t132126158z`, `20270101t132717536z` and `20270101t133111880z`,
+run as `scripts/benchmarks/l1.sh gateway --release --allow-dirty --pace <rate>
+--cases <ids>`. Every INVALID reason is a pacing or sample-floor rule doing its
+job; no call, body or capture was wrong in any run.
+
+### By entry
+
+1. **Implemented; unpaced proof deferred to Linux.** Each call carries an
+   8-digit marker in its request and its answer at unchanged sizes. After the
+   last drain the driver reads `bifrost.gateway.calls` by request id in bounded
+   slices and requires one record per answered call, with its own two bodies
+   under payload capture and neither under metadata capture. The fixture
+   control names the marked bodies, so older results are refused in
+   comparisons. `payload_bodies_reconcile_by_request_id` fails on a removed
+   body and on swapped requests or swapped responses alone. The unpaced Full
+   check of the 150 s allowance has not run; nothing samples, lowers the load
+   or extends the deadline, and a readback that runs out is INVALID.
+2. **Pass.** Gateway runs Fast by default and Full with `--soak`, for the
+   routine and explicit selections. `scripts/benchmarks/l1.sh` refuses a bad
+   category, flag or selector, and `--soak` outside Gateway, before building.
+   `category_listing_scripts_build_nothing` covers the refusals and that
+   Gateway makes one build and no SDK build. Verification and both Bifrost
+   categories keep their clocks.
+3. **Pass.** The 500 µs target is gone. Each window needs 1,000 samples for
+   each handoff, on c1 and c64 alike.
+4. **Pass.** `capacity compare` reads L1 sweeps and case records, and refuses
+   each incompatibility by name. Only a Full, clean, routine `dist` sweep with
+   every case VALID enters history. Five cases with 60,000-sample histograms
+   over five decades published under 1 MiB a file and rendered the same table
+   from history. Real case files are 367 to 382 KB.
+5. **Implemented; CPU profiles deferred to Linux.** The scheduler and its
+   tests moved to `gateway/schedule.rs`, which L2 now uses. Exactly 5 ms p99
+   lateness passes; more, or one missed or capped arrival, is INVALID. Pace
+   alone is diagnostic in records and tables. Bare `--profile` captured server
+   and driver heaps. `samply` is not installed here: both CPU captures left a
+   note and changed no verdict. Symbolized CPU profiles remain unproven.
+6. **Deferred to Linux.** The five-case Fast and Full sweeps have not run.
+
+### Remaining on Linux
+
+- `mise run benchmark:l1:gateway` and `mise run benchmark:l1:gateway -- --soak`
+  on `dist`: five VALID cases and 15 windows on each clock.
+- Entry 1's unpaced Full readback of `buffered-64kib-capture-payload.c64` and
+  `buffered-1kib-capture-metadata.c64`, within 150 s.
+- CPU profiles of the 64 KiB pair with `samply` installed.

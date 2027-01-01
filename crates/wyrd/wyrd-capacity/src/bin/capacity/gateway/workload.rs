@@ -21,6 +21,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Url};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
+use uuid::Uuid;
 use wyrd_benchmark::Observation;
 use wyrd_capacity::gateway_upstream::{self, Leaf, Step, pick};
 use wyrd_capacity::release_server::{SERVER_URL, SetupTenant};
@@ -129,6 +130,12 @@ impl Tenant {
             .put_capture_policy(&write)
             .await?;
         Ok(())
+    }
+
+    /// The tenant administrator's query client, which may read the captured
+    /// payloads.
+    pub fn reader(&self) -> Bifrost {
+        Bifrost::query_only(&self.admin)
     }
 
     /// The captured call rows this tenant's administrator can read in
@@ -269,6 +276,85 @@ impl Shape {
         }
         Bytes::from(body.to_string())
     }
+
+    /// The bytes each call sends, all but its marker built once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Template::of`] failure.
+    pub fn template(&self) -> Result<Template> {
+        Template::of(std::str::from_utf8(&self.body(&marker(u32::MAX)))?)
+    }
+
+    /// The request body as a captured payload reads back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Template::of`] failure.
+    pub fn canonical(&self) -> Result<Template> {
+        Template::canonical(serde_json::from_slice(&self.body(&marker(u32::MAX)))?)
+    }
+}
+
+/// The marker of call `sequence`: eight hex digits, so every call's request
+/// and answer differ while their sizes never do.
+pub fn marker(sequence: u32) -> String {
+    format!("{sequence:08x}")
+}
+
+/// A JSON document in which only the call's marker varies, split around it
+/// once so a call copies its bytes instead of building them.
+#[derive(Debug, Clone)]
+pub struct Template {
+    /// The document up to the marker.
+    before: String,
+    /// The document after the marker.
+    after: String,
+}
+
+impl Template {
+    /// Splits `document`, built with the marker of [`u32::MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document does not hold that marker.
+    pub fn of(document: &str) -> Result<Self> {
+        let (before, after) = document
+            .split_once(&marker(u32::MAX))
+            .ok_or("the document holds no call marker")?;
+        Ok(Self {
+            before: before.to_owned(),
+            after: after.to_owned(),
+        })
+    }
+
+    /// Splits `document` with its members sorted, as a stored payload reads
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Self::of`] failure.
+    pub fn canonical(mut document: Value) -> Result<Self> {
+        document.sort_all_objects();
+        Self::of(&document.to_string())
+    }
+
+    /// The document of the call `marker`.
+    pub fn fill(&self, marker: &str) -> Bytes {
+        Bytes::from([self.before.as_str(), marker, self.after.as_str()].concat())
+    }
+
+    /// Whether `text` is the JSON document of the call `marker`, whatever
+    /// its member order or spacing.
+    pub fn holds(&self, marker: &str, text: &str) -> bool {
+        text.strip_prefix(self.before.as_str())
+            .and_then(|rest| rest.strip_prefix(marker))
+            == Some(self.after.as_str())
+            || serde_json::from_str::<Value>(text).is_ok_and(|stored| {
+                serde_json::from_slice::<Value>(&self.fill(marker))
+                    .is_ok_and(|expected| stored == expected)
+            })
+    }
 }
 
 /// How one call ended.
@@ -299,6 +385,9 @@ impl Outcome {
 /// One call's monotonic client timings and outcome.
 #[derive(Debug, Clone)]
 pub struct Timed {
+    /// The request id the server answered with, which its captured row
+    /// carries; `None` when no answer named one.
+    pub request: Option<Uuid>,
     /// Just before the request was sent.
     pub sent: Instant,
     /// When each complete stream data event carrying a choice arrived.
@@ -321,25 +410,37 @@ pub const HEAD_ROOT: &str = "client.gateway.head";
 /// response headers or failure, as the SDK records its attempts.
 pub const ATTEMPT_ROOT: &str = "client.http.attempt";
 
+/// The response header naming the request.
+const REQUEST_ID: &str = "wyrd-request-id";
+
 /// Sends one call of `shape` with `body` as `caller` and times it to its
-/// validated end.
+/// validated end. An upstream that echoes the call's marker passes it, and
+/// an answer that is another call's is then wrong.
 ///
 /// In a benchmark process the call is one [`CALL_ROOT`] observation, a
 /// success only when answered, with its reached and disjoint `send`, `body`
 /// (receipt, a stream's consumption outside validation), and `decode`
 /// (answer validation) components, one [`ATTEMPT_ROOT`], and for a stream
 /// one [`HEAD_ROOT`]; a call dropped before its end records them cancelled.
-pub async fn call(caller: &Caller, shape: &Shape, body: Bytes) -> Timed {
+pub async fn call(caller: &Caller, shape: &Shape, body: Bytes, marker: Option<&str>) -> Timed {
     let mut observation = Observation::start(CALL_ROOT, benchmark_cohort);
     let mut head = shape.stream.then(|| observation.child(HEAD_ROOT));
     let sent = Instant::now();
     let mut timed = Timed {
+        request: None,
         sent,
         events: Vec::new(),
         done: sent,
         outcome: Outcome::Answered,
     };
-    let exchanged = exchange(caller, shape, body, &mut timed, &mut observation, &mut head);
+    let exchanged = exchange(
+        caller,
+        (shape, marker),
+        body,
+        &mut timed,
+        &mut observation,
+        &mut head,
+    );
     timed.outcome = match tokio::time::timeout(CALL_TIMEOUT, exchanged).await {
         Ok(outcome) => outcome,
         Err(_) => Outcome::TimedOut,
@@ -362,7 +463,7 @@ pub async fn call(caller: &Caller, shape: &Shape, body: Bytes) -> Timed {
 /// choice event.
 async fn exchange(
     caller: &Caller,
-    shape: &Shape,
+    (shape, marker): (&Shape, Option<&str>),
     body: Bytes,
     timed: &mut Timed,
     observation: &mut Observation,
@@ -381,6 +482,10 @@ async fn exchange(
         Err(error) if error.is_timeout() => return Outcome::TimedOut,
         Err(error) => return Outcome::Failed(format!("transport: {error}")),
     };
+    timed.request = response
+        .headers()
+        .get(REQUEST_ID)
+        .and_then(|id| Uuid::try_parse_ascii(id.as_bytes()).ok());
     let status = response.status();
     let started = observation.now();
     if !status.is_success() {
@@ -394,14 +499,14 @@ async fn exchange(
         return match bytes {
             Ok(bytes) => {
                 let started = observation.now();
-                let outcome = buffered(&bytes, shape.expected);
+                let outcome = buffered(&bytes, shape.expected, marker);
                 observation.since("decode", started);
                 outcome
             }
             Err(error) => Outcome::Failed(format!("body: {error}")),
         };
     }
-    let mut events = EventReader::default();
+    let mut events = EventReader::of(marker);
     let mut stream = response.bytes_stream();
     let mut decoding = std::time::Duration::ZERO;
     let outcome = loop {
@@ -451,6 +556,9 @@ fn refusal(status: u16, text: &str) -> Outcome {
         )
 }
 
+/// JSON pointer of [`CONTENT`].
+pub const CONTENT_POINTER: &str = "/choices/0/message/content";
+
 /// Path of a buffered answer's first choice content.
 const CONTENT: &[Step] = &[
     Step::Key("choices"),
@@ -463,21 +571,24 @@ const CONTENT: &[Step] = &[
 const TOTAL_TOKENS: &[Step] = &[Step::Key("usage"), Step::Key("total_tokens")];
 
 /// Validates a buffered answer: a completion with one choice of
-/// `content_bytes` content bytes and usage.
+/// `content_bytes` content bytes, starting with `marker` when one is given,
+/// and usage.
 ///
 /// The whole answer is read under a decoded value's rules, but only the
 /// content and the usage total are kept, the content borrowed unless it
 /// holds escapes.
-pub fn buffered(bytes: &[u8], content_bytes: usize) -> Outcome {
+pub fn buffered(bytes: &[u8], content_bytes: usize, marker: Option<&str>) -> Outcome {
     let Ok([content, total]) = pick(bytes, [CONTENT, TOTAL_TOKENS]) else {
         return Outcome::Failed("buffered answer is not JSON".to_owned());
     };
-    let content = match content {
-        Some(Leaf::Str(content)) => Some(content.len()),
-        _ => None,
-    };
-    if content != Some(content_bytes) {
+    let Some(Leaf::Str(content)) = content else {
         return Outcome::Failed("wrong buffered content".to_owned());
+    };
+    if content.len() != content_bytes {
+        return Outcome::Failed("wrong buffered content".to_owned());
+    }
+    if marker.is_some_and(|marker| !content.starts_with(marker)) {
+        return Outcome::Failed("another call's answer".to_owned());
     }
     if !matches!(total, Some(Leaf::U64(_))) {
         return Outcome::Failed("buffered answer has no usage".to_owned());
@@ -489,6 +600,8 @@ pub fn buffered(bytes: &[u8], content_bytes: usize) -> Outcome {
 /// stream they form.
 #[derive(Debug, Default)]
 pub struct EventReader {
+    /// The id every event must carry, when the upstream echoes the marker.
+    marker: Option<String>,
     /// Bytes of an event not yet terminated by a blank line.
     pending: Vec<u8>,
     /// Data events carrying a choice.
@@ -502,13 +615,22 @@ pub struct EventReader {
 }
 
 impl EventReader {
+    /// A reader of the stream whose events must carry `marker` as their id,
+    /// when one is given.
+    pub fn of(marker: Option<&str>) -> Self {
+        Self {
+            marker: marker.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
     /// Consumes `bytes`, recording now in `arrivals` for each complete data
     /// event carrying a choice.
     ///
     /// # Errors
     ///
     /// Returns why the stream is wrong: an in-band error, a frame after
-    /// `[DONE]`, or a data line that is not JSON.
+    /// `[DONE]`, an event of another call, or a data line that is not JSON.
     pub fn push(
         &mut self,
         bytes: &[u8],
@@ -533,6 +655,11 @@ impl EventReader {
                     serde_json::from_str(data).map_err(|_| "data is not JSON".to_owned())?;
                 if frame.get("error").is_some() {
                     return Err(format!("in-band error: {data}"));
+                }
+                if let Some(marker) = &self.marker
+                    && frame["id"] != marker.as_str()
+                {
+                    return Err("another call's stream event".to_owned());
                 }
                 if let Some(choice) = frame["choices"].get(0) {
                     self.chunks += 1;
@@ -574,7 +701,9 @@ mod tests {
     use wyrd_capacity::gateway_upstream::{self, Leaf, pick};
     use wyrd_client::transport::trace::{benchmark_headers, with_benchmark_labels};
 
-    use super::{CONTENT, Caller, EventReader, Outcome, Shape, TOTAL_TOKENS, buffered, call, http};
+    use super::{
+        CONTENT, Caller, EventReader, Outcome, Shape, TOTAL_TOKENS, buffered, call, http, marker,
+    };
 
     /// A stream split at every byte still yields every event once, and a
     /// truncated, erroring, or short stream is wrong though it parsed.
@@ -611,11 +740,38 @@ mod tests {
         assert!(prose.split(' ').count() > 10_000, "sized text is words");
 
         let answer = gateway_upstream::sized_completion(800).to_string();
-        assert_eq!(buffered(answer.as_bytes(), 800), Outcome::Answered);
+        assert_eq!(buffered(answer.as_bytes(), 800, None), Outcome::Answered);
         assert!(matches!(
-            buffered(answer.as_bytes(), 801),
+            buffered(answer.as_bytes(), 801, None),
             Outcome::Failed(_)
         ));
+    }
+
+    /// An answer of the right shape and size that belongs to another call is
+    /// wrong, buffered or streamed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when another call's answer is accepted or the call's own is not.
+    #[test]
+    fn another_calls_answer_is_wrong_at_the_same_size() {
+        let mut answer = gateway_upstream::sized_completion(64);
+        let content = format!("{}{}", marker(7), &gateway_upstream::prose(64)[8..]);
+        answer["choices"][0]["message"]["content"] = Value::from(content);
+        let answer = answer.to_string();
+        let judged = |sequence| buffered(answer.as_bytes(), 64, Some(&marker(sequence)));
+        assert_eq!(judged(7), Outcome::Answered);
+        assert!(matches!(judged(8), Outcome::Failed(_)));
+
+        let stream = gateway_upstream::chat_events(&marker(7), 32);
+        let mut own = EventReader::of(Some(&marker(7)));
+        own.push(stream.as_bytes(), &mut Vec::new()).expect("own");
+        assert_eq!(own.finish(32), Outcome::Answered);
+        assert!(
+            EventReader::of(Some(&marker(8)))
+                .push(stream.as_bytes(), &mut Vec::new())
+                .is_err()
+        );
     }
 
     /// The former buffered predicate, over a decoded value.
@@ -691,7 +847,7 @@ mod tests {
             for content_bytes in [2, 3, 4, 800] {
                 let expected = decoded(case.as_bytes(), content_bytes);
                 assert_eq!(
-                    buffered(case.as_bytes(), content_bytes),
+                    buffered(case.as_bytes(), content_bytes, None),
                     expected,
                     "{case} with {content_bytes} content bytes"
                 );
@@ -719,7 +875,7 @@ mod tests {
         assert_eq!(content.len(), 65_536);
         assert!(answer.as_bytes().as_ptr_range().contains(&content.as_ptr()));
         assert!(matches!(total, Some(Leaf::U64(_))));
-        assert_eq!(buffered(answer.as_bytes(), 65_536), Outcome::Answered);
+        assert_eq!(buffered(answer.as_bytes(), 65_536, None), Outcome::Answered);
 
         let escaped = r#"{"choices":[{"message":{"content":"a\"é"}}],"usage":{"total_tokens":1}}"#;
         let [content, _] = pick(escaped.as_bytes(), [CONTENT, TOTAL_TOKENS]).expect("json");
@@ -728,7 +884,7 @@ mod tests {
             Some(Leaf::Str(Cow::Owned("a\"\u{e9}".to_owned()))),
             "escaped content is decoded"
         );
-        assert_eq!(buffered(escaped.as_bytes(), 4), Outcome::Answered);
+        assert_eq!(buffered(escaped.as_bytes(), 4, None), Outcome::Answered);
     }
 
     /// A prepared caller sends what the former per-call setup sent: the same
@@ -781,7 +937,7 @@ mod tests {
         for window in windows {
             let both = async {
                 former(benchmark_headers()).await.expect("former request");
-                call(&caller, &shape, body.clone()).await
+                call(&caller, &shape, body.clone(), None).await
             };
             let timed = if let Some((case, phase)) = window {
                 with_benchmark_labels(case, phase, both).await

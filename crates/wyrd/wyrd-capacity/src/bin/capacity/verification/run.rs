@@ -242,7 +242,7 @@ const INCOMPLETE_REPORT: &str = "incomplete-driver-report";
 
 /// How long before the drain allowance ends the readback stops, so what it
 /// found is still recorded.
-const READBACK_MARGIN: Duration = Duration::from_secs(3);
+pub(crate) const READBACK_MARGIN: Duration = Duration::from_secs(3);
 
 /// The server's nested Agent envelopes of a direct execution: each
 /// diagnostic observation, its `verification.direct` part, and whether the
@@ -2043,7 +2043,10 @@ fn admission(recovery: Duration, length: Duration, index: usize, offset: Duratio
 /// # Errors
 ///
 /// Returns any other failure at once, and names `deadline` once it passes.
-async fn published<F>(mut publish: impl FnMut() -> F, deadline: Instant) -> Result<(), String>
+pub(crate) async fn published<F>(
+    mut publish: impl FnMut() -> F,
+    deadline: Instant,
+) -> Result<(), String>
 where
     F: Future<Output = Result<u64, ReleaseServerError>>,
 {

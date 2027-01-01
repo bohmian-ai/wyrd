@@ -11,11 +11,13 @@
 //! the server process.
 //!
 //! - L1 `overhead` ([`run`]): closed-loop clients at 1 and 64 for each
-//!   [`Case`] against an instant upstream. The server's added overhead
-//!   (arrival to handoff, less the provider exchange) p99 must be strictly
-//!   under 0.5 ms at 64 clients at every applicable handoff point; every
-//!   step needs zero refused or invalid answers, one staged capture per
-//!   arrival, no drop, no loss, no shedding, and a bounded drain.
+//!   [`Case`] against an instant upstream. It measures the server's added
+//!   overhead (arrival to handoff, less the provider exchange) at every
+//!   applicable handoff point without a latency target; every window needs
+//!   1,000 samples behind each handoff's p99, zero refused or invalid
+//!   answers, one staged capture per arrival, no drop, no loss, no
+//!   shedding, and a bounded drain, and every answered call's record is
+//!   read back by request id ([`reconcile`]).
 //! - L2 `capacity` ([`capacity`]): one open-loop step whose every repetition
 //!   runs capacity → overload → recovery against a paced upstream with four
 //!   contending tenants, judging completion, first token, chunk lag, and full
@@ -28,7 +30,9 @@
 //! judgment, the record, and the report.
 
 pub mod capacity;
+pub mod reconcile;
 pub mod run;
+pub mod schedule;
 pub mod workload;
 
 use std::collections::BTreeMap;
@@ -43,9 +47,10 @@ use wyrd_capacity::release_server::LocalServer;
 
 use crate::levels::{Context, Plan};
 use capacity::{
-    ADMISSION_REFUSALS, KEYS_PER_TENANT, MAX_IN_FLIGHT, MISS_AFTER, OVERLOAD_FACTOR, PACING,
-    RECOVERY_GRACE, Slo, TENANTS,
+    ADMISSION_REFUSALS, KEYS_PER_TENANT, MAX_IN_FLIGHT, OVERLOAD_FACTOR, PACING, RECOVERY_GRACE,
+    Slo, TENANTS,
 };
+use schedule::MISS_AFTER;
 use workload::CapturePolicy;
 
 /// Error type of every workload step; the shared lifecycle records it.
@@ -53,12 +58,6 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 /// Every client count an L1 case runs at.
 pub const CLIENTS: [usize; 2] = [1, 64];
-
-/// The client count the fixed overhead SLO applies at.
-pub const SLO_CLIENTS: usize = 64;
-
-/// The strict L1 overhead p99 limit, milliseconds; equality misses.
-pub const OVERHEAD_LIMIT_MS: f64 = 0.5;
 
 /// The declared server process whose CPU every repetition sums.
 pub const PROCESS: &str = "wyrd-server";
@@ -252,23 +251,29 @@ fn positive_rate(arguments: &[String], flag: &str) -> std::result::Result<Option
 /// records of a different method are never compared as one.
 const FIXTURE_METHOD: &str = "prepared-borrowed: each caller's URL, credential, and content type built once, benchmark labels read per request; buffered answers and upstream requests read only by the members they judge or route by, under decoded-value rules, borrowing unescaped text";
 
+/// The L1 driver's method: [`FIXTURE_METHOD`]'s client and upstream, with
+/// bodies that tell calls apart and a readback of every answered call, so an
+/// L1 record with shared bodies is never compared with one without.
+const OVERHEAD_METHOD: &str = "prepared-borrowed, distinct bodies: each caller's URL, credential, and content type built once, benchmark labels read per request; each call's request and answer carry its own eight-byte marker at unchanged sizes; every answered call read back by request id after the last drain";
+
 /// The L1 `overhead` declaration over `base`, offered open loop at `pace`
 /// requests/s when one is given.
 fn overhead(mut base: Declaration, pace: Option<f64>) -> Declaration {
     "overhead".clone_into(&mut base.experiment);
     base.question = format!(
-        "What overhead does the gateway add to 1 KiB buffered and streamed chat with metadata capture, and 64 KiB buffered chat with metadata and with payload capture, at 1 and 64 closed-loop clients, and is its p99 strictly under {OVERHEAD_LIMIT_MS} ms at {SLO_CLIENTS} clients at every handoff point with every call answered and captured exactly once?"
+        "What overhead does the gateway add to 1 KiB buffered and streamed chat with metadata capture, and 64 KiB buffered chat with metadata and with payload capture, at 1 and 64 {} clients, with every call answered and captured exactly once?",
+        pace.map_or("closed-loop", |_| "paced")
     );
     base.variables = BTreeMap::from([
         ("case".to_owned(), json!(Case::ALL.map(Case::id))),
         ("clients".to_owned(), json!(CLIENTS)),
     ]);
     base.controls.extend([
-        ("fixture_method".to_owned(), json!(FIXTURE_METHOD)),
+        ("fixture_method".to_owned(), json!(OVERHEAD_METHOD)),
         (
             "fixture".to_owned(),
             json!(
-                "stub-provider: an instant local upstream answering a 1 KiB buffered completion, a 32-event stream, and a 64 KiB buffered completion"
+                "stub-provider: an instant local upstream answering a 1 KiB buffered completion, a 32-event stream, and a 64 KiB buffered completion, each carrying its own call's marker at the same size"
             ),
         ),
         (
@@ -278,7 +283,7 @@ fn overhead(mut base: Declaration, pace: Option<f64>) -> Declaration {
                 pace.map_or_else(
                     || "each client sends its next call when the last is validated".to_owned(),
                     |rate| format!(
-                        "paced: {rate} requests/s offered open loop, at most one open call per client, a missed or capped arrival counted as an error"
+                        "paced: {rate} requests/s offered open loop, at most one open call per client, a missed or capped arrival invalidating its window"
                     ),
                 ),
                 Case::ALL
@@ -296,8 +301,6 @@ fn overhead(mut base: Declaration, pace: Option<f64>) -> Declaration {
         (
             "limits".to_owned(),
             json!({
-                "overhead_p99_ms_lt": OVERHEAD_LIMIT_MS,
-                "at_clients": SLO_CLIENTS,
                 "errors": 0,
                 "capture": "one staged capture per arrival; no drop, loss, or shedding",
                 "drain_seconds": run::DRAIN_LIMIT.as_secs(),
@@ -322,25 +325,17 @@ fn overhead(mut base: Declaration, pace: Option<f64>) -> Declaration {
         }
     }
     let every: Vec<String> = steps.iter().map(|step| step.id.clone()).collect();
-    let at_slo: Vec<String> = Case::ALL.map(|case| case.step(SLO_CLIENTS)).to_vec();
-    let stream_at_slo = vec![Case::Streamed1KibCaptureMetadata.step(SLO_CLIENTS)];
+    let streams: Vec<String> = CLIENTS
+        .map(|clients| Case::Streamed1KibCaptureMetadata.step(clients))
+        .to_vec();
+    // Neither handoff has a latency target: the criteria hold each window of
+    // each handoff to its own p99 sample floor.
+    let sampled = |id: &str, metric: &str, steps: &[String]| {
+        Criterion::every(id, metric, steps, Op::Ge, 0.0).percentile(99)
+    };
     base.criteria = vec![
-        Criterion::limit(
-            "overhead-p99",
-            "overhead_p99_ms",
-            &at_slo,
-            Op::Lt,
-            OVERHEAD_LIMIT_MS,
-        )
-        .percentile(99),
-        Criterion::limit(
-            "overhead-end-p99",
-            "overhead_end_p99_ms",
-            &stream_at_slo,
-            Op::Lt,
-            OVERHEAD_LIMIT_MS,
-        )
-        .percentile(99),
+        sampled("overhead-samples", "overhead_p99_ms", &every),
+        sampled("overhead-end-samples", "overhead_end_p99_ms", &streams),
         Criterion::every("no-errors", "errors", &every, Op::Le, 0.0),
         Criterion::every(
             "capture-per-arrival",
@@ -443,6 +438,11 @@ fn overhead_metrics() -> Vec<Metric> {
             "capture_bytes",
             "bytes",
             "server: accounted bytes the Scribe outbox wrote from the window open to its measured stop, the CPU interval; drained writes are excluded",
+        ),
+        Metric::raw(
+            "backlog_peak",
+            "items",
+            "server: the largest pending outbox items sampled each second of the window and at its end",
         ),
         Metric::raw(
             "drain_s",
@@ -1078,8 +1078,9 @@ mod tests {
         }
     }
 
-    /// L1 declares every case/client step, the strict 0.5 ms overhead
-    /// p99 only at 64 clients with p99 sample sufficiency, and every
+    /// L1 declares every case/client step, a p99 sample floor and no
+    /// latency target for the first handoff of every step and the final
+    /// handoff of both streamed ones, and every
     /// correctness and capture criterion on every step, keeping the shared
     /// timing control; it is admissible.
     ///
@@ -1098,25 +1099,30 @@ mod tests {
                 .iter()
                 .any(|step| step.id == "buffered-64kib-capture-payload.c1")
         );
-        let overhead = declared
-            .criteria
-            .iter()
-            .find(|criterion| criterion.id == "overhead-p99")
-            .expect("the overhead criterion");
+        let sampled = |id: &str| {
+            let criterion = declared
+                .criteria
+                .iter()
+                .find(|criterion| criterion.id == id)
+                .expect("a sample floor");
+            assert_eq!(criterion.percentile, Some(99), "{id}");
+            assert!(
+                matches!(criterion.rule, Rule { op: Op::Ge, limit, .. } if limit <= 0.0),
+                "{id} sets no latency target"
+            );
+            criterion.steps.clone()
+        };
         assert_eq!(
-            overhead.steps,
-            vec![
-                "buffered-1kib-capture-metadata.c64",
-                "streamed-1kib-capture-metadata.c64",
-                "buffered-64kib-capture-metadata.c64",
-                "buffered-64kib-capture-payload.c64"
+            sampled("overhead-samples").len(),
+            Case::ALL.len() * CLIENTS.len()
+        );
+        assert_eq!(
+            sampled("overhead-end-samples"),
+            [
+                "streamed-1kib-capture-metadata.c1",
+                "streamed-1kib-capture-metadata.c64"
             ]
         );
-        assert_eq!(overhead.percentile, Some(99));
-        assert!(matches!(
-            overhead.rule,
-            Rule { op: Op::Lt, limit, .. } if (limit - 0.5).abs() < f64::EPSILON
-        ));
         for id in ["no-errors", "capture-lost", "capture-shed", "drained"] {
             let criterion = declared
                 .criteria

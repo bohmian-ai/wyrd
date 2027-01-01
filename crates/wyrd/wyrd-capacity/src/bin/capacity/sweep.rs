@@ -36,7 +36,7 @@ use wyrd_capacity::experiment::{
 use wyrd_capacity::profile::{ProfileMode, SAMPLY, SYMBOLS};
 use wyrd_capacity::release_server::HostLoad;
 
-use crate::cases::{Case, Category, Selection};
+use crate::cases::{Case, Category, Clock, Selection};
 use crate::flags;
 use crate::levels::{self, Context};
 use crate::summary::{
@@ -72,6 +72,8 @@ pub struct Sweep {
     pub cases: Vec<Case>,
     /// Whether `--cases` chose them.
     pub explicit: bool,
+    /// The clock every case runs on.
+    pub clock: Clock,
     /// The profile mode, when profiling.
     pub profile: Option<ProfileMode>,
     /// The mode.
@@ -95,14 +97,18 @@ pub struct Sweep {
 
 impl Sweep {
     /// The sweep of `selection` from `invocation` at `root`, keeping its
-    /// records in a new stamped directory; `smoke` runs the harness smoke.
+    /// records in a new stamped directory; `smoke` runs the harness smoke. A
+    /// profiled or paced sweep is diagnostic.
     #[must_use]
     pub fn new(selection: Selection, invocation: &[String], root: &Path, smoke: bool) -> Self {
         let stamp = Utc::now().format("%Y%m%dt%H%M%S%3fz").to_string();
-        let mode = match (smoke, selection.profile) {
-            (true, _) => SweepMode::Smoke,
-            (false, Some(_)) => SweepMode::Diagnostic,
-            (false, None) => SweepMode::Standard,
+        let paced = selection.forwarded.iter().any(|flag| flag == "--pace");
+        let mode = if smoke {
+            SweepMode::Smoke
+        } else if paced || selection.profile.is_some() {
+            SweepMode::Diagnostic
+        } else {
+            SweepMode::Standard
         };
         let base = if smoke { SMOKE_SWEEPS } else { SWEEPS };
         Self {
@@ -110,6 +116,7 @@ impl Sweep {
             category: selection.category,
             cases: selection.cases,
             explicit: selection.explicit,
+            clock: selection.clock,
             profile: selection.profile,
             mode,
             forwarded: selection.forwarded,
@@ -137,6 +144,7 @@ impl Sweep {
             mode: self.mode,
             profile: self.profile,
             explicit: self.explicit,
+            clock: Some(self.clock),
             started_at,
             finished_at: Utc::now(),
             cases: entries,
@@ -195,8 +203,12 @@ impl Sweep {
                     &format!("{}.json", Self::name(first + offset, case)),
                     &record,
                 );
-                let mut entry =
-                    summary::entry(case, &record, kept, case.allowances().persist_seconds);
+                let mut entry = summary::entry(
+                    case,
+                    &record,
+                    kept,
+                    case.allowances(self.clock).persist_seconds,
+                );
                 if case.shared()
                     && record
                         .record
@@ -268,8 +280,8 @@ impl Sweep {
 
     /// The commit of a sweep that may enter history, or why it may not:
     /// a standard routine sweep (no `--cases`, `--profile` or `--pace`)
-    /// whose every case is VALID and was measured from the same clean
-    /// commit in a `dist` build.
+    /// on the full clock, whose every case is VALID and was measured from
+    /// the same clean commit in a `dist` build.
     ///
     /// # Errors
     ///
@@ -286,8 +298,8 @@ impl Sweep {
                 }
             ));
         }
-        if self.forwarded.iter().any(|flag| flag == "--pace") {
-            return Err("a --pace sweep is diagnostic".to_owned());
+        if self.clock != Clock::Full {
+            return Err(format!("a {} clock sweep stays local", self.clock.name()));
         }
         if record.exit_code() != 0 {
             return Err("not every case is VALID".to_owned());
@@ -412,7 +424,7 @@ impl Sweep {
         interrupt: &CancellationToken,
     ) -> Vec<CaseRecord> {
         let case = *unit.first().expect("a unit holds at least one case");
-        let allowances = case.allowances().for_steps(unit.len() as u64);
+        let allowances = case.allowances(self.clock).for_steps(unit.len() as u64);
         let name = if case.shared() {
             format!("{n:02}-{}", case.family)
         } else {
@@ -472,6 +484,7 @@ impl Sweep {
             .arg("--artifacts")
             .arg(&artifacts)
             .args(["--started", &started_at.timestamp_millis().to_string()])
+            .args(["--clock", self.clock.name()])
             .args(&self.forwarded)
             .env(PROJECT, &project)
             .env("TMPDIR", &storage)
@@ -592,7 +605,9 @@ impl Sweep {
         unit.iter()
             .map(|case| {
                 let mut record = if case.shared() {
-                    record.as_ref().map(|record| narrowed(record, case))
+                    record
+                        .as_ref()
+                        .map(|record| narrowed(record, case, case.allowances(self.clock)))
                 } else {
                     record.clone()
                 };
@@ -665,11 +680,11 @@ impl Sweep {
 /// The engine record of a shared case process as `case` saw it: only its
 /// step and the criteria judging it, the run-level validity reasons that
 /// concern no other step, and its lifecycle charged with its own windows
-/// against its own allowances ([`Lifecycle::for_step`]), whose overruns the
+/// against its own `allowances` ([`Lifecycle::for_step`]), whose overruns the
 /// supervisor judges in place of the run's whole-envelope ones. The verdict
 /// is recomputed from what remains, so another case's failure never
 /// invalidates this one.
-fn narrowed(record: &Record, case: &Case) -> Record {
+fn narrowed(record: &Record, case: &Case, allowances: Allowances) -> Record {
     let mut record = record.clone();
     record.steps.retain(|step| step.id == case.id);
     record
@@ -684,7 +699,7 @@ fn narrowed(record: &Record, case: &Case) -> Record {
     });
     record.lifecycle = record
         .lifecycle
-        .map(|lifecycle| lifecycle.for_step(case.id, case.allowances()));
+        .map(|lifecycle| lifecycle.for_step(case.id, allowances));
     record.reasons = record
         .validity
         .reasons
@@ -945,7 +960,8 @@ const CASE_SWITCHES: [&str; 2] = ["--smoke", "--allow-dirty"];
 
 /// Valued flags `capacity case` accepts; a category forwards only its own
 /// ([`Category::valued`]).
-const CASE_VALUED: [&str; 5] = [
+const CASE_VALUED: [&str; 6] = [
+    "--clock",
     "--record",
     "--artifacts",
     "--started",
@@ -954,7 +970,7 @@ const CASE_VALUED: [&str; 5] = [
 ];
 
 /// `capacity case <category> <family/id[,family/id...]> --record <path>
-/// --artifacts <dir> --started <unix-ms> [--profile <mode>] [--smoke]
+/// --artifacts <dir> --started <unix-ms> --clock <fast|full> [--profile <mode>] [--smoke]
 /// [--allow-dirty] [--pace <rate>] [--tenants <n>]`: runs exactly one
 /// case's engine plan, or one plan over several shared cases of one family,
 /// on the case clock, keeps its engine record at `--record`, and exits with
@@ -1013,6 +1029,9 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
         .and_then(|millis| millis.parse::<i64>().ok())
         .and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
         .ok_or("--started takes the case start in Unix milliseconds")?;
+    let clock = flags::value(&rest, "--clock")?
+        .and_then(Clock::parse)
+        .ok_or("--clock takes fast or full")?;
     let smoke = rest.iter().any(|argument| argument == "--smoke");
     let profile = levels::profile(&rest)?;
     let mut forwarded: Vec<String> = Vec::new();
@@ -1036,7 +1055,7 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     let mut plan = crate::plan(category.engine(), &context)?;
     levels::select(&mut plan.declaration, &plan_arguments)?;
     let ids: Vec<&str> = unit.iter().map(|case| case.id).collect();
-    narrow(&mut plan.declaration, &ids, case.allowances(), smoke)?;
+    narrow(&mut plan.declaration, &ids, case.allowances(clock), smoke)?;
     let interrupt = interrupt_on_stop(None);
     let options = Options {
         artifacts,
@@ -1071,8 +1090,8 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     Ok(record.exit_code())
 }
 
-/// `capacity l1 <category> [--list-cases | --cases a,b] [--profile mode]
-/// [--allow-dirty]`: lists the category's cases, or runs its sweep, prints
+/// `capacity l1 <category> [--list-cases | --cases a,b] [--soak]
+/// [--profile mode] [--allow-dirty]`: lists the category's cases, or runs its sweep, prints
 /// the summary table and exits 0 when every case is VALID, else 2. A usage
 /// error exits 2 before any build artifact is read or case launched.
 pub async fn command(category: Category, arguments: &[String], root: &Path) -> u8 {
@@ -1202,7 +1221,7 @@ mod tests {
     use wyrd_capacity::experiment::{Allowances, Lifecycle, Record, Verdict};
 
     use super::Sweep;
-    use crate::cases::{Case, Category, Request, resolve};
+    use crate::cases::{Case, Category, Clock, Request, resolve};
     use crate::summary::{self, CASE_PROTOCOL, CaseRecord, CaseStatus, Cleanup, PROTOCOL_VERSION};
 
     /// A sweep of `rest` for `category` under a temporary root.
@@ -1877,7 +1896,7 @@ mod tests {
     /// routine, all-VALID sweep publishes that summary, its sweep and
     /// case records, without artifact directories or diagnostics, under
     /// `benchmarks/history/l1/<category>/<stamp>-<sha9>/`, once; a sweep
-    /// chosen by `--cases`, profiled, paced, with an INVALID case or
+    /// chosen by `--cases`, diagnostic, on the fast clock, with an INVALID case or
     /// measured dirty or from any build but `dist` never does; and a file
     /// over the 1 MiB limit leaves history unchanged.
     #[test]
@@ -1932,9 +1951,13 @@ mod tests {
         let mut profiled = sweep.clone();
         profiled.mode = summary::SweepMode::Diagnostic;
         assert!(profiled.historical(&swept).is_err(), "profiled");
-        let mut paced = sweep.clone();
-        paced.forwarded.push("--pace".to_owned());
-        assert!(paced.historical(&swept).is_err(), "paced");
+        let mut fast = sweep.clone();
+        fast.clock = Clock::Fast;
+        assert!(
+            fast.historical(&swept)
+                .expect_err("fast")
+                .contains("fast clock")
+        );
         let mut invalid = swept.clone();
         invalid.cases[0].status = CaseStatus::Invalid;
         assert!(sweep.historical(&invalid).is_err(), "INVALID");

@@ -119,7 +119,7 @@ pub async fn seed(
         .map(|n| {
             let (caller, shape) = (&caller, &shape);
             async move {
-                let timed = call(caller, shape, shape.body(&format!("ui-sql-{n}"))).await;
+                let timed = call(caller, shape, shape.body(&format!("ui-sql-{n}")), None).await;
                 if timed.outcome.answered() {
                     Ok(())
                 } else {

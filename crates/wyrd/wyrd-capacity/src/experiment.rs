@@ -216,8 +216,9 @@ impl Level {
     /// The L1 case clock inside the `phases` envelope: its warmup, then
     /// three equal measured windows sharing its measurement allowance, with
     /// the envelope total as the case budget. [`Allowances::L1`] gives one
-    /// 30 s warmup and three 30 s windows; [`Allowances::L1_WRITES`] one
-    /// 180 s warmup and three 60 s windows.
+    /// 30 s warmup and three 30 s windows; [`Allowances::L1_FAST`] one 10 s
+    /// warmup and three 10 s windows; [`Allowances::L1_WRITES`] one 180 s
+    /// warmup and three 60 s windows.
     #[must_use]
     pub const fn case_timing(phases: Allowances) -> Timing {
         Timing {
@@ -276,6 +277,15 @@ impl Allowances {
         drain_seconds: 150,
         teardown_seconds: 60,
         persist_seconds: 20,
+    };
+
+    /// The short L1 envelope for iterating on a change: [`Self::L1`] with a
+    /// 10 s warmup and three 10 s windows, every other allowance unchanged,
+    /// 510 s in all.
+    pub const L1_FAST: Self = Self {
+        warmup_seconds: 10,
+        measurement_seconds: 30,
+        ..Self::L1
     };
 
     /// The Bifrost writes envelope: 240 + 180 + 180 + 300 + 180 + 20 =
@@ -2474,6 +2484,25 @@ pub struct StepRecord {
     pub reasons: Vec<Reason>,
 }
 
+impl StepRecord {
+    /// What a comparison reads of metric `id`: its summary, holding the case
+    /// aggregate in place of the median window when the step has one and it
+    /// is the case's own value, a ratio (`derived`) or a pooled percentile,
+    /// and not a sum that only covers more windows.
+    fn compared(&self, id: &str, derived: bool) -> Option<Summary> {
+        let mut summary = self.summary.get(id)?.clone();
+        if let Some(reading) = self
+            .aggregate
+            .as_ref()
+            .and_then(|aggregate| aggregate.metrics.get(id))
+            .filter(|reading| derived || reading.samples.is_some())
+        {
+            summary.median = reading.clone();
+        }
+        Some(summary)
+    }
+}
+
 /// The run's validity observations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidityRecord {
@@ -3730,12 +3759,15 @@ impl Record {
 
     /// Compares this record, the earlier run, with `after`, a later run of
     /// the same experiment: the Comparison section of a benchmark report.
+    /// Two L1 case records compare only when the same case was measured the
+    /// same way ([`Self::incompatible`]).
     ///
     /// Each step both runs measured gets a table, in `after`'s step order,
     /// with a row for every metric either summarizes, diagnostics aside as in
-    /// [`Record::render`]'s step detail: each run's median and
-    /// repetition range, the change of the medians, and whether `after`'s
-    /// range lies outside `before`'s; a histogram median's change compares
+    /// [`Record::render`]'s step detail: each run's value
+    /// ([`StepRecord::compared`]) and repetition range, the unrounded change
+    /// of the values, and whether `after`'s
+    /// range lies outside `before`'s; a histogram value's change compares
     /// bucket upper bounds. An outside change names its direction,
     /// and whether that is better for a metric that declares a
     /// [`Direction`]; an overlapping one is no measured change. A step only
@@ -3744,16 +3776,12 @@ impl Record {
     /// # Errors
     ///
     /// Returns a message when the runs are of different engines,
-    /// experiments, or levels, either is not VALID, or either was measured
-    /// under the L1 case protocol, whose comparison methodology is not yet
-    /// defined.
+    /// experiments, or levels, either is not VALID, only one was measured
+    /// under the L1 case protocol, or two that were are incompatible.
     pub fn compare(&self, after: &Self) -> Result<String, String> {
-        if [self, after]
-            .iter()
-            .any(|record| record.lifecycle.is_some())
-        {
+        if self.lifecycle.is_some() != after.lifecycle.is_some() {
             return Err(
-                "an L1 case-protocol record is not comparable with this reader, which compares schema-3 experiment records"
+                "an L1 case-protocol record never compares with an earlier experiment record"
                     .to_owned(),
             );
         }
@@ -3778,6 +3806,16 @@ impl Record {
                 invalid.started_at.to_rfc3339()
             ));
         }
+        let case = self.lifecycle.is_some();
+        if case {
+            let differing = self.incompatible(after);
+            if !differing.is_empty() {
+                return Err(format!(
+                    "the runs are not comparable: different {}",
+                    differing.join(", ")
+                ));
+            }
+        }
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -3795,10 +3833,17 @@ impl Record {
                 record.started_at.to_rfc3339()
             );
         }
+        out.push_str(if case {
+            "\nEach value is the case's: a ratio of its windows' sums or a \
+             percentile of their pooled histograms, else the median window; \
+             [min–max] is the windows' range. "
+        } else {
+            "\nMedians of the repetitions, [min–max] their range. "
+        });
         out.push_str(
-            "\nMedians of the repetitions, [min–max] their range. A change is \
+            "A change is \
              outside the spread when the ranges do not overlap; otherwise it is \
-             no measured change. A histogram median shows its bucket: its change \
+             no measured change. A histogram value shows its bucket: its change \
              compares the upper bounds, and with no exact range it has no spread \
              verdict. Diagnostic readings are in each run's report.\n",
         );
@@ -3826,7 +3871,13 @@ impl Record {
                 .filter(|id| !id.starts_with(DIAGNOSTIC))
                 .collect();
             for id in ids {
-                let (was, now) = (before.summary.get(id), step.summary.get(id));
+                let derived = after
+                    .criteria
+                    .metrics
+                    .iter()
+                    .any(|metric| metric.id == *id && metric.derive.is_some());
+                let (was, now) = (before.compared(id, derived), step.compared(id, derived));
+                let (was, now) = (was.as_ref(), now.as_ref());
                 let unit = now.or(was).map_or("", |summary| summary.unit.as_str());
                 let cell = |summary: Option<&Summary>| {
                     summary.map_or_else(|| "—".to_owned(), Summary::spread_cell)
@@ -3878,6 +3929,72 @@ impl Record {
             }
         }
         Ok(out)
+    }
+
+    /// What `self` and `after`, records of one L1 case, differ in that makes
+    /// their values incomparable: the host, the clock, the run mode, the
+    /// workload (steps, loads and variables), a declared control such as the
+    /// fixture or the offered rate, a build setting, or the server's vCPUs.
+    /// The binaries and the measured timer resolution may differ: the first
+    /// is usually what is compared.
+    fn incompatible(&self, after: &Self) -> Vec<String> {
+        let clock = |record: &Self| record.lifecycle.as_ref().map(|cycle| cycle.allowances);
+        let workload = |record: &Self| {
+            let steps: Vec<(String, BTreeMap<String, Value>)> = record
+                .steps
+                .iter()
+                .map(|step| (step.id.clone(), step.params.clone()))
+                .collect();
+            (steps, record.variables.clone())
+        };
+        let vcpus = |record: &Self| -> Vec<Option<u64>> {
+            record
+                .steps
+                .iter()
+                .flat_map(|step| &step.repetitions)
+                .map(|window| window.provisioned_vcpus)
+                .collect()
+        };
+        let mut differing: Vec<String> = [
+            ("host", self.host != after.host),
+            ("clock", clock(self) != clock(after)),
+            ("mode", self.mode != after.mode),
+            ("workload identity", workload(self) != workload(after)),
+            ("server vCPUs", vcpus(self) != vcpus(after)),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(what, _)| what.to_owned())
+        .collect();
+        let controls = |record: &Self| {
+            let mut values = record.controls.values.clone();
+            if let Some(timing) = values.get_mut("timing").and_then(Value::as_object_mut) {
+                timing.remove("timer_resolution_ns");
+            }
+            values
+        };
+        let build = |record: &Self| -> BTreeMap<String, Value> {
+            record
+                .build
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !["server", "driver"].contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
+        for (kind, was, now) in [
+            ("control", controls(self), controls(after)),
+            ("build", build(self), build(after)),
+        ] {
+            let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+            differing.extend(
+                keys.into_iter()
+                    .filter(|key| was.get(*key) != now.get(*key))
+                    .map(|key| format!("{kind} `{key}`")),
+            );
+        }
+        differing
     }
 
     /// Each step this record measured, by id.
@@ -8048,6 +8165,6 @@ Overloaded: do not compare languages here.
                 .expect_err("refused")
                 .contains("L1 case-protocol")
         );
-        assert!(case.compare(&case).is_err());
+        assert!(case.compare(&case).is_ok());
     }
 }

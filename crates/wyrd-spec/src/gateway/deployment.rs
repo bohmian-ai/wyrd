@@ -187,10 +187,17 @@ pub enum VerifiedCombination {
     /// with their results.
     StreamedChatTools,
     /// An `OpenAI` Responses answer, whole or streamed, to a text conversation
-    /// the caller replays in full with `store: false` and an output limit: with
-    /// or without non-strict function tools, any mode or named tool choice, one
-    /// or several calls, and the parallel-call switch.
+    /// the caller replays in full with `store: false` and an output limit,
+    /// offering non-strict function tools the model may call one or several of.
+    /// A forced, named or forbidden call and a request for one call at a time
+    /// are not part of it: they translate, but no journey proves them.
     StatelessResponses,
+    /// A Responses answer, whole or streamed, to a text conversation the caller
+    /// replays in full with `store: false` and an output limit, offering
+    /// non-strict function tools called one at a time: by the model's choice or
+    /// by name. It enables no translation. Parallel, required and forbidden
+    /// calls are not part of it, because no journey proves them.
+    SequentialStatelessResponses,
     /// [`Self::StreamedChatTools`] without the parallel-call switch, for a
     /// supplier that cannot be told to call one function at a time. The replay
     /// includes the opaque signature the supplier attached to a call.
@@ -201,6 +208,10 @@ pub enum VerifiedCombination {
     /// call is not part of it, because `DeepSeek`'s default reasoning mode
     /// refuses the former.
     StreamedNativeTools,
+    /// [`Self::StreamedNativeTools`] with one call per answer. It enables no
+    /// translation. Several calls in one answer are not part of it, because no
+    /// journey proves them.
+    StreamedNativeToolCall,
     /// Jev's typed questions about one text, answered whole by key, either
     /// natively or as the last user message of a Chat Completions request.
     KeyedQuestions,
@@ -244,10 +255,15 @@ impl VerifiedCombination {
                 GatewayFeature::Streaming,
                 GatewayFeature::FunctionTools,
                 GatewayFeature::ToolChoiceAuto,
-                GatewayFeature::ToolChoiceNone,
-                GatewayFeature::ToolChoiceRequired,
-                GatewayFeature::ToolChoiceNamed,
                 GatewayFeature::ParallelToolCalls,
+            ],
+            Self::SequentialStatelessResponses => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::StatelessReplay,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::ToolChoiceNamed,
                 GatewayFeature::SequentialToolCalls,
             ],
             Self::StreamedParallelChatTools => &[
@@ -266,6 +282,12 @@ impl VerifiedCombination {
                 GatewayFeature::FunctionTools,
                 GatewayFeature::ToolChoiceAuto,
                 GatewayFeature::ParallelToolCalls,
+            ],
+            Self::StreamedNativeToolCall => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
             ],
             Self::KeyedQuestions => &[GatewayFeature::KeyedQuestions],
             Self::Text => &[GatewayFeature::Conversation],
@@ -344,23 +366,27 @@ const GPT_5_4: &[VerifiedCombination] = &[
     VerifiedCombination::ReasoningEffort,
 ];
 
-/// What was reviewed of a Gemini model, on each Google channel separately.
-const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
-    InterfaceFacts {
-        dialect: GatewayDialect::OpenAi,
-        operation: GatewayOperation::ChatCompletions,
-        input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
-        cache_controls: &[],
-        verified: &[VerifiedCombination::StreamedParallelChatTools],
-    },
+/// What was reviewed of a Gemini model in translated Chat Completions, alike on
+/// both Google channels.
+const GOOGLE_CHAT: InterfaceFacts = InterfaceFacts {
+    dialect: GatewayDialect::OpenAi,
+    operation: GatewayOperation::ChatCompletions,
+    input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+    cache_controls: &[],
+    verified: &[VerifiedCombination::StreamedParallelChatTools],
+};
+
+/// What was reviewed of a Gemini model in native `GenerateContent`, with the
+/// combinations `verified` on one Google channel: proof on the other is none.
+const fn google_native(verified: &'static [VerifiedCombination]) -> InterfaceFacts {
     InterfaceFacts {
         dialect: GatewayDialect::GeminiGenerateContent,
         operation: GatewayOperation::ChatCompletions,
         input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
         cache_controls: &[],
-        verified: &[],
-    },
-];
+        verified,
+    }
+}
 
 /// Every reviewed model, each bound to its built-in provider and exact
 /// identifier.
@@ -391,7 +417,11 @@ const MODEL_FACTS: [ModelFacts; 9] = [
                 operation: GatewayOperation::ChatCompletions,
                 input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
                 cache_controls: &[GatewayCacheControl::CacheControlMarkers],
-                verified: &[],
+                verified: &[
+                    VerifiedCombination::Text,
+                    VerifiedCombination::StreamedText,
+                    VerifiedCombination::StreamedNativeToolCall,
+                ],
             },
             InterfaceFacts {
                 dialect: GatewayDialect::OpenAi,
@@ -433,7 +463,14 @@ const MODEL_FACTS: [ModelFacts; 9] = [
         revision: None,
         context_tokens: Some(1_048_576),
         max_output_tokens: Some(65_536),
-        interfaces: GOOGLE_INTERFACES,
+        interfaces: &[
+            GOOGLE_CHAT,
+            google_native(&[
+                VerifiedCombination::Text,
+                VerifiedCombination::StreamedText,
+                VerifiedCombination::StreamedNativeToolCall,
+            ]),
+        ],
     },
     ModelFacts {
         provider: "vertex",
@@ -441,7 +478,10 @@ const MODEL_FACTS: [ModelFacts; 9] = [
         revision: None,
         context_tokens: Some(1_048_576),
         max_output_tokens: Some(65_536),
-        interfaces: GOOGLE_INTERFACES,
+        interfaces: &[
+            GOOGLE_CHAT,
+            google_native(&[VerifiedCombination::Text, VerifiedCombination::StreamedText]),
+        ],
     },
     ModelFacts {
         provider: "jev",
@@ -503,7 +543,7 @@ const MODEL_FACTS: [ModelFacts; 9] = [
             operation: GatewayOperation::Responses,
             input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
             cache_controls: &[GatewayCacheControl::PromptCacheKey],
-            verified: &[VerifiedCombination::StatelessResponses],
+            verified: &[VerifiedCombination::SequentialStatelessResponses],
         }],
     },
     ModelFacts {

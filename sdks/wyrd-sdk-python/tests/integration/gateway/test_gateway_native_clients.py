@@ -9,9 +9,10 @@ token, travels upstream, and each call is recorded in ``bifrost.gateway.calls``.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import anthropic
+import openai
 import pytest
 from anthropic.types import MessageParam, TextBlock
 from google import genai
@@ -27,6 +28,7 @@ from .support import (
     access_token,
     assert_upstream_credentials,
     calls,
+    capabilities,
     deploy,
     usage,
 )
@@ -73,6 +75,45 @@ def gemini_client(server: WyrdTestServer, token: str, **headers: str) -> genai.C
         base_url=server.base_url, headers=headers or None, retry_options=None
     )
     return genai.Client(api_key=token, http_options=options)
+
+
+def native_turns(server: WyrdTestServer, token: str, address: str, dialect: str) -> list[set[str]]:
+    """The feature sets discovery vouches for when ``address`` is called in ``dialect``."""
+    client = openai.OpenAI(base_url=f"{server.base_url}/v1", api_key=token, max_retries=0)
+    items: list[dict[str, Any]] = capabilities(client, token)["items"]
+    [entry] = [
+        entry
+        for item in items
+        if item["address"] == address
+        for entry in item["operations"]
+        if entry["dialect"] == dialect
+    ]
+    assert entry["refused"] == [], "a native body is the supplier's to judge"
+    return [set(verified["features"]) for verified in entry["verified"]]
+
+
+TEXT_TURNS = [{"conversation"}, {"conversation", "streaming"}]
+"""The turns the clients here complete in each native dialect."""
+
+TOOL_TURN = {"conversation", "streaming", "function_tools", "tool_choice_auto"}
+"""The turn Claude Code and Antigravity complete in ``test:gateway:coding-clients``."""
+
+
+def test_reviewed_anthropic_model_is_discovered_for_its_native_turns(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = gateway_server
+    deploy(server, "anthropic", models=["claude-sonnet-4-6", "claude-sonnet-5"])
+    token = server.access_token()
+
+    reviewed, sibling = (
+        native_turns(server, token, f"anthropic/{model}", "anthropic_messages")
+        for model in ("claude-sonnet-4-6", "claude-sonnet-5")
+    )
+
+    assert reviewed == [*TEXT_TURNS, TOOL_TURN]
+    assert sibling == [], "only the exact reviewed model is vouched for"
+    assert upstream.deliveries == [], "discovery contacts no supplier"
 
 
 def test_anthropic_client_calls_and_streams_through_the_gateway(
@@ -257,6 +298,10 @@ def test_genai_client_reaches_gemini_3_5_flash_on_each_google_channel(
     token = server.access_token()
     client = gemini_client(server, token)
     model = f"{provider}/gemini-3.5-flash"
+    # Antigravity proves the tool turn on the Gemini API only.
+    tools = [TOOL_TURN] if provider == "gemini" else []
+    discovered = native_turns(server, token, model, "gemini_generate_content")
+    assert discovered == [*TEXT_TURNS, *tools]
     config = genai_types.GenerateContentConfig(max_output_tokens=16)
 
     answer = client.models.generate_content(model=model, contents="hi", config=config)

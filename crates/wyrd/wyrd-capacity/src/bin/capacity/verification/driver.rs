@@ -39,7 +39,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use wyrd_benchmark::BenchmarkSnapshot;
 use wyrd_capacity::experiment::{ExperimentError, Role, Step};
-use wyrd_capacity::profile::ProfileMode;
+use wyrd_capacity::profile::{ProfileMode, ProfileNote};
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::execution::VerificationOutcome;
 
@@ -181,9 +181,9 @@ struct Ready {
 
 /// The one line a driver answers a `run` with.
 #[derive(Deserialize)]
-struct Done {
-    /// The window's calls and recorder readout.
-    done: Window,
+struct Done<T> {
+    /// What the window ran, such as its calls and recorder readout.
+    done: T,
 }
 
 /// One window a driver ran.
@@ -339,6 +339,22 @@ impl ForeignDriver {
         seconds: f64,
         rate: Option<u64>,
     ) -> Result<Window, ExperimentError> {
+        self.window(clients, seconds, rate).await
+    }
+
+    /// Runs one window as [`Self::run`] does and returns whatever this
+    /// driver answers it with, such as the engine process's counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for more clients than applications, or a
+    /// driver that exits or answers anything but a `T`.
+    pub(super) async fn window<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        clients: usize,
+        seconds: f64,
+        rate: Option<u64>,
+    ) -> Result<T, ExperimentError> {
         if !(1..=self.applications).contains(&clients) {
             return Err(ExperimentError::workload(format!(
                 "{clients} clients exceed the driver's {} applications",
@@ -347,7 +363,7 @@ impl ForeignDriver {
         }
         self.send(&json!({ "run": { "clients": clients, "seconds": seconds, "rate": rate } }))
             .await?;
-        Ok(self.answer::<Done>().await?.done)
+        Ok(self.answer::<Done<T>>().await?.done)
     }
 
     /// Saves the driver's heap capture as `stem` plus each file's extension.
@@ -362,6 +378,40 @@ impl ForeignDriver {
         answer
             .remove("heap")
             .ok_or_else(|| ExperimentError::workload("the driver answered no heap capture"))
+    }
+
+    /// Saves this `role` process's heap capture of `step` under `directory`
+    /// as `heap-<role>-<step>` plus each file's extension, adding the files
+    /// to `note`, or why one is missing: a directory or capture that failed,
+    /// or a native module that is no `bench` build, so only its managed heap
+    /// was sampled.
+    pub(super) async fn keep(
+        &mut self,
+        role: Role,
+        step: &str,
+        directory: &Path,
+        note: &mut ProfileNote,
+    ) {
+        let name = format!("heap-{}-{step}", role.name());
+        let captured = match std::fs::create_dir_all(directory) {
+            Ok(()) => self.capture(&directory.join(&name)).await,
+            Err(error) => Err(ExperimentError::workload(format!(
+                "cannot create {}: {error}",
+                directory.display()
+            ))),
+        };
+        match captured {
+            Ok(captured) => {
+                if !captured.paths.iter().any(|path| path.ends_with(".pb.gz")) {
+                    note.notes.push(format!(
+                        "{name} holds the managed heap only: the {} native module is not a `bench` build, so nothing samples its allocations",
+                        role.name()
+                    ));
+                }
+                note.captures.extend(captured.paths);
+            }
+            Err(error) => note.notes.push(format!("{name} failed: {error}")),
+        }
     }
 
     /// Closes the driver's input and waits for it to exit.

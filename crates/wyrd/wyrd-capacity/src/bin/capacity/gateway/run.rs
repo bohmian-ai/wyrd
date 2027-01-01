@@ -1896,7 +1896,7 @@ mod tests {
     /// [`spread`] and the second with the largest backlog.
     async fn routine() -> Vec<CaseRecord> {
         let mut records = Vec::new();
-        for registered in Category::Gateway.routine() {
+        for registered in Category::Gateway.sweep(false) {
             let mut record = windows(&registered.selector(), |phase, window| {
                 spread(window);
                 window.backlog_peak = if phase == Phase::Repetition(1) {

@@ -10,8 +10,8 @@ whoever runs it.
 - ALWAYS run L1 through its category task, `mise run
   benchmark:l1:<verification|gateway|bifrost-writes|bifrost-reads>`, narrowed only with its
   documented flags: `--list-cases`, `--cases <id>[,<id>...]`,
-  `--profile [cpu|heap|both]`, `--allow-dirty`, and Gateway's `--soak` and
-  `--pace`.
+  `--profile [cpu|heap|both]`, `--allow-dirty`, `--soak` for Gateway and
+  Verification, and Gateway's `--pace`.
   Run L2 through `mise run bench:l2:<engine>` with its documented flags
   (`--steps`, `--profile`, `--smoke`, `--allow-dirty`).
   Run ClickBench through `mise run benchmark:bifrost:clickbench -- <flags>`
@@ -125,11 +125,13 @@ whether an existing reading already answers the question.
 `benchmarks/history/` is the `benchmark-records` branch. A clean,
 unprofiled, full L2 run enters it. Every L1 sweep writes its sweep and case
 records under `target/benchmarks/l1/<category>/<sweep>/`; a clean, unprofiled
-routine sweep on the full clock (no `--cases` or `--pace`, and Gateway with
-`--soak`) whose every case is VALID is
+routine sweep on the full clock (no `--cases` or `--pace`, and Gateway and
+Verification with `--soak`) whose every case is VALID is
 published to history as `l1/<category>/<sweep>-<sha9>/`, holding
 `sweep.json` and its case records without their artifact directories;
-commit it on `benchmark-records` yourself. L1 records never feed L2
+commit it on `benchmark-records` yourself. A Verification sweep must also
+have run on the designated Linux host and used a confirmed
+[queue reference](README.md#history). L1 records never feed L2
 calibration or `bench:results`. Every other run stays under
 `target/benchmarks/`. Never commit records on a code branch.
 

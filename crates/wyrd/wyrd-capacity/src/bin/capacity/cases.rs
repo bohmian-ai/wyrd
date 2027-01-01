@@ -1,5 +1,5 @@
 //! The L1 case registry: every independently executed L1 case of each
-//! category, its family, and whether the category's routine sweep runs it.
+//! category, its family, and which sweeps run it ([`Sweeps`]).
 //!
 //! A **case** is one declared workload, fixture and load configuration; a
 //! **sweep** is one category invocation over selected cases. The routine
@@ -62,6 +62,29 @@ impl Clock {
     }
 }
 
+/// Which sweeps of its category run a case that no `--cases` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sweeps {
+    /// Every sweep.
+    Routine,
+    /// Only a `--soak` sweep, after the routine cases.
+    Soak,
+    /// None: the case runs only when selected.
+    Targeted,
+}
+
+impl Sweeps {
+    /// The registry and `--list-cases` status.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Routine => "routine",
+            Self::Soak => "soak",
+            Self::Targeted => "targeted",
+        }
+    }
+}
+
 /// One registered L1 case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Case {
@@ -71,12 +94,11 @@ pub struct Case {
     pub family: &'static str,
     /// The step id within its family.
     pub id: &'static str,
-    /// Whether the category's routine sweep runs it; a targeted case runs
-    /// only when selected.
-    pub routine: bool,
+    /// The sweeps that run it unselected.
+    pub sweeps: Sweeps,
 }
 
-/// The registry: `category, family, id, routine|targeted` lines, which
+/// The registry: `category, family, id, routine|soak|targeted` lines, which
 /// `scripts/benchmarks/l1.sh` also reads to list cases without a build.
 const REGISTRY: &str = include_str!("cases.tsv");
 
@@ -95,11 +117,12 @@ static CASES: LazyLock<Vec<Case>> = LazyLock::new(|| {
                     .unwrap_or_else(|| panic!("cases.tsv names no category `{category}`")),
                 family,
                 id,
-                routine: match sweep {
-                    "routine" => true,
-                    "targeted" => false,
-                    other => panic!("cases.tsv status `{other}` is not routine or targeted"),
-                },
+                sweeps: [Sweeps::Routine, Sweeps::Soak, Sweeps::Targeted]
+                    .into_iter()
+                    .find(|sweeps| sweeps.name() == sweep)
+                    .unwrap_or_else(|| {
+                        panic!("cases.tsv status `{sweep}` is not routine, soak or targeted")
+                    }),
             }
         })
         .collect()
@@ -157,17 +180,17 @@ impl Category {
         }
     }
 
-    /// The clock a sweep runs on, with `--soak` when `soak`: Gateway
-    /// iterates on the fast clock and soaks on the full one; every other
-    /// category has only its full clock.
+    /// The clock a sweep runs on, with `--soak` when `soak`: Verification
+    /// and Gateway iterate on the fast clock and soak on the full one;
+    /// Bifrost has only its full clock.
     ///
     /// # Errors
     ///
     /// Returns a message for `soak` in a category with one clock.
     pub fn clock(self, soak: bool) -> Result<Clock, String> {
         match (self, soak) {
-            (Self::Gateway, false) => Ok(Clock::Fast),
-            (Self::Gateway, true) | (_, false) => Ok(Clock::Full),
+            (Self::Verification | Self::Gateway, false) => Ok(Clock::Fast),
+            (Self::Verification | Self::Gateway, true) | (_, false) => Ok(Clock::Full),
             (_, true) => Err(format!(
                 "--soak is not a {} flag: its sweep always runs the full clock",
                 self.name()
@@ -201,7 +224,7 @@ impl Category {
     }
 
     /// Every registered case of the category, in registry order: routine
-    /// cases first, in the order the routine sweep runs them.
+    /// cases first, then soak ones, in the order the sweeps run them.
     ///
     /// # Panics
     ///
@@ -216,28 +239,37 @@ impl Category {
             .collect()
     }
 
-    /// The routine sweep, in declared order.
+    /// The sweep without `--cases`, in declared order: the routine cases,
+    /// then the soak ones under `soak`.
     #[must_use]
-    pub fn routine(self) -> Vec<Case> {
+    pub fn sweep(self, soak: bool) -> Vec<Case> {
         self.cases()
             .into_iter()
-            .filter(|case| case.routine)
+            .filter(|case| case.sweeps == Sweeps::Routine || (soak && case.sweeps == Sweeps::Soak))
             .collect()
     }
 
     /// The `--list-cases` output: one line per case with its exact
-    /// selector, family and routine or targeted status, in registry order.
+    /// selector, family and status, in registry order.
     #[must_use]
     pub fn list(self) -> String {
+        let cases = self.cases();
+        let count = |sweeps| cases.iter().filter(|case| case.sweeps == sweeps).count();
         let mut out = format!(
-            "{} L1 cases ({} routine, {} targeted)\n",
+            "{} L1 cases ({} routine, {} soak, {} targeted)\n",
             self.name(),
-            self.routine().len(),
-            self.cases().len() - self.routine().len()
+            count(Sweeps::Routine),
+            count(Sweeps::Soak),
+            count(Sweeps::Targeted)
         );
-        for case in self.cases() {
-            let status = if case.routine { "routine" } else { "targeted" };
-            let _ = writeln!(out, "{}\t{}\t{status}", case.selector(), case.family);
+        for case in &cases {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}",
+                case.selector(),
+                case.family,
+                case.sweeps.name()
+            );
         }
         out
     }
@@ -301,6 +333,13 @@ impl Case {
     #[must_use]
     pub fn shared(&self) -> bool {
         self.family == SHARED_FAMILY
+    }
+
+    /// Whether the case needs PostgreSQL: every one but the engine cases,
+    /// which run no server.
+    #[must_use]
+    pub fn hosted(&self) -> bool {
+        self.family != crate::verification::engine::EXPERIMENT
     }
 
     /// The phase allowances one case is judged against on `clock`: its
@@ -391,7 +430,7 @@ pub struct Selection {
     /// that every shared case runs where the first of them was selected
     /// ([`Case::units`]).
     pub cases: Vec<Case>,
-    /// Whether `--cases` selected them; otherwise the routine sweep.
+    /// Whether `--cases` selected them; otherwise the category's own sweep.
     pub explicit: bool,
     /// The clock every case runs on.
     pub clock: Clock,
@@ -403,9 +442,9 @@ pub struct Selection {
 }
 
 /// Reads a category command line (program name first, then the flags
-/// after the category): `--list-cases`, or a sweep of the routine cases or
-/// of exactly the `--cases` selection, in the requested order with the
-/// shared cases together ([`Case::units`]).
+/// after the category): `--list-cases`, or a sweep of the category's own
+/// cases ([`Category::sweep`]) or of exactly the `--cases` selection, in the
+/// requested order with the shared cases together ([`Case::units`]).
 ///
 /// # Errors
 ///
@@ -461,7 +500,7 @@ pub fn resolve(category: Category, arguments: &[String]) -> Result<Request, Stri
         }
     }
     let explicit = selected.is_some();
-    let cases = selected.unwrap_or_else(|| category.routine());
+    let cases = selected.unwrap_or_else(|| category.sweep(soak));
     Ok(Request::Sweep(Selection {
         category,
         cases: Case::units(&cases).concat(),
@@ -513,11 +552,27 @@ mod tests {
         assert_eq!(
             selectors(&verification),
             [
+                "engine-verify-c1",
+                "engine-verify-c64",
+                "direct-verify-assert-r3000",
+                "direct-verify-assert-python-r3000",
+                "direct-verify-assert-typescript-r3000",
+                "queued-verify-assert-d64",
+                "mixed-verify-assert-r3000",
+            ]
+        );
+        let soaked = sweep(Category::Verification, &["--soak"]);
+        assert!(!soaked.explicit);
+        assert_eq!(soaked.cases[..7], verification.cases);
+        assert_eq!(
+            selectors(&soaked)[7..],
+            [
                 "direct-verify-c1",
                 "direct-verify-c64",
                 "direct-verify-r3000",
                 "direct-verify-python-r3000",
                 "direct-verify-typescript-r3000",
+                "queued-verify-d64",
             ]
         );
         assert_eq!(
@@ -560,13 +615,13 @@ mod tests {
             ]
         );
         let counts: Vec<(usize, usize)> = Category::ALL
-            .map(|category| (category.routine().len(), category.cases().len()))
+            .map(|category| (category.sweep(false).len(), category.cases().len()))
             .to_vec();
-        assert_eq!(counts, [(5, 27), (5, 8), (12, 14), (7, 42)]);
+        assert_eq!(counts, [(7, 33), (5, 8), (12, 14), (7, 42)]);
     }
 
-    /// `--list-cases` names every exact selector once with its routine or
-    /// targeted status, family-qualifying recurring Bifrost ids.
+    /// `--list-cases` names every exact selector once with its routine, soak
+    /// or targeted status, family-qualifying recurring Bifrost ids.
     #[test]
     fn listing_names_every_selector_and_status() {
         assert_eq!(
@@ -574,7 +629,7 @@ mod tests {
             Ok(Request::List)
         );
         let listed = Category::BifrostReads.list();
-        assert!(listed.starts_with("bifrost-reads L1 cases (7 routine, 35 targeted)\n"));
+        assert!(listed.starts_with("bifrost-reads L1 cases (7 routine, 0 soak, 35 targeted)\n"));
         assert!(listed.contains("production/span-shredded-c1\tproduction\troutine\n"));
         assert!(listed.contains("ui-sql-c8\tproduction\troutine\n"));
         assert!(listed.contains("parquet/span-shredded-c1\tparquet\ttargeted\n"));
@@ -605,6 +660,11 @@ mod tests {
             Category::Verification
                 .list()
                 .contains("direct-verify-c16\tdirect-verify\ttargeted\n")
+        );
+        assert!(
+            Category::Verification
+                .list()
+                .contains("queued-verify-d64\tdirect-verify\tsoak\n")
         );
         assert!(
             resolve(
@@ -700,17 +760,21 @@ mod tests {
         assert!(refused(Category::Verification, &["--pace", "10"]).contains("unknown argument"));
     }
 
-    /// `--soak` changes only Gateway's clock: the same five routine cases,
-    /// and any explicit selection in its order, warm up 10 s and measure
-    /// 3 × 10 s by default and 30 s and 3 × 30 s with it, under the same
-    /// deadlines. Every other category keeps its one clock and refuses
-    /// `--soak`.
+    /// `--soak` changes only the clock of Gateway's routine sweep and of any
+    /// explicit Gateway or Verification selection, kept in its order: 10 s
+    /// of warmup and 3 × 10 s by default, 30 s and 3 × 30 s with it, under
+    /// the same deadlines. Bifrost keeps its one clock and refuses `--soak`.
     #[test]
-    fn soak_changes_only_the_gateway_clock() {
+    fn soak_changes_only_the_clock_of_a_selection() {
         let targeted = "streamed-1kib-capture-metadata.c1,buffered-1kib-capture-metadata.c64,buffered-64kib-capture-payload.c1,buffered-64kib-capture-metadata.c1";
-        for rest in [&[][..], &["--cases", targeted]] {
-            let fast = sweep(Category::Gateway, rest);
-            let full = sweep(Category::Gateway, &[rest, &["--soak"]].concat());
+        let probes = "queued-verify-assert-d128,mixed-verify-assert-r3000,engine-verify-c16,direct-verify-c1";
+        for (category, rest, targeted) in [
+            (Category::Gateway, &[][..], targeted),
+            (Category::Gateway, &["--cases", targeted], targeted),
+            (Category::Verification, &["--cases", probes], probes),
+        ] {
+            let fast = sweep(category, rest);
+            let full = sweep(category, &[rest, &["--soak"]].concat());
             assert_eq!((fast.clock, full.clock), (Clock::Fast, Clock::Full));
             if !rest.is_empty() {
                 assert_eq!(selectors(&fast).join(","), targeted);
@@ -741,11 +805,7 @@ mod tests {
             },
             Category::Gateway.allowances(Clock::Full)
         );
-        for category in [
-            Category::Verification,
-            Category::BifrostWrites,
-            Category::BifrostReads,
-        ] {
+        for category in [Category::BifrostWrites, Category::BifrostReads] {
             assert_eq!(sweep(category, &[]).clock, Clock::Full);
             let first = category.cases()[0].selector();
             assert_eq!(sweep(category, &["--cases", &first]).clock, Clock::Full);
@@ -769,7 +829,7 @@ mod tests {
             rest.extend(flag);
             let routine = sweep(Category::Gateway, &rest);
             assert_eq!(routine.profile, Some(mode));
-            assert_eq!(routine.cases, Category::Gateway.routine());
+            assert_eq!(routine.cases, Category::Gateway.sweep(false));
             rest.extend(["--soak"]);
             let soaked = sweep(Category::Gateway, &rest);
             assert_eq!((soaked.profile, soaked.clock), (Some(mode), Clock::Full));

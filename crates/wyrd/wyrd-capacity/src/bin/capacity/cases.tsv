@@ -1,14 +1,27 @@
 # The L1 case registry: one line per case, tab-separated, in registry order
-# per category (routine cases first, in the order the routine sweep runs
-# them): category, family, case id, routine or targeted. The capacity
-# driver compiles it in for selection; `scripts/benchmarks/l1.sh` reads it
-# for `--list-cases` without building the driver. The `production` cases
-# share one case process: one load, then each query in this order.
-verification	direct-verify	direct-verify-c1	routine
-verification	direct-verify	direct-verify-c64	routine
-verification	direct-verify	direct-verify-r3000	routine
-verification	direct-verify	direct-verify-python-r3000	routine
-verification	direct-verify	direct-verify-typescript-r3000	routine
+# per category (routine cases first, then soak ones, in the order the sweeps
+# run them): category, family, case id, and its status: `routine` runs in
+# every sweep, `soak` only under `--soak`, `targeted` only when `--cases`
+# names it. The capacity driver compiles it in for selection;
+# `scripts/benchmarks/l1.sh` reads it for `--list-cases` and to build only
+# what the selected cases need. The `production` cases share one case
+# process: one load, then each query in this order.
+verification	engine-verify	engine-verify-c1	routine
+verification	engine-verify	engine-verify-c64	routine
+verification	direct-verify	direct-verify-assert-r3000	routine
+verification	direct-verify	direct-verify-assert-python-r3000	routine
+verification	direct-verify	direct-verify-assert-typescript-r3000	routine
+verification	direct-verify	queued-verify-assert-d64	routine
+verification	direct-verify	mixed-verify-assert-r3000	routine
+verification	direct-verify	direct-verify-c1	soak
+verification	direct-verify	direct-verify-c64	soak
+verification	direct-verify	direct-verify-r3000	soak
+verification	direct-verify	direct-verify-python-r3000	soak
+verification	direct-verify	direct-verify-typescript-r3000	soak
+verification	direct-verify	queued-verify-d64	soak
+verification	engine-verify	engine-verify-c4	targeted
+verification	engine-verify	engine-verify-c16	targeted
+verification	engine-verify	engine-verify-c128	targeted
 verification	direct-verify	direct-verify-python-c1	targeted
 verification	direct-verify	direct-verify-python-c64	targeted
 verification	direct-verify	direct-verify-typescript-c1	targeted
@@ -19,18 +32,13 @@ verification	direct-verify	direct-verify-c32	targeted
 verification	direct-verify	direct-verify-model-c1	targeted
 verification	direct-verify	direct-verify-model-c64	targeted
 verification	direct-verify	direct-verify-assert-r2000	targeted
-verification	direct-verify	direct-verify-assert-r3000	targeted
 verification	direct-verify	direct-verify-assert-r4000	targeted
 verification	direct-verify	direct-verify-assert-python-r2000	targeted
-verification	direct-verify	direct-verify-assert-python-r3000	targeted
 verification	direct-verify	direct-verify-assert-python-r4000	targeted
 verification	direct-verify	direct-verify-assert-typescript-r2000	targeted
-verification	direct-verify	direct-verify-assert-typescript-r3000	targeted
 verification	direct-verify	direct-verify-assert-typescript-r4000	targeted
 verification	direct-verify	queued-verify-assert-d32	targeted
-verification	direct-verify	queued-verify-assert-d64	targeted
 verification	direct-verify	queued-verify-assert-d128	targeted
-verification	direct-verify	queued-verify-d64	targeted
 gateway	overhead	buffered-1kib-capture-metadata.c1	routine
 gateway	overhead	buffered-1kib-capture-metadata.c64	routine
 gateway	overhead	streamed-1kib-capture-metadata.c64	routine

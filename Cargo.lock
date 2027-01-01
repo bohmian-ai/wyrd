@@ -10824,6 +10824,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vala-verify-bench"
+version = "0.4.2"
+dependencies = [
+ "async-trait",
+ "hdrhistogram",
+ "nix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "vala-verify",
+ "vala-verify-eval",
+ "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-spec",
+]
+
+[[package]]
 name = "vala-verify-eval"
 version = "0.4.2"
 dependencies = [

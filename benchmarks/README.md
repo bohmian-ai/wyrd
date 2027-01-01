@@ -6,7 +6,8 @@ an append-only record in [`history/`](#history). They are not part of any test
 lane, `gate`, verify lane, or CI job.
 
 ```bash
-mise run benchmark:l1:verification   # L1: the 5 routine Verification cases
+mise run benchmark:l1:verification   # L1: the 7 routine Verification cases, fast clock
+mise run benchmark:l1:verification -- --soak  # those and 6 soak cases, full clock
 mise run benchmark:l1:gateway        # L1: the 5 routine Gateway cases, fast clock
 mise run benchmark:l1:gateway -- --soak  # the same cases on the full clock
 mise run benchmark:l1:bifrost-writes # L1: the 8 routine Bifrost write cases
@@ -33,25 +34,30 @@ routine sweep, in declared order:
 
 | Command | Routine sweep |
 |---|---|
-| `mise run benchmark:l1:verification` | `direct-verify-c1`, `direct-verify-c64`, `direct-verify-r3000`, `direct-verify-python-r3000`, `direct-verify-typescript-r3000` |
+| `mise run benchmark:l1:verification` | `engine-verify-c1`, `engine-verify-c64`, `direct-verify-assert-r3000`, `direct-verify-assert-python-r3000`, `direct-verify-assert-typescript-r3000`, `queued-verify-assert-d64`, `mixed-verify-assert-r3000` |
 | `mise run benchmark:l1:gateway` | `buffered-1kib-capture-metadata.c1`, `buffered-1kib-capture-metadata.c64`, `streamed-1kib-capture-metadata.c64`, `buffered-64kib-capture-metadata.c64`, `buffered-64kib-capture-payload.c64` |
 | `mise run benchmark:l1:bifrost-writes` | the twelve `writes-parquet` cases: `otlp-spans`, `otlp-spans-1k`, `otlp-logs`, `otlp-logs-tenants` (the `otlp-logs` records spread over 50 tenants by default, `-- --tenants <n>` to change it, one request per tenant in turn) and `native-write` at `-c1` and `-c64`, plus `otlp-logs-skewed-c64` (every other request as one big tenant, the rest over 1,000 small tenants in turn) and `native-write-tables-c64` (one tenant's native rows over 100 tables in turn); their `-c1` variants are targeted |
 | `mise run benchmark:l1:bifrost-reads` | the seven `production` cases, after one shared load: `point-c1`, `point-c64`, `full-scan-c1`, `span-trace-c64`, the Variant filters `span-shredded-c1` and `span-long-tail-c1`, and the UI pages `ui-sql-c8` |
 
+Verification also has **soak** cases, which a sweep adds only under `--soak`:
+`direct-verify-c1`, `-c64` and `-r3000`, `direct-verify-python-r3000`,
+`direct-verify-typescript-r3000` and `queued-verify-d64`, all on the
+canonical Agents.
+
 Every other registered case is **targeted**: it runs only when selected,
-through the same lifecycle and report. Targeted cases include the Python
+through the same lifecycle and report. Targeted cases include the engine
+concurrencies `engine-verify-c4`, `-c16` and `-c128`, the Python
 and TypeScript closed-loop Verification cases, the intermediate Rust client
 counts `direct-verify-c4`, `-c16` and `-c32`, the Agent-only
-`direct-verify-model-c1` and `-c64`, the single-Assert cases
-`direct-verify-assert[-python|-typescript]-r2000`, `-r3000` and `-r4000`, the
-queued cases `queued-verify-assert-d32`, `-d64`, `-d128` and
-`queued-verify-d64`, the single-client Gateway shapes, every
+`direct-verify-model-c1` and `-c64`, the single-Assert rates
+`direct-verify-assert[-python|-typescript]-r2000` and `-r4000`, the
+queued depths `queued-verify-assert-d32` and `-d128`, the single-client Gateway shapes, every
 forced-tier read (the `hot` and `parquet` families, including the memtable
 and staged Variant filters), every `ui-sql` page, and the
 `ui-sql-10x` and `ui-sql-learned` families. Arguments go after `--`:
 
 - `--list-cases` prints every exact selector with its family and its
-  routine or targeted status from the registry file the driver compiles in,
+  routine, soak or targeted status from the registry file the driver compiles in,
   `crates/wyrd/wyrd-capacity/src/bin/capacity/cases.tsv`, and builds and runs
   nothing.
 - `--cases <id>[,<id>...]` runs exactly those cases in the given order. A
@@ -60,9 +66,10 @@ and staged Variant filters), every `ui-sql` page, and the
   accepted. An unknown, ambiguous or repeated selector, like any unknown
   flag, fails before anything is built. Selected `production` cases run together after one load, at
   the position of the first of them.
-- `--soak` runs Gateway's sweep, routine or selected, on the full
-  [case clock](#the-case-clock) instead of its default fast one. Every other
-  category always runs its full clock and refuses the flag.
+- `--soak` runs a Gateway or Verification sweep, routine or selected, on the
+  full [case clock](#the-case-clock) instead of its default fast one. Without
+  `--cases`, a Verification sweep also adds its soak cases. Bifrost always
+  runs its full clock and refuses the flag.
 - `--profile cpu|heap|both` attaches the profilers to the routine sweep or
   to a selection. The summary marks every reading diagnostic.
 - `--release` measures the non-LTO `bench:build:release` binaries instead of
@@ -81,12 +88,15 @@ the server's configured shape, not OS isolation, so the measured cores used
 can briefly exceed it. A full-host run is a capacity ceiling, never the L1
 baseline.
 
-The command prepares the release server, the `capacity` driver and, for
-Verification, the SDK modules once, before any case clock starts. It then
+The command prepares the release server and the `capacity` driver once,
+before any case clock starts. For Verification it also prepares, once each
+and only when a selected case uses it, the engine process, the Python SDK
+module and the TypeScript one; a Rust-only selection builds no SDK. It then
 runs the cases one at a time. Each case is its own `capacity` process under
 its own fresh repository PostgreSQL (a named Compose project), with its own
 server, WAL and object storage under a case-owned temporary root, and its
-own clients, SDK processes and local provider. A case prepares its whole
+own clients, SDK processes and local provider. An engine case runs only the
+engine process: no PostgreSQL, Docker, server or SDK. A case prepares its whole
 declared fixture and only its own clients, whether it runs alone, in a
 subset, or in the routine sweep, so its declaration never depends on what
 else was selected.
@@ -128,7 +138,7 @@ its size, so it publishes nothing.
 Bifrost writes cases run the longer clock so several memtable flush cycles
 land inside the measured windows; every other category runs 590 s.
 
-Gateway runs a **fast** clock by default, for iterating on a change: a 10 s
+Gateway and Verification run a **fast** clock by default, for iterating on a change: a 10 s
 warmup and three 10 s windows, every other allowance, resource and fixture
 unchanged, 510 s in all. `--soak` runs the full one. Runs on different
 clocks never compare, and only the full clock enters history.
@@ -172,18 +182,22 @@ work, seconds, input bytes and server CPU, never averages of window ratios.
 Its percentiles pool the three windows' histogram counts, keeping the sample
 count and bucket bounds. Previous performance targets do not apply to
 L1 cases, in ordinary or profiled sweeps: a case reports them as
-inapplicable. Verification cases have four current goals, each a strict p99
-judged in every window on its own:
+inapplicable. Verification cases have these current goals, each
+judged in every window on its own; the first four are strict p99 limits:
 
 | Goal | Cases | Limit |
 |---|---|---|
-| `invocation-p99`: the SDK call until its result is usable | `direct-verify-assert-*` | < 2 ms |
-| `arrival-p99`: the call's due slot until its result is usable | `direct-verify-assert-*` | < 2 ms |
-| `server-http-p99`: the server's whole HTTP request, encoding included | `direct-verify-assert-*` | < 500 µs |
+| `invocation-p99`: the SDK call until its result is usable | `direct-verify-assert-*`, `mixed-*` | < 2 ms |
+| `arrival-p99`: the call's due slot until its result is usable | `direct-verify-assert-*`, `mixed-*` | < 2 ms |
+| `server-http-p99`: the server's whole HTTP request, encoding included | `direct-verify-assert-*`, `mixed-*` | < 500 µs |
 | `agent-overhead-p99`: the execution less its model and tool time | canonical `direct-verify-*` | < 500 µs |
+| `job-backlog`, `scribe-backlog`: whether the waiting jobs, or Scribe's pending records, kept growing inside the window | `mixed-*` | no established growth |
 
 One window at or over the limit misses the goal. A reading whose bucket
-spans the limit leaves it unsettled. A missed goal leaves the case VALID;
+spans the limit leaves it unsettled. A backlog misses at any growth its reads
+establish, however small, and is met only when they rule growth out. A trend
+that noise could explain, one whose bounds span zero, leaves the rate
+unproven. A missed goal leaves the case VALID;
 missing evidence makes it INVALID. Correctness and
 integrity checks and sample floors still judge every window, in the harness
 smoke too, and a failure makes the case INVALID. The full case report keeps
@@ -203,10 +217,10 @@ latencies in their own columns:
 |---|---|
 | Case | The exact selector |
 | Tier | Bifrost reads only: `memtable`, `staged` or `published`, the storage tier the case forces before it queries, or `as loaded` for a `production` case, whose rows were loaded through production ingest and flushed once, so they are published |
-| Status | `VALID`, `VALID (diagnostic)` when profiled or paced, `INVALID: <reason>`, or `NOT RUN: <reason>` |
-| Throughput | Verifications/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
+| Status | `VALID`, `VALID (diagnostic)` when profiled or paced, `INVALID: <reason>`, `NOT RUN: <reason>`, or `UNMEASURED: <reason>` for a mixed case without a queue reference |
+| Throughput | Verifications/s, engine executions/s, requests/s, acknowledged rows/s, queries/s, or UI pages/s |
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |
-| Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count. A `queued-` case shows `n/a: queued` and its submission-to-commit p99 |
+| Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count. A `queued-` case shows `n/a: queued` and its submission-to-commit p99; an engine case `n/a: no server` and one execution's p99, in µs |
 | Added overhead p99, Final frame overhead p99 | Gateway only, in place of Headline latency: the server's time less the call's provider waits, until the answer or a stream's first bytes, and until a stream's last frame, are handed off. A buffered case shows `n/a: buffered` for the second |
 | Peak backlog, Longest drain | Gateway only: the most records waiting for the background writer at any one-second sample of the three windows, and the longest any window took, from when it stopped starting calls, to finish those in flight and that backlog; over 60 s is INVALID |
 | Headline latency | Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
@@ -216,7 +230,11 @@ latencies in their own columns:
 | Target | Each current goal as `met`, `missed` or `unsettled`; `none` when the case has none, since previous performance targets do not apply |
 | Record | The case record's file beside the sweep record, or `unavailable` |
 
-INVALID and NOT RUN rows carry their reasons and no performance cells.
+INVALID, NOT RUN and UNMEASURED rows carry their reasons and no performance
+cells. Verification sweeps add the engine's matched scaling,
+`Q64 / (16 × Q1)`, and the mixed case's queued stream: its completions per
+second, the rate offered, whether that rate's reference is confirmed, and
+the direct result p99 beside queued work and alone.
 Bifrost writes sweeps add each write path's peak rows/s, and reads sweeps
 each lookup's 64-client scaling, `Q64 / (64 × Q1)`, derived from the
 selected cases (`point-as-loaded-scaling` for the `production` point
@@ -341,7 +359,7 @@ run is discarded.
 
 | Level | Shape | Windows | Budget |
 |---|---|---|---|
-| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Gateway without `--soak` 10 s, then 3 × 10 s; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 510 s on the fast clock, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
+| L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Gateway and Verification without `--soak` 10 s, then 3 × 10 s; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 510 s on the fast clock, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
 | L2 | Competing open-loop work: every repetition runs capacity → overload → recovery from equivalent state | 120 s warmup, then 3 × 360 s | 1,800 s, at least 1,200 s |
 
 What each engine covers:
@@ -424,6 +442,20 @@ What each engine covers:
     `agent-overhead-p99` goal reads `agent_overhead_p99_ms`, which
     subtracts only the union of model and tool intervals; the whole
     execution's time stays beside it as `p99_ms`.
+  - **The engine cases.** `engine-verify-c1` and `-c64` ask how fast the
+    Verifier engine itself is. One `verification-engine` process runs a
+    resolved Verifier with no requirements through the production engine,
+    from admission to the built result, on 16 worker threads, over bounded
+    in-memory hosts. There is no server, SDK, PostgreSQL or Scribe, and each
+    task runs one execution at a time. All tasks share one start and one end,
+    and the engine process reads its own CPU over that same interval. A task
+    that never got to execute makes the case INVALID. `-c4`, `-c16` and `-c128` are
+    targeted. Read `rate` in executions/s, `elapsed_p99_us` and
+    `cpu_us_per_execution`. `server CPU` and memory are the engine
+    process's; its memory includes 16 bytes kept per execution to prove
+    every id distinct. An execution is never compared with a hosted
+    verification. A refused, wrong, repeated or unrecorded execution makes
+    the case INVALID.
   - **The single-Assert cases.** `direct-verify-assert-r3000` and its
     `-python` and `-typescript` twins send one Assert over a 2 KiB context,
     alternating passing and failing verdicts, at 3,000 verifications/s from
@@ -442,6 +474,39 @@ What each engine covers:
     `queue_wait_p99_ms`, `outstanding_depth` (the average depth held,
     executions still unfinished at the window's end included),
     `verifications_after_window` and `driver_headroom`.
+  - **The mixed case.** `mixed-verify-assert-r3000` runs the
+    `direct-verify-assert-r3000` load and paced queued submissions on one
+    server at once, each with at most 64 outstanding. Its direct calls carry
+    the three latency goals; compare them with the direct case alone. Each
+    stream alone makes the case INVALID with one submission never started in
+    the window or a start-lateness p99 over 5 ms. The queued stream has its own readings: `queued_scheduled`,
+    `queued_admitted`, `queued_unsent`, `queued_errors`,
+    `queued_opening` and `queued_outstanding` at the window's two ends,
+    `queued_seconds`, `queued_rate`,
+    `queued_after_window`, `queued_lateness_p99_ms`, `commit_p99_ms` and
+    `queue_wait_p99_ms`. `job_backlog_growth` and `scribe_backlog_growth`
+    are the trends of 19 reads inside the window, as shares of the rate
+    offered, with their peaks beside them. A drain that empties a backlog
+    afterwards changes neither.
+  - **The queue reference.** The mixed case submits at half the rate of a
+    saved solo run, `queued-verify-assert-d64`: its completions summed over
+    its measured seconds. Each host, build profile, clock and workload has
+    its own reference under `target/benchmarks/queue-references/`. Every
+    VALID, standard, unprofiled solo run updates it:
+
+    1. The first run sets the rate. It is **provisional**.
+    2. The next two runs of the same build set the tolerance, the spread
+       between them.
+    3. A later run of that build within the tolerance **confirms** the rate.
+       A slower one changes nothing.
+
+    Confirmation therefore takes at least four solo runs of one build, and a
+    later build never changes the rate: it is measured against the original
+    pace. Every mixed record carries both rates, the status and the whole
+    reference, every run included, in its `queue_reference` control. A provisional case is left out of
+    `capacity compare` and of history. Without a reference, a mixed case is
+    `UNMEASURED` and is not started; run the solo case first. To start
+    over, delete the reference's file.
   - **The complete readback.** After the last window, every L1 Verification
     case reads back every execution it was acknowledged for, warmup
     included, and checks its Verifier, subject, verdict, input and full
@@ -571,7 +636,7 @@ Flags:
 | `--profile` | every command | Adds optional samply CPU captures and per-step server heap profiles under `target/benchmarks/` (see [Profiling](#profiling)). |
 | `--allow-dirty` | every command | Records a dirty source (see [Source](#source)). |
 | `--list-cases`, `--cases a,b` | `benchmark:l1:*` | Lists the category's selectors, or runs exactly the selected cases in order (see [L1 cases and sweeps](#l1-cases-and-sweeps)). |
-| `--soak` | `benchmark:l1:gateway` | Runs the full case clock instead of the fast one (see [The case clock](#the-case-clock)). |
+| `--soak` | `benchmark:l1:gateway`, `benchmark:l1:verification` | Runs the full case clock instead of the fast one, and adds Verification's soak cases (see [The case clock](#the-case-clock)). |
 | `--steps a,b` | `bench:l2:*` | Runs a declared subset; the record lists every omitted step and never claims full coverage. |
 | `--smoke` | `bench:l2:*` | Runs the plan at smoke scale; the L1 smoke is `test:benchmark:l1`. |
 | `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, and one missed or capped arrival, or a start-lateness p99 over 5 ms, makes the case INVALID. Lateness runs from the scheduled arrival to the start of its request. It is a matched-load diagnostic: the record names the rate in its `workload` control, keeps each window's missed and capped counts and its lateness histogram, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
@@ -671,6 +736,27 @@ can be reproduced after `target/` is gone:
 target/profiling/release/capacity report benchmarks/history/bifrost/parquet/<record>.json
 ```
 
+Given several L1 records, `capacity report` reads the highest single-Assert
+rate all three SDKs share:
+
+```bash
+target/profiling/dist/capacity report <sweep-or-case.json> <sweep-or-case.json>...
+```
+
+It reads the unprofiled full-clock `direct-verify-assert-*` records of one
+host, build, commit and vCPU count, the first record's, and lists any other
+as not read. Run each rate with
+`mise run benchmark:l1:verification -- --soak --cases <ids>`. An SDK confirms
+a rate with at least two independent runs that met every goal and none that
+missed one. The reading names the highest rate confirmed on all three, every
+tested rate above it that is not confirmed and why, and the next tested
+failure with each SDK's first missed goal and what the run shows limited it:
+the server when its own request time missed, that SDK when only the call did,
+and neither when only the arrival goal did, since the wait came before the
+call. The server's ceiling is unknown when nothing failed, when a driver
+saturated at or below the failing rate, or when no miss there was the
+server's. It never starts a run.
+
 A step's detail ends with its `diagnostics`: readings stored in each
 repetition as `diagnostic.<observation>.<stat>` (`count`, and `p50_us`,
 `p95_us`, `p99_us`, `mean_us`), judged by no criterion. Each observation is
@@ -746,7 +832,7 @@ history and `bench:results` and the Bifrost L2 calibration read it only
 there; neither reads any other location.
 
 A clean, standard, routine L1 sweep on the full clock (no `--cases`,
-`--profile` or `--pace`, and Gateway with `--soak`) whose every case is VALID and was measured from one clean commit
+`--profile` or `--pace`, and Gateway and Verification with `--soak`) whose every case is VALID and was measured from one clean commit
 is published at its end to `l1/<category>/<sweep>-<sha9>/`: its
 `sweep.json` and case records, never their artifact directories or
 diagnostics. Each file must fit the pre-commit 1 MiB limit; a file over it,
@@ -754,6 +840,15 @@ or an existing destination, leaves history unchanged and the sweep exits 2
 with its records under `target/`. The sweep prints `history: <directory>`,
 or `history: not published: <reason>`. `capacity report` renders the
 published copy.
+
+Verification has two more conditions. Every case must have run on the
+designated Linux host: the one whose record fingerprint the committed file
+`benchmarks/verification-host` holds in the measured commit; a copy in the
+working tree counts for nothing. Until a maintainer commits that file, no
+Verification sweep enters history. The mixed case's record must also prove its
+queued rate: its reference is for the same host, build profile, clock and
+workload, its runs are clean and confirm it again when replayed, and the rate
+offered is half the source's.
 
 To keep a run's records, commit them inside `benchmarks/history/` (on the
 `benchmark-records` branch) and push that branch. Never commit records on a
@@ -834,10 +929,13 @@ line-table debug info; `-lines` shows their files and lines.
 
 ### Python and TypeScript clients
 
-A profiled Verification L1 run starts its Python and TypeScript drivers
-before the first step, so every step's captures include them under the
-`python` and `typescript` roles. Build their diagnostic native modules first
-with `mise run bench:build:sdks`: a `bench` Python extension and napi addon,
+A profiled Verification L1 case starts the driver of the SDK it uses, and no
+other, before its first step, so its captures include that driver under the
+`python` or `typescript` role. A Rust case captures the server and the
+driver, and an engine case its `engine` process and the driver. A capture
+that fails is noted beside the others and never changes the case's validity.
+The sweep builds the diagnostic native modules its cases need
+(`bench:build:sdks:python`, `bench:build:sdks:typescript`): a `bench` Python extension and napi addon,
 which record the shared client's timings and the binding's `sdk.verify`
 boundary and sample their own native allocations. They are never published;
 run `mise run py:setup` and `mise run ts:build` again afterwards.

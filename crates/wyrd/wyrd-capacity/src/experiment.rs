@@ -1742,11 +1742,20 @@ pub enum Role {
     Python,
     /// A TypeScript SDK client process the driver starts: its clients only.
     TypeScript,
+    /// The Verifier engine process an engine case starts in place of a
+    /// server: the engine and its in-memory hosts only.
+    Engine,
 }
 
 impl Role {
     /// Every role, in report order.
-    pub const ALL: [Self; 4] = [Self::Server, Self::Driver, Self::Python, Self::TypeScript];
+    pub const ALL: [Self; 5] = [
+        Self::Server,
+        Self::Engine,
+        Self::Driver,
+        Self::Python,
+        Self::TypeScript,
+    ];
 
     /// The role's name in records and reports.
     #[must_use]
@@ -1756,6 +1765,7 @@ impl Role {
             Self::Driver => "driver",
             Self::Python => "python",
             Self::TypeScript => "typescript",
+            Self::Engine => "engine",
         }
     }
 }
@@ -2756,22 +2766,18 @@ where
         }
         let profiles = options.artifacts.join("profiles");
         let profiling = options.profile.as_ref().filter(|_| stopped.is_none());
-        let clients = workload.clients();
         let targets: Vec<(Role, u32)> = workload
             .processes()
             .into_iter()
             .map(|pid| (Role::Server, pid))
             .chain(std::iter::once((Role::Driver, std::process::id())))
-            .chain(clients.iter().copied())
+            .chain(workload.clients())
             .collect();
         profile = ProfileNote {
             requested: profiling.is_some(),
             mode: profiling.map(|profiling| profiling.mode),
             roles: if profiling.is_some() {
-                [Role::Server, Role::Driver]
-                    .into_iter()
-                    .chain(clients.iter().map(|(role, _)| *role))
-                    .collect()
+                targets.iter().map(|(role, _)| *role).collect()
             } else {
                 Vec::new()
             },
@@ -4045,7 +4051,7 @@ impl Record {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter(|(key, _)| !["server", "driver"].contains(&key.as_str()))
+                .filter(|(key, _)| !["server", "driver", "engine"].contains(&key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         };

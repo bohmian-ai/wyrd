@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Run one L1 benchmark category through its `benchmark:l1:<category>` task.
 #
-# `--list-cases` lists the category's exact case selectors and their routine
-# or targeted status from the driver's registry file, building nothing and
-# starting no case. Anything else is checked against the category's flags and
-# that registry first, so a bad command line fails before any build. It then
-# prepares the release server, driver and, for Verification, the SDK modules
-# once, before any case clock starts, and runs the sweep: the routine cases,
-# or exactly `--cases a,b` in that order, each with its own fresh PostgreSQL,
-# server, storage and clients. `--soak` runs Gateway on its full clock.
+# `--list-cases` lists the category's exact case selectors and their routine,
+# soak or targeted status from the driver's registry file, building nothing
+# and starting no case. Anything else is checked against the category's flags
+# and that registry first, so a bad command line fails before any build. It
+# then prepares the release server and driver and, once each, only what the
+# selected cases need of the engine process, the Python SDK module and the
+# TypeScript one, before any case clock starts, and runs the sweep: the
+# routine cases, or exactly `--cases a,b` in that order, each with its own
+# fresh PostgreSQL, server, storage and clients. `--soak` runs Gateway and
+# Verification on their full clock, and a Verification sweep without
+# `--cases` adds its soak cases.
 # `--release` prepares and measures the non-LTO `bench:build:release`
 # binaries instead of the default `dist` ones, for a fast local rebuild; the
 # record's `build.profile` names the one measured.
@@ -45,9 +48,9 @@ for argument in "$@"; do
     exec awk -F '\t' -v category="$category" '
       /^#/ || $1 != category { next }
       { family[++n] = $2; id[n] = $3; status[n] = $4; seen[$3]++ }
-      $4 == "routine" { routine++ }
+      { count[$4]++ }
       END {
-        printf "%s L1 cases (%d routine, %d targeted)\n", category, routine, n - routine
+        printf "%s L1 cases (%d routine, %d soak, %d targeted)\n", category, count["routine"], count["soak"], count["targeted"]
         for (i = 1; i <= n; i++) {
           selector = seen[id[i]] > 1 ? family[i] "/" id[i] : id[i]
           printf "%s\t%s\t%s\n", selector, family[i], status[i]
@@ -60,6 +63,7 @@ done
 profile=dist
 build=bench:build
 arguments=()
+selected=""
 given=" "
 while [[ $# -gt 0 ]]; do
   flag=$1
@@ -74,7 +78,7 @@ while [[ $# -gt 0 ]]; do
       build=bench:build:release
       continue
       ;;
-    *:--allow-dirty | gateway:--soak) arguments+=("$flag") ;;
+    *:--allow-dirty | gateway:--soak | verification:--soak) arguments+=("$flag") ;;
     *:--soak) refuse "--soak is not a $category flag: its sweep always runs the full clock" "$category" ;;
     *:--profile)
       arguments+=("$flag")
@@ -114,6 +118,7 @@ while [[ $# -gt 0 ]]; do
         if [[ -n $problem ]]; then
           refuse "$problem" "$category"
         fi
+        selected=$1
       fi
       arguments+=("$flag" "$1")
       shift
@@ -123,6 +128,14 @@ while [[ $# -gt 0 ]]; do
 done
 mise run "$build"
 if [[ $category == verification ]]; then
-  mise run bench:build:sdks
+  if [[ -z $selected ]]; then
+    selected=$(awk -F '\t' -v soak="$([[ $given == *" --soak "* ]] && echo soak)" '
+      $1 == "verification" && ($4 == "routine" || $4 == soak) { print $3 }
+    ' "$registry")
+  fi
+  # A case id names its engine or SDK; every other case's client is Rust.
+  [[ $selected != *engine-* ]] || mise run "${build/build/build:engine}"
+  [[ $selected != *-python-* ]] || mise run bench:build:sdks:python
+  [[ $selected != *-typescript-* ]] || mise run bench:build:sdks:typescript
 fi
 exec "target/profiling/$profile/capacity" l1 "$category" ${arguments[@]+"${arguments[@]}"}

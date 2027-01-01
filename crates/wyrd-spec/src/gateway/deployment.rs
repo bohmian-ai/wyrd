@@ -131,8 +131,9 @@ impl ProviderAdapter {
     /// This is the typed capability source: deployment validation, request
     /// preparation, and the published operation-support table all agree with
     /// it. `OpenAI`-protocol adapters carry every `OpenAI` operation natively;
-    /// Anthropic and Vertex adapters carry Chat Completions only; Gemini
-    /// also carries [`GatewayOperation::Decisions`]. Jev alone carries
+    /// Vertex adapters carry Chat Completions only. Anthropic also carries
+    /// Responses, for models [verified](VerifiedCombination::StatelessResponses)
+    /// on it, and Gemini [`GatewayOperation::Decisions`]. Jev alone carries
     /// [`GatewayOperation::SystemOne`], plus Chat Completions as a
     /// pass-through whose last user message is the typed Jev request; it
     /// never streams, embeds, or calls tools. `DeepSeek`, Grok, Mistral and
@@ -148,9 +149,11 @@ impl ProviderAdapter {
                 operation,
                 GatewayOperation::ChatCompletions | GatewayOperation::Decisions
             ),
-            Self::Anthropic | Self::Vertex { .. } => {
-                matches!(operation, GatewayOperation::ChatCompletions)
-            }
+            Self::Anthropic => matches!(
+                operation,
+                GatewayOperation::ChatCompletions | GatewayOperation::Responses
+            ),
+            Self::Vertex { .. } => matches!(operation, GatewayOperation::ChatCompletions),
             Self::Jev => matches!(
                 operation,
                 GatewayOperation::SystemOne | GatewayOperation::ChatCompletions
@@ -182,6 +185,11 @@ pub enum VerifiedCombination {
     /// several calls, the parallel-call switch, and the replay of those calls
     /// with their results.
     StreamedChatTools,
+    /// An `OpenAI` Responses answer, whole or streamed, to a text conversation
+    /// the caller replays in full with `store: false` and an output limit: with
+    /// or without non-strict function tools, any mode or named tool choice, one
+    /// or several calls, and the parallel-call switch.
+    StatelessResponses,
     /// [`Self::StreamedChatTools`] without the parallel-call switch, for a
     /// supplier that cannot be told to call one function at a time. The replay
     /// includes the opaque signature the supplier attached to a call.
@@ -198,6 +206,18 @@ impl VerifiedCombination {
         match self {
             Self::StreamedChatTools => &[
                 GatewayFeature::Conversation,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::ToolChoiceNone,
+                GatewayFeature::ToolChoiceRequired,
+                GatewayFeature::ToolChoiceNamed,
+                GatewayFeature::ParallelToolCalls,
+                GatewayFeature::SequentialToolCalls,
+            ],
+            Self::StatelessResponses => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::StatelessReplay,
                 GatewayFeature::Streaming,
                 GatewayFeature::FunctionTools,
                 GatewayFeature::ToolChoiceAuto,
@@ -313,6 +333,13 @@ const MODEL_FACTS: [ModelFacts; 4] = [
                 input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
                 cache_controls: &[GatewayCacheControl::CacheControlMarkers],
                 verified: &[],
+            },
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::Responses,
+                input_modalities: &[GatewayInputModality::Text],
+                cache_controls: &[],
+                verified: &[VerifiedCombination::StatelessResponses],
             },
         ],
     },

@@ -130,6 +130,7 @@ async fn a_gemini_candidate_beyond_the_requested_count_fails_the_stream() {
         .await;
         let result = attempt_mode(
             &dispatch(&server),
+            GatewayOperation::ChatCompletions,
             IngressDialect::OpenAi,
             &gemini,
             Some("key"),
@@ -885,6 +886,7 @@ async fn a_native_stream_fails_at_a_finish_reason_that_is_not_text() {
         events(&server, STREAM, &body).await;
         let result = attempt_mode(
             &dispatch(&server),
+            GatewayOperation::ChatCompletions,
             IngressDialect::GeminiGenerateContent,
             &verified(),
             Some("key"),
@@ -915,6 +917,7 @@ async fn sent(body: &Value) -> Result<Value, String> {
     let target = verified();
     let result = attempt_mode(
         &dispatch(&server),
+        GatewayOperation::ChatCompletions,
         IngressDialect::OpenAi,
         &target,
         Some("key"),

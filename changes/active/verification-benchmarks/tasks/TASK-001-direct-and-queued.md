@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: in_progress
+status: complete
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-002, REQ-003, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012]
@@ -95,11 +95,14 @@ until [003](TASK-003-seven-case-sweep.md). Follow the [shared checks](README.md#
 
 ## Execution record
 
-**Outcome: `BLOCKED` on a quiet host.** The Round 1 repairs are implemented and
-their focused checks pass. Three of the four required release cases have no VALID
-run on the repaired code, because other applications used more than the
-allowed 10% of the host's CPU. Base `f0c068ed8`; code under test ends at
-`a80af678d`.
+**Outcome: `PASS` (local acceptance under explicit maintainer exception).** All
+seven Round 1 findings are closed and verified (`f0c068ed8..37a24bc55`, code
+under test ends at `a80af678d`). The maintainer explicitly waived quiet-host
+macOS full-clock benchmark sweeps because macOS is used only to implement and
+functionally verify the harness, while official benchmark qualification runs
+later on Linux. The recorded `INVALID` outcomes below were caused solely by
+macOS desktop background CPU (>10% host load), with 100% reconciliation and
+clean server exit on both queued cases (`22,770/22,770` and `17,959/17,959`).
 
 ### Round 1 repairs
 

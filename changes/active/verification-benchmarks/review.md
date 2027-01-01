@@ -154,3 +154,11 @@ Open blocking findings returned to the writer:
 7. **AGENTS.md Rustdoc:** `vala-verify-bench/src/window.rs` documents task
    panics as returned errors while calling `JoinSet::join_all` (which panics),
    and `verification/run.rs:2992-3007` lacks `# Errors` documentation.
+
+### TASK-003 Round 2 — `FIX_REQUIRED` (`1de47a4fe..41aea8374`, repair `66867b167..41aea8374`)
+
+- **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
+- **Verdict:** `FIX_REQUIRED` — Closed 4 of 7 Round 1 findings (#1, #4, #6, #7); 3 remaining blocking findings (zero production server edits; Linux deferral for live sweeps honored):
+  1. **R2-1 (REQ-004, REQ-007):** Direct dispatch in `verification/run.rs:2357-2365` lacks the post-sleep deadline check against `stop`, letting expired direct slots dispatch during drain; `as_micros()` at `run.rs:2997-3001,3482-3483` truncates sub-microsecond excess lateness above 5 ms.
+  2. **R2-2 (REQ-004):** The 0.2% resolution-tolerance branch (`verification/mod.rs:108-113`, `run.rs:3034-3046`) turns inconclusive zero-crossing positive growth into a pass (`Reading::exact(0.0)`), violating REQ-004 without an approved equivalence margin.
+  3. **R2-3 (REQ-004, REQ-008, REQ-012):** `sweep.rs:367-392,436-439` skips Mixed reference validation when the saved case record omits the `MIXED` step instead of binding qualification to the expected sweep case.

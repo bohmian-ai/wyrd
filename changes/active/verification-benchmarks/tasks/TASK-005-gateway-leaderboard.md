@@ -119,17 +119,28 @@ traffic. Keep it opt-in and independent of L2. Follow the [shared checks](README
 collection are deferred to their separately authorized run.** No `dist`
 build, 200/s load or L1 sweep ran on the Mac. Wyrd was the shipped
 `scripts/build.sh` bundle with the `release-fast` profile and only the
-`cloud` feature. No production crate, L1 rule or `Cargo` file changed.
+`cloud` feature. No production crate or L1 rule changed.
+
+The driver is its own `leaderboard` binary of `wyrd-capacity`, so
+`capacity/main.rs` is as it was on `main`. Outside it, the open-loop schedule
+moved unchanged in behavior to `capacity/schedule.rs` for both binaries,
+`capacity.rs` adopted the two Clippy complexity lints and split one overlong
+test, and `LocalServer::terminate` keeps its child owned until it is reaped,
+so a cancelled stop still kills it.
 
 **Entry 1 · comparison.** `leaderboard/corpus.rs` generates 20 questions
 whose messages and answer have known `o200k_base` counts (500, 1,500, 5,500
 and 500 in, 300 out); `check_tokens.py` counted the saved documents with the
 real tokenizer and agreed on all 20. The corpus digest is pinned in code.
 `a_load_is_timed_from_its_schedule` runs the real driver and provider on
-loopback, stalls the driver as the window opens and requires the delay to appear in its
-latency. `partial_frames_are_read_whole` and `an_unusable_answer_is_refused`
-cover split frames and wrong text, finish and usage. Timing reuses
-`gateway/schedule.rs`; L1's upstream is untouched.
+loopback, stalls the driver as the window opens and requires the delay to
+appear in its latency, kept in nanoseconds. A stream is read as SSE: an event
+counts only once its blank line arrives, so first content is timed there.
+`partial_frames_are_read_whole`, `a_misframed_stream_is_refused` and
+`an_unusable_answer_is_refused` cover split and misframed events and wrong
+text, finish and usage. Each call keeps its schedule and question index, each
+receipt is bound to the question it carried, and every path is held to the one
+sequence, so a control that asked other questions is refused.
 
 **Entry 2 · parity.** The smoke deployed all four real products. Each refused
 a wrong key with 401 and a working key without the model with 403, with no
@@ -137,6 +148,12 @@ provider receipt. Each answered call joined one provider receipt carrying the
 provider credential and no caller key, and one persisted record with the right
 caller, model, outcome, duration and tokens and no body. Wyrd's records came
 through an authorized `bifrost.gateway.calls` query.
+
+Each mode is reconciled before the next starts, and a fault stops that path
+there (`a_mode_must_reconcile_before_the_next`). Logs are due within 60 s of
+the scheduled load ending. Wyrd must also report no active call and an empty
+Scribe outbox before that readback. Logs that arrive late are told apart from
+logs that never arrive.
 
 Choices a reviewer should weigh:
 
@@ -147,12 +164,19 @@ Choices a reviewer should weigh:
 | Wyrd native, others in containers | All use the host network, so none crosses a Docker bridge |
 | Request ids are UUIDv7 | Wyrd replaces any other id |
 
-**Entry 3 · pilot support.** Controlled records check each decision:
-`a_pilot_decides_one_common_rate` (missed arrivals, the 99% within 5 ms
-boundary, exhausted driver or provider, unstable warmup, logging backlog, one
-common half-rate retry for capacity only), `no_product_is_retuned_after_the_pilot`
-and `a_pilot_hides_its_times`. Driving agents over `ssh` on separate hosts,
-and the 10 min estimate, are untested.
+**Entry 3 · pilot support.** Controlled records check each decision.
+`a_pilot_decides_one_common_rate` covers missed arrivals, exhausted driver or
+provider, unstable warmup and logging backlog. Only timeouts, 429, 503,
+slowing and late logs count as capacity and earn the one half-rate retry; any
+other failure, a plain 500 included, sends the pilot to repair, also when the
+same path shows both. `one_send_in_a_hundred_may_be_late` holds 60 late sends
+of 6,000 at 200/s and refuses 61.
+`the_driver_and_provider_keep_cores_to_spare` measures headroom against the
+host's own CPUs and refuses a driver or provider host with fewer than 8.
+`no_product_is_retuned_after_the_pilot` binds an official run to its pilot's
+method, clock, questions, builds and configuration. `a_pilot_hides_its_times`
+keeps rankings out. Driving agents over `ssh` on separate hosts, and the
+10 min estimate, are untested.
 
 **Entry 4 · memory.** **Linux collection is unverified.** With a synthetic
 `/proc`, `a_sample_covers_every_process_of_the_stack_or_is_refused` and
@@ -165,26 +189,30 @@ figure without it is withheld. The Mac reports memory unavailable.
 **Entry 5 · saved results.** `gateways_rank_by_mean_added_time` uses known
 timings. `one_fault_unranks_its_gateway_and_says_why` and
 `a_fault_of_the_control_or_run_unranks_everything` reload a record with one
-fault at a time. Separate boards, reversed-order agreement and refusal by
-`capacity report` and `compare` each have a test. `-- --report` on the smoke's
-record reproduced its saved tables.
+fault at a time, including an unapproved clock, method or rate.
+`unlike_records_never_share_a_board` separates boards.
+`a_close_result_needs_an_agreeing_reversed_pass` requires two distinct passes
+whose visited paths are truly in opposite orders, on matching builds and
+hardware. `the_experiment_reader_refuses_a_leaderboard_record` covers
+`capacity report` and `compare`.
 
 **Entry 6 · macOS smoke.** `mise run benchmark:gateway:leaderboard -- --smoke`
-exited 0: ten runs at 5/s, each 10 warmup and 25 measured calls, none missed;
-every gateway 100% logged in both modes; both tables unranked. Elapsed was
-276 s against 70 s of scheduled traffic. No container or volume of the
-run was left. The handoff names the run made on the final commit.
+on commit `2c660ffff` exited 0 and saved
+`target/benchmarks/leaderboard/20270101T180552Z/`. It made ten runs at 5/s,
+each 10 warmup and 25 measured calls, none missed. Every gateway logged 100%
+in both modes and both tables are unranked. `record.json` holds
+`elapsed_seconds` 228.33, which includes writing the record and tables, against
+70 s of scheduled traffic. No container, volume or process of the run was
+left. `-- --report` on that record reproduced `tables.md` byte for byte, and
+`capacity report` and `capacity compare` refused it. The record says `dirty`
+only because `review.md` and this file were uncommitted; the commits after it
+change documents alone.
+
+No automated test interrupts the removal of a real stack.
+`a_command_is_abandoned_only_when_its_driver_goes` covers the agent's side.
 
 Earlier smokes failed and exited 2, each unranking only the product at fault.
 The causes, all fixed in configuration or the driver, were Wyrd's plaintext
 bind, missing wrapping key, role name, log query and request id version, a
 malformed rather than wrong test key, and Kong's body limits and streamed
 token counts.
-
-**Open: one workspace governance failure.** `lint:workspace:governance` is not
-a required check of this task, but fails on `capacity/main.rs`: a changed
-crate root must opt in to the two Clippy complexity lints, and this task adds
-a module and a dispatch arm there. Opting in would lint the whole driver and
-fail functions across the L1, ClickBench and experiment code this task must
-not touch. Every other file changed here opts in and passes. The maintainer
-decides whether to ratchet the driver separately.

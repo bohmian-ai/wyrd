@@ -6,8 +6,7 @@ mod stream;
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use skald_spec::SharedSchema;
 use skald_spec::wire::google_generate::{
     GoogleContent, GoogleFinishReason, GoogleFunctionCall, GoogleFunctionCallingConfig,
@@ -18,17 +17,18 @@ use skald_spec::wire::google_generate::{
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest,
     OpenAiChatRequestView, OpenAiChatResponse, OpenAiChatSettings, OpenAiChatSettingsView,
-    OpenAiChatToolChoice, OpenAiCompletionTokensDetails, OpenAiContentPart, OpenAiContentPartView,
-    OpenAiFunction, OpenAiGoogleExtraContent, OpenAiMessageContent, OpenAiMessageContentView,
-    OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
-    OpenAiToolCall, OpenAiToolCallExtraContent, OpenAiToolChoiceMode, OpenAiUsage,
+    OpenAiChatToolChoice, OpenAiContentPart, OpenAiContentPartView, OpenAiFunction,
+    OpenAiGoogleExtraContent, OpenAiMessageContent, OpenAiMessageContentView, OpenAiResponseFormat,
+    OpenAiResponseFormatView, OpenAiTool, OpenAiToolCall, OpenAiToolCallExtraContent,
+    OpenAiToolChoiceMode, OpenAiUsage,
 };
 use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{GoogleError, GoogleErrorEnvelope, GoogleErrorInfo};
 
-use super::openai::chat;
-use super::usage::{TokenCounts, UsageSubsets, typed};
+use super::openai::{chat, schema};
+use super::usage::{TokenCounts, TokenSubsets, typed};
 use super::{UnsupportedRequest, items, present};
+use crate::request::RequestJson;
 
 pub(crate) use stream::GoogleStream;
 
@@ -49,17 +49,67 @@ const ESCAPED: &str = "wyrd_id_";
 /// order.
 pub(crate) const USAGE_NAMES: &[&str] = &["usage_metadata", "usageMetadata"];
 
-/// Usage subset dimensions `GenerateContent` reports.
-pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
-    (
-        "cache_read_input_tokens",
-        &["/cachedContentTokenCount", "/cached_content_token_count"],
-    ),
-    (
-        "reasoning_output_tokens",
-        &["/thoughtsTokenCount", "/thoughts_token_count"],
-    ),
+/// Members of a usage object that carry its counts, in both spellings.
+pub(crate) const USAGE_MEMBERS: &[&str] = &[
+    "promptTokenCount",
+    "prompt_token_count",
+    "candidatesTokenCount",
+    "candidates_token_count",
+    "toolUsePromptTokenCount",
+    "tool_use_prompt_token_count",
+    "thoughtsTokenCount",
+    "thoughts_token_count",
+    "totalTokenCount",
+    "total_token_count",
+    "cachedContentTokenCount",
+    "cached_content_token_count",
 ];
+
+/// String formats Google holds an answer to; it accepts any other without
+/// enforcing it.
+const FORMATS: [&str; 3] = ["date-time", "date", "time"];
+
+/// The JSON Schema Google enforces on an answer. It unrolls recursive
+/// references itself.
+const SCHEMA: schema::SchemaRules = schema::SchemaRules {
+    adapter: ADAPTER,
+    unenforced,
+    acyclic: false,
+};
+
+/// The first keyword of schema object `node` that Google would ignore, or hold
+/// an answer to more loosely than written, instead of refusing it.
+///
+/// That is every keyword outside those it documents for `responseJsonSchema`,
+/// `anyOf` beside a `type`, `oneOf`, which it reads as `anyOf`, and a `format`
+/// outside [`FORMATS`].
+fn unenforced(node: &Map<String, Value>) -> Option<&str> {
+    node.iter()
+        .find(|(keyword, value)| !match keyword.as_str() {
+            "$id"
+            | "$defs"
+            | "$ref"
+            | "$anchor"
+            | "type"
+            | "items"
+            | "prefixItems"
+            | "minItems"
+            | "maxItems"
+            | "minimum"
+            | "maximum"
+            | "properties"
+            | "additionalProperties"
+            | "required"
+            | "propertyOrdering" => true,
+            "anyOf" => !node.contains_key("type"),
+            "format" => value.as_str().is_some_and(|name| FORMATS.contains(&name)),
+            "enum" => value
+                .as_array()
+                .is_some_and(|all| all.iter().all(|one| one.is_string() || one.is_number())),
+            other => schema::describes(other),
+        })
+        .map(|(keyword, _)| keyword.as_str())
+}
 
 /// Checks that a chat completion request has a faithful `GenerateContent`
 /// form, on its borrowed projection, without building it.
@@ -77,11 +127,10 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 /// obfuscation, `user`, log probabilities, remote image URLs (Google needs
 /// inline or uploaded media), audio or file parts, custom or strict tools,
 /// allowed-tools choices, disabling parallel tool calls, and any other member
-/// without a `GenerateContent` equivalent.
-pub(crate) fn check(
-    chat: &OpenAiChatRequestView<'_>,
-    tool_stream: bool,
-) -> Result<(), UnsupportedRequest> {
+/// without a `GenerateContent` equivalent. Returns what [`chat::view`] returns
+/// for a `body` that is not a chat completion, and what [`schema::check`]
+/// returns for a schema Google does not enforce as written.
+pub(crate) fn check(body: &RequestJson, tool_stream: bool) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -92,7 +141,7 @@ pub(crate) fn check(
         tool_choice,
         parallel_tool_calls,
         settings,
-    } = chat;
+    } = &chat::view(body)?;
     let OpenAiChatSettingsView {
         temperature: _,
         top_p: _,
@@ -153,6 +202,7 @@ pub(crate) fn check(
             "a json_schema format needs a schema and no description for the google adapter",
         ));
     }
+    schema::check(body, &SCHEMA)?;
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"))?;
     }
@@ -544,17 +594,36 @@ fn output(format: Option<OpenAiResponseFormat>) -> (Option<String>, Option<Share
     }
 }
 
-/// Translates a `GenerateContent` answer into a chat completion named `id`.
+/// Decodes a `GenerateContent` `answer`, or one stream event, whose usage was
+/// already read. It returns without usage, so usage that does not decode never
+/// costs the caller the answer.
+///
+/// # Errors
+///
+/// Returns the decode error of anything else that is not a `GenerateContent`
+/// answer.
+pub(crate) fn answer(mut answer: Value) -> serde_json::Result<GoogleGenerateContentResponse> {
+    if let Some(members) = answer.as_object_mut() {
+        for name in USAGE_NAMES {
+            members.remove(*name);
+        }
+    }
+    serde_json::from_value(answer)
+}
+
+/// Translates a `GenerateContent` answer into a chat completion named `id`
+/// reporting `usage`.
 ///
 /// Each candidate becomes a choice: text parts join into content, function
 /// calls become tool calls as [`tool_call`] describes, and thought summaries
-/// are omitted. Thought tokens count as completion and reasoning tokens.
+/// are omitted. `native`'s own usage is not read.
 ///
 /// Returns `None` without candidates, for other part kinds, for a call
 /// [`tool_call`] refuses or whose identifier another call of its choice has, or
 /// for a missing or unrepresentable finish reason.
 pub(crate) fn response(
     native: GoogleGenerateContentResponse,
+    usage: Option<OpenAiUsage>,
     id: &str,
     model: &str,
 ) -> Option<OpenAiChatResponse> {
@@ -604,7 +673,7 @@ pub(crate) fn response(
         created: chat::now(),
         model: model.to_owned(),
         choices,
-        usage: native.usage_metadata.as_ref().and_then(chat_usage),
+        usage,
         system_fingerprint: None,
         service_tier: None,
     })
@@ -627,42 +696,43 @@ const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&'static str
     }
 }
 
-/// Chat completion usage of Google token counts: thought tokens count as
-/// completion and reasoning tokens. `None` when a total overflows.
-fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
-    let completion = output_tokens(usage)?;
-    Some(OpenAiUsage {
-        prompt_tokens: usage.prompt_token_count,
-        completion_tokens: completion,
-        total_tokens: usage.prompt_token_count.checked_add(completion)?,
-        prompt_tokens_details: Some(OpenAiPromptTokensDetails {
-            audio_tokens: 0,
-            cached_tokens: usage.cached_content_token_count,
-        }),
-        completion_tokens_details: Some(OpenAiCompletionTokensDetails {
-            reasoning_tokens: usage.thoughts_token_count,
-            ..OpenAiCompletionTokensDetails::default()
-        }),
-    })
-}
-
-/// Every output token of `usage`, thoughts included, or `None` when the sum
-/// overflows.
-fn output_tokens(usage: &GoogleUsageMetadata) -> Option<u64> {
-    usage
-        .candidates_token_count
-        .checked_add(usage.thoughts_token_count)
-}
-
-/// Token totals of a usage `object`, or `None` when it does not decode or its
-/// output overflows.
+/// Token counts of a usage `object`, or `None` when it does not decode, counts
+/// nothing, overflows or contradicts itself.
+///
+/// Tool-use prompts count as input and thoughts as output. Google reports the
+/// total as the sum of all four, so any other reported total, zero included, is
+/// a contradiction, as are more cached than prompt tokens. Google leaves out
+/// counts it has nothing for, so an absent one reads as zero, but only beside
+/// one it did send: an object with no count, or only the cached part of one,
+/// says nothing about what the answer used.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
+    let counted = USAGE_MEMBERS
+        .iter()
+        .any(|member| !member.starts_with("cached") && object.get(member).is_some());
+    if !counted {
+        return None;
+    }
     let (usage, json) = typed::<GoogleUsageMetadata>(object)?;
-    Some(TokenCounts {
-        input: usage.prompt_token_count,
-        output: Some(output_tokens(&usage)?),
+    if usage.cached_content_token_count > usage.prompt_token_count {
+        return None;
+    }
+    TokenCounts::new(
+        usage
+            .prompt_token_count
+            .checked_add(usage.tool_use_prompt_token_count)?,
+        Some(
+            usage
+                .candidates_token_count
+                .checked_add(usage.thoughts_token_count)?,
+        ),
+        usage.total_token_count,
+        TokenSubsets {
+            cache_read: Some(usage.cached_content_token_count),
+            reasoning: Some(usage.thoughts_token_count),
+            ..TokenSubsets::default()
+        },
         json,
-    })
+    )
 }
 
 /// Finish reason member of a stream `candidate`, whatever its type.
@@ -711,12 +781,6 @@ pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
     event
         .get("usageMetadata")
         .or_else(|| event.get("usage_metadata"))
-}
-
-/// Chat completion usage of a stream's merged usage `object`, or `None` when
-/// it does not decode or overflows.
-pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
-    chat_usage(&GoogleUsageMetadata::deserialize(object).ok()?)
 }
 
 /// The provider's message in a Google error `body`, if it carries one.

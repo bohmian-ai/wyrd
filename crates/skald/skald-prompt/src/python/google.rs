@@ -771,10 +771,10 @@ impl PyGoogleUsageMetadata {
     fn candidates_token_count(&self) -> u64 {
         self.u().candidates_token_count
     }
-    /// The `totalTokenCount`.
+    /// The `totalTokenCount`, zero when omitted.
     #[getter]
     fn total_token_count(&self) -> u64 {
-        self.u().total_token_count
+        self.u().total_token_count.unwrap_or_default()
     }
     #[getter]
     fn cached_content_token_count(&self) -> u64 {

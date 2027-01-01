@@ -275,6 +275,12 @@ class Upstream(BaseHTTPRequestHandler):
 
     upstream: Receiver
 
+    def do_GET(self) -> None:
+        """Record a fetch, which no provider call makes, and serve nothing."""
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        self.upstream.record(Delivery(self.path, headers, {}))
+        self.send_error(404)
+
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}

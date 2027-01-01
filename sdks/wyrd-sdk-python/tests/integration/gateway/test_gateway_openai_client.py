@@ -16,12 +16,18 @@ from typing import Any, Literal
 import httpx2
 import openai
 import pytest
+from openai.types import CompletionUsage
+from pydantic import BaseModel, ConfigDict, ValidationError
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
 from ...upstream import (
+    ANTHROPIC_MESSAGE,
     IMAGE_BYTES,
     IMAGE_DIGEST,
+    OPENAI_COMPLETION,
+    OPENAI_RESPONSES_USAGE,
+    OPENAI_USAGE,
     Answer,
     Receiver,
     anthropic_events,
@@ -96,6 +102,12 @@ def backends(
     [
         (
             "openai/gpt-4o",
+            ("authorization", f"Bearer {PROVIDER_KEY}"),
+            ["/v1/chat/completions", "/v1/chat/completions"],
+            {("input_tokens", "11"), ("output_tokens", "4")},
+        ),
+        (
+            "openai/gpt-5.4",
             ("authorization", f"Bearer {PROVIDER_KEY}"),
             ["/v1/chat/completions", "/v1/chat/completions"],
             {("input_tokens", "11"), ("output_tokens", "4")},
@@ -187,9 +199,10 @@ def test_openai_client_reaches_the_backend_through_the_server(
         assert [d.body["generation_config"] for d in upstream.deliveries] == [
             {"max_output_tokens": 16}
         ] * 2
-    if paths == ["/v1/messages"] * 2:
-        assert [(d.body["model"], d.body["max_tokens"]) for d in upstream.deliveries] == [
-            (model.removeprefix("anthropic/"), 16)
+    bounds = {"/v1/messages": "max_tokens", "/v1/chat/completions": "max_completion_tokens"}
+    if bound := bounds.get(paths[0]):
+        assert [(d.body["model"], d.body[bound]) for d in upstream.deliveries] == [
+            (model.split("/", 1)[1], 16)
         ] * 2
     assert_upstream_credentials(upstream, *header, token)
     assert [row["sub_principal_id"] for row in rows] == [subject(token)] * 2
@@ -383,6 +396,7 @@ def assert_payers(upstream: Receiver, token: str) -> None:
     expected = {
         "/v1/messages": {"x-api-key": PAYERS["anthropic"]},
         "/v1/chat/completions": {"authorization": f"Bearer {PAYERS['openai']}"},
+        "/v1/responses": {"authorization": f"Bearer {PAYERS['openai']}"},
     }
     assert upstream.deliveries
     for delivery in upstream.deliveries:
@@ -969,8 +983,8 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
     assert [usage([row]) for row in rows] == [set()] * tries + [billed]
 
 
-def limit_calls(server: WyrdTestServer) -> None:
-    """Allow each deployment one call at a time, and count its requests and tokens.
+def limit_calls(server: WyrdTestServer, *deployments: str) -> None:
+    """Allow each of ``deployments``, or every payer, one call at a time, and count its requests and tokens.
 
     Quota windows are clock minutes, so a test starting near the end of one
     waits for the next: its counts then never span a reset.
@@ -987,7 +1001,7 @@ def limit_calls(server: WyrdTestServer) -> None:
                     "tokens_per_minute": 1_000_000,
                     "concurrent_calls": 1,
                 }
-                for deployment in PAYERS
+                for deployment in deployments or PAYERS
             ],
             "budgets": [],
             "pricing": [],
@@ -1121,6 +1135,350 @@ def test_tool_stream_without_final_usage_reports_and_settles_none(
     assert_reservation_kept_and_slot_released(server, client)
     [unreported, _] = calls(server, "streaming", "outcome, usage")
     assert unreported == {"outcome": "succeeded", "usage": None}
+
+
+WEATHER_FUNCTION: Any = {"type": "function", "strict": False, **WEATHER_TOOL["function"]}
+
+STATELESS: dict[str, Any] = {
+    "model": TOOL_MODEL,
+    "store": False,
+    "max_output_tokens": 64,
+    "instructions": "Answer briefly.",
+    "tools": [WEATHER_FUNCTION],
+}
+"""A Responses turn the caller replays itself, offering ``weather``."""
+
+STATELESS_FEATURES = {"conversation", "stateless_replay", "streaming", "function_tools"}
+"""What ``STATELESS`` asks one model to do in one streamed call."""
+
+QUESTION: list[Any] = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "Oslo and Bergen."},
+            {"type": "input_text", "text": "Which is warmer?"},
+        ],
+    }
+]
+
+
+def responses_interfaces(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a discovered model accepts as an OpenAI Responses request, if anything."""
+    return [entry for entry in item["operations"] if entry["operation"] == "responses"]
+
+
+def test_openai_client_replays_a_stateless_responses_tool_turn(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    limit_calls(server)
+    token = server.access_token()
+    client = openai_client(server, token)
+    listed = capabilities(client, token)["items"]
+    [found] = [
+        item
+        for item in listed
+        for entry in responses_interfaces(item)
+        if any(STATELESS_FEATURES <= set(v["features"]) for v in entry["verified"])
+    ]
+    [entry] = responses_interfaces(found)
+    assert found["address"] == TOOL_MODEL
+    assert ["stored_output"] in [refusal["features"] for refusal in entry["refused"]]
+    [unreviewed] = [item for item in listed if item["address"] == "anthropic/claude-sonnet-5"]
+    assert responses_interfaces(unreviewed) == []
+    upstream.script(
+        "/v1/messages",
+        Answer(
+            anthropic_sse(
+                tool_events(
+                    ("toolu_oslo", ['{"ci', 'ty": "Os', 'lo"}']),
+                    ("toolu_bergen", ['{"city"', ': "Bergen"}']),
+                )
+            )
+        ),
+    )
+
+    with client.responses.stream(**STATELESS, input=QUESTION) as stream:
+        events: list[Any] = list(stream)
+        called: Any = stream.get_final_response()
+
+    kinds = [event.type for event in events]
+    assert (kinds[0], kinds[-1]) == ("response.created", "response.completed")
+    opened = [event.item for event in events if event.type == "response.output_item.added"]
+    assert [(item.type, item.id) for item in opened] == [
+        (item.type, item.id) for item in called.output
+    ]
+    message, oslo, bergen = called.output
+    assert (called.status, called.store, message.type) == ("completed", False, "message")
+    assert called.output_text == "Checking. "
+    assert [(call.call_id, call.name) for call in (oslo, bergen)] == [
+        ("toolu_oslo", "weather"),
+        ("toolu_bergen", "weather"),
+    ]
+    assert len({message.id, oslo.id, bergen.id, oslo.call_id, bergen.call_id}) == 5
+    for call, city in ((oslo, "Oslo"), (bergen, "Bergen")):
+        fragments = [
+            event.delta
+            for event in events
+            if event.type == "response.function_call_arguments.delta" and event.item_id == call.id
+        ]
+        assert len(fragments) > 1
+        assert json.loads("".join(fragments)) == json.loads(call.arguments) == {"city": city}
+    assert called.usage is not None
+    assert (called.usage.input_tokens, called.usage.output_tokens) == (5, 17)
+    assert consumed(server, "anthropic") == (1, 5 + 17)
+
+    results = [
+        {
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": weather(**json.loads(call.arguments)),
+        }
+        for call in (bergen, oslo)
+    ]
+    history: list[Any] = [*QUESTION, *called.output, *results]
+    answer = client.responses.create(**STATELESS, input=history)
+
+    assert (answer.output_text, answer.status) == ("hi", "completed")
+    assert answer.usage is not None
+    assert (answer.usage.input_tokens, answer.usage.output_tokens) == (5, 3)
+    assert consumed(server, "anthropic") == (2, 5 + 17 + 5 + 3)
+    asked, replayed = (delivery.body for delivery in upstream.to("/v1/messages"))
+    assert len(upstream.deliveries) == 2
+    question = {
+        "role": "user",
+        "content": [{"type": "text", "text": part["text"]} for part in QUESTION[0]["content"]],
+    }
+    turn = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "system": "Answer briefly.",
+        "tools": [
+            {
+                "name": "weather",
+                "description": WEATHER_FUNCTION["description"],
+                "input_schema": WEATHER_FUNCTION["parameters"],
+            }
+        ],
+    }
+    assert asked == {**turn, "stream": True, "messages": [question]}
+    assert replayed == {
+        **turn,
+        "messages": [
+            question,
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking. "},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_oslo",
+                        "name": "weather",
+                        "input": {"city": "Oslo"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bergen",
+                        "name": "weather",
+                        "input": {"city": "Bergen"},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_bergen", "content": "7 C"},
+                    {"type": "tool_result", "tool_use_id": "toolu_oslo", "content": "3 C"},
+                ],
+            },
+        ],
+    }
+    assert_payers(upstream, token)
+    rows = calls(
+        server,
+        "operation = 'responses'",
+        "sub_principal_id, resolved_model, usage, streaming, outcome, attempt_count",
+    )
+    assert [(row["streaming"], usage([row])) for row in rows] == [
+        (True, {("input_tokens", "5"), ("output_tokens", "17")}),
+        (False, {("input_tokens", "5"), ("output_tokens", "3")}),
+    ]
+    for row in rows:
+        assert row["sub_principal_id"] == subject(token)
+        assert row["resolved_model"] == {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
+        assert (row["outcome"], row["attempt_count"]) == ("succeeded", 1)
+
+
+def test_unfinished_stateless_responses_never_complete(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    token = server.access_token()
+    client = openai_client(server, token)
+    bounded = anthropic_events("claude-sonnet-4-6")
+    [stop] = [event for name, event in bounded if name == "message_delta"]
+    bounded[bounded.index(("message_delta", stop))] = (
+        "message_delta",
+        {**stop, "delta": {"stop_reason": "max_tokens", "stop_sequence": None}},
+    )
+    refusal = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "max_tokens is too large"},
+    }
+    upstream.script(
+        "/v1/messages",
+        Answer(anthropic_sse(bounded)),
+        Answer(unfinished_tool_events(), ending="cut"),
+        Answer(json.dumps(refusal), status=400, content_type="application/json"),
+        *(
+            Answer(
+                json.dumps({**ANTHROPIC_MESSAGE, "stop_reason": reason}),
+                content_type="application/json",
+            )
+            for reason in ("max_tokens", "refusal")
+        ),
+    )
+
+    cut: list[Any] = list(client.responses.create(**STATELESS, input="hi", stream=True))
+    lost: list[Any] = list(client.responses.create(**STATELESS, input="hi", stream=True))
+    with pytest.raises(openai.BadRequestError) as refused:
+        client.responses.create(**STATELESS, input="hi")
+    whole = [client.responses.create(**STATELESS, input="hi") for _ in range(2)]
+
+    for answer, reason in zip(whole, ("max_output_tokens", "content_filter"), strict=True):
+        assert (answer.status, answer.output_text) == ("incomplete", "hi")
+        assert answer.incomplete_details is not None and answer.usage is not None
+        assert answer.incomplete_details.reason == reason
+        assert (answer.usage.input_tokens, answer.usage.output_tokens) == (5, 3)
+    assert "".join(e.delta for e in cut if e.type == "response.output_text.delta") == "hi"
+    assert cut[-1].type == "response.incomplete"
+    assert cut[-1].response.incomplete_details.reason == "max_output_tokens"
+    assert (cut[-1].response.usage.input_tokens, cut[-1].response.usage.output_tokens) == (5, 3)
+    assert (lost[-1].type, lost[-1].code) == ("error", "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE")
+    # A caller runs a call once its item is done, which the lost one never was.
+    lost_items = [e.item.type for e in lost if e.type == "response.output_item.done"]
+    assert "function_call" not in lost_items
+    assert not any(e.type == "response.completed" for e in (*cut, *lost))
+    assert "max_tokens is too large" in refused.value.message
+    assert PAYERS["anthropic"] not in refused.value.response.text
+    assert_payers(upstream, token)
+    rows = calls(server, "operation = 'responses'", "outcome, usage, attempt_count")
+    assert [(row["outcome"], usage([row]), row["attempt_count"]) for row in rows] == [
+        ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
+        ("failed", set(), 1),
+        ("failed", set(), 1),
+        ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
+        ("failed", {("input_tokens", "5"), ("output_tokens", "3")}, 1),
+    ]
+
+
+def test_stateful_or_unrepresentable_responses_never_reach_anthropic(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    client = openai_client(server, server.access_token())
+    call = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "toolu_oslo",
+        "name": "weather",
+        "arguments": '{"city": "Oslo"}',
+    }
+    result = {"type": "function_call_output", "call_id": "toolu_oslo", "output": "3 C"}
+    image = {"type": "input_image", "image_url": "https://example.com/oslo.png"}
+    unbounded = {name: value for name, value in STATELESS.items() if name != "max_output_tokens"}
+    implicit = {name: value for name, value in STATELESS.items() if name != "store"}
+
+    turns: list[tuple[dict[str, Any], str]] = [
+        ({**implicit, "input": "hi"}, "store"),
+        ({**STATELESS, "input": "hi", "store": True}, "store"),
+        ({**unbounded, "input": "hi"}, "max_output_tokens"),
+        (
+            {**STATELESS, "input": "hi", "previous_response_id": "resp_1"},
+            "previous_response_id",
+        ),
+        ({**STATELESS, "input": "hi", "conversation": "conv_1"}, "conversation"),
+        ({**STATELESS, "input": "hi", "background": True}, "background"),
+        ({**STATELESS, "input": "hi", "tools": [{"type": "web_search_preview"}]}, "tools[0]"),
+        ({**STATELESS, "input": [{"role": "user", "content": [image]}]}, "input[0].content[0]"),
+        ({**STATELESS, "input": [*QUESTION, call]}, "input[1]"),
+        ({**STATELESS, "input": [*QUESTION, result]}, "input[1].call_id"),
+        (
+            {**STATELESS, "input": [*QUESTION, call, {**result, "call_id": "fc_1"}]},
+            "input[2].call_id",
+        ),
+        ({**STATELESS, "input": [*QUESTION, call, result, result]}, "input[3].call_id"),
+        ({**STATELESS, "input": "hi", "model": "anthropic/claude-sonnet-5"}, "model"),
+    ]
+    for turn, field in turns:
+        with pytest.raises(openai.BadRequestError) as refused:
+            client.responses.create(**turn)
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+        assert refused.value.param == field
+
+    assert upstream.deliveries == []
+
+
+def test_provider_held_response_state_never_moves_to_another_target(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    # A second account that could serve the call, were it not tied to the first.
+    deploy(server, "openai", name="spare", models=["gpt-4o"], secret="sk-spare-payer")
+    Gateway(client_of(server)).put_fallback_policy(
+        {
+            "rules": [
+                {
+                    "scope": "global",
+                    "candidates": [
+                        {"deployment": "spare", "model": "gpt-4o"},
+                        {"deployment": "anthropic", "model": "claude-sonnet-4-6"},
+                    ],
+                }
+            ]
+        }
+    )
+    client = openai_client(server, server.access_token())
+    turn: dict[str, Any] = {**STATELESS, "model": "openai/gpt-4o", "input": "hi"}
+    user = {"role": "user", "content": "hi"}
+    file = {"type": "input_file", "file_id": "file_1"}
+    held: list[dict[str, Any]] = [
+        {"previous_response_id": "resp_1"},
+        {"input": [file]},
+        {"input": [{"role": "user", "content": [file]}]},
+        {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]},
+        {"tools": [{"type": "image_generation", "input_image_mask": {"file_id": "file_1"}}]},
+        # Opaque content that only the account it was issued to can read.
+        {"input": [{"type": "reasoning", "summary": [], "encrypted_content": "gAAA"}, user]},
+        {"input": [{"type": "compaction", "encrypted_content": "gAAA"}, user]},
+    ]
+    upstream.script("/v1/responses", *[THROTTLED] * (len(held) + 2))
+    requested = ("/v1/responses", f"Bearer {PAYERS['openai']}", None)
+
+    def sent_to() -> list[tuple[str, str | None, str | None]]:
+        """Each delivery's path and the credentials of the account it reached."""
+        return [
+            (d.path, d.headers.get("authorization"), d.headers.get("x-api-key"))
+            for d in upstream.deliveries
+        ]
+
+    # A turn holding its whole conversation moves from account to account.
+    assert client.responses.create(**turn).output_text == "hi"
+    moved = [
+        requested,
+        ("/v1/responses", "Bearer sk-spare-payer", None),
+        ("/v1/messages", None, PAYERS["anthropic"]),
+    ]
+    assert sent_to() == moved
+
+    # One tied to the first account stays there, even once that account has
+    # failed often enough to be tried last.
+    for count, state in enumerate(held, start=1):
+        with pytest.raises(openai.RateLimitError):
+            client.responses.create(**{**turn, **state})
+        assert sent_to() == moved + [requested] * count
+        sent = upstream.deliveries[-1].body
+        assert {name: sent[name] for name in state} == state
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(
@@ -1447,6 +1805,628 @@ def test_embedding_and_image_evidence_reaches_bifrost(
     assert usage([by_operation["embeddings"]]) == {("input_tokens", "6")}
     [ref] = by_operation["images"]["payload_object_refs"]
     assert (ref["digest"], ref["size_bytes"]) == (IMAGE_DIGEST, len(IMAGE_BYTES))
+
+
+REVIEWED = "openai/gpt-5.4"
+
+OPERATIONS = {"chat_completions": "/v1/chat/completions", "responses": "/v1/responses"}
+"""The provider path of each operation ``REVIEWED`` answers."""
+
+
+class Report(BaseModel):
+    """The structured answer the schema journeys ask for."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    city: str
+    celsius: int
+    sky: Literal["clear", "rain"]
+
+
+OSLO = Report(city="Oslo", celsius=3, sky="rain")
+
+REPORT_SCHEMA: dict[str, Any] = {
+    "title": "Report",
+    "description": "The structured answer the schema journeys ask for.",
+    "type": "object",
+    "properties": {
+        "city": {"title": "City", "type": "string"},
+        "celsius": {"title": "Celsius", "type": "integer"},
+        "sky": {"title": "Sky", "type": "string", "enum": ["clear", "rain"]},
+    },
+    "required": ["city", "celsius", "sky"],
+    "additionalProperties": False,
+}
+"""The closed object the OpenAI client derives from ``Report``."""
+
+
+def json_answer(body: dict[str, Any]) -> Answer:
+    """A buffered provider answer of ``body``."""
+    return Answer(json.dumps(body), content_type="application/json")
+
+
+def message_answer(text: str, stop_reason: str = "end_turn") -> Answer:
+    """A buffered Anthropic answer saying ``text``."""
+    content = [{"type": "text", "text": text}]
+    return json_answer({**ANTHROPIC_MESSAGE, "content": content, "stop_reason": stop_reason})
+
+
+def chat_answer(
+    message: dict[str, Any],
+    finish_reason: str = "stop",
+    usage: dict[str, Any] = OPENAI_USAGE,
+) -> Answer:
+    """A buffered Chat Completions answer of ``gpt-5.4`` holding ``message``."""
+    choice = {
+        **OPENAI_COMPLETION["choices"][0],
+        "message": {"role": "assistant", "content": None, "refusal": None, **message},
+        "finish_reason": finish_reason,
+    }
+    return json_answer(
+        {**OPENAI_COMPLETION, "model": "gpt-5.4", "choices": [choice], "usage": usage}
+    )
+
+
+def responses_body(*output: dict[str, Any], **members: Any) -> dict[str, Any]:
+    """A buffered Responses answer of ``gpt-5.4`` holding ``output``, with ``members`` replaced."""
+    return {**responses_answer("gpt-5.4", list(output), OPENAI_RESPONSES_USAGE), **members}
+
+
+def events_answer(events: list[dict[str, Any]]) -> Answer:
+    """A Responses event stream of ``events``."""
+    return Answer("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
+
+
+def incomplete_answers(text: str) -> tuple[Answer, Answer]:
+    """A Responses answer that ran out of output tokens after ``text``, buffered and streamed."""
+    answer = responses_body(
+        {**responses_message(text), "status": "incomplete"},
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    [*events, last] = responses_events(answer)
+    return json_answer(answer), events_answer([*events, {**last, "type": "response.incomplete"}])
+
+
+def schema_format(schema: dict[str, Any]) -> Any:
+    """The Chat ``response_format`` asking for a strict answer under ``schema``."""
+    return {"type": "json_schema", "json_schema": {"name": "r", "strict": True, "schema": schema}}
+
+
+def recording_client(
+    server: WyrdTestServer, token: str
+) -> tuple[openai.OpenAI, list[dict[str, Any]]]:
+    """The official OpenAI client and every request body it sends, in order."""
+    sent: list[dict[str, Any]] = []
+    client = openai.DefaultHttpxClient(
+        event_hooks={"request": [lambda request: sent.append(json.loads(request.content))]}
+    )
+    return openai_client(server, token).with_options(http_client=client), sent
+
+
+def reserved(body: dict[str, Any]) -> int:
+    """Tokens a Chat or Responses call of ``body`` reserves: a token for each byte of
+    its compact JSON, and the output it allows."""
+    text = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    output = body.get("max_completion_tokens") or body["max_output_tokens"]
+    return len(text.encode()) + output
+
+
+def assert_received_as_sent(
+    upstream: Receiver, sent: list[dict[str, Any]], token: str, paths: list[str]
+) -> None:
+    """The provider received exactly ``sent`` on ``paths``, with its own model name and key."""
+    assert [delivery.path for delivery in upstream.deliveries] == paths
+    assert [body["model"] for body in sent] == [REVIEWED] * len(paths)
+    assert [delivery.body for delivery in upstream.deliveries] == [
+        {**body, "model": "gpt-5.4"} for body in sent
+    ]
+    assert_upstream_credentials(upstream, "authorization", f"Bearer {PROVIDER_KEY}", token)
+
+
+def test_openai_client_gets_a_schema_answer_from_a_discovered_anthropic_model(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    token = server.access_token()
+    client = openai_client(server, token)
+    [model] = [
+        item["address"]
+        for item in capabilities(client, token)["items"]
+        if any(
+            {"conversation", "json_schema"} <= set(v["features"])
+            for v in chat_interface(item)["verified"]
+        )
+    ]
+    assert model == TOOL_MODEL
+    upstream.script("/v1/messages", message_answer(OSLO.model_dump_json()))
+
+    completion = client.chat.completions.parse(
+        model=model, messages=MESSAGES, max_completion_tokens=64, response_format=Report
+    )
+
+    assert completion.choices[0].message.parsed == OSLO
+    assert completion.choices[0].finish_reason == "stop"
+    # The whole body: the schema travels as a constraint, never as a prompt.
+    [delivery] = upstream.deliveries
+    assert delivery.body == {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "output_config": {"format": {"type": "json_schema", "schema": REPORT_SCHEMA}},
+    }
+    assert_payers(upstream, token)
+
+    # An answer cut short or refused is no result, even when its text would parse.
+    ended: list[tuple[str, type[Exception]]] = [
+        ("max_tokens", openai.LengthFinishReasonError),
+        ("refusal", openai.ContentFilterFinishReasonError),
+    ]
+    for stop_reason, error in ended:
+        upstream.script("/v1/messages", message_answer(OSLO.model_dump_json(), stop_reason))
+        with pytest.raises(error):
+            client.chat.completions.parse(
+                model=model, messages=MESSAGES, max_completion_tokens=64, response_format=Report
+            )
+
+
+def test_a_schema_no_candidate_can_keep_is_refused_without_dispatch(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    deploy(server, "gemini", models=["gemini-3.5-flash"])
+    allow_fallback(server)
+    client = openai_client(server, server.access_token())
+    request: dict[str, Any] = {
+        "model": TOOL_MODEL,
+        "messages": MESSAGES,
+        "max_completion_tokens": 64,
+    }
+
+    # Both fallbacks are healthy, but Gemini ignores a string length and an
+    # `anyOf` beside a `type`, and reads `oneOf` as `anyOf`.
+    weaker = fallback_override("anthropic/claude-sonnet-5", "gemini/gemini-3.5-flash")
+    names = [{"type": "string"}, {"enum": ["Oslo"]}]
+    for keyword, city in (
+        ("oneOf", {"oneOf": names}),
+        ("anyOf", {"type": "string", "anyOf": names}),
+        ("minLength", {"type": "string", "minLength": 2}),
+    ):
+        properties = {**REPORT_SCHEMA["properties"], "city": city}
+        request["response_format"] = schema_format({**REPORT_SCHEMA, "properties": properties})
+        with pytest.raises(openai.BadRequestError) as refused:
+            client.with_options(default_headers=weaker).chat.completions.create(**request)
+
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+        path = f"response_format.json_schema.schema.properties.city.{keyword}"
+        assert refused.value.param == path
+        assert upstream.deliveries == []
+
+    # The policy's OpenAI fallback keeps the constraint, so it alone is called.
+    client.chat.completions.create(**request)
+    [delivery] = upstream.deliveries
+    assert (delivery.path, delivery.body["model"]) == ("/v1/chat/completions", "gpt-4o")
+    assert delivery.body["response_format"] == request["response_format"]
+
+
+def test_openai_client_creates_and_streams_a_response(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    token = server.access_token()
+    client, sent = recording_client(server, token)
+    answer = responses_body(responses_message("hi"))
+    upstream.script("/v1/responses", json_answer(answer), events_answer(responses_events(answer)))
+
+    created = client.responses.create(model=REVIEWED, input="hi", max_output_tokens=16)
+    with client.responses.stream(model=REVIEWED, input="hi", max_output_tokens=16) as stream:
+        text = "".join(e.delta for e in stream if e.type == "response.output_text.delta")
+        final = stream.get_final_response()
+
+    assert (created.output_text, text, final.output_text) == ("hi", "hi", "hi")
+    for response in (created, final):
+        assert response.status == "completed"
+        assert response.usage is not None
+        assert (response.usage.input_tokens, response.usage.output_tokens) == (11, 4)
+    assert [body["max_output_tokens"] for body in sent] == [16, 16]
+    assert_received_as_sent(upstream, sent, token, ["/v1/responses"] * 2)
+    rows = calls(server, "operation = 'responses'", "usage, streaming, outcome")
+    assert sorted(row["streaming"] for row in rows) == [False, True]
+    for row in rows:
+        assert row["outcome"] == "succeeded"
+        assert usage([row]) == {("input_tokens", "11"), ("output_tokens", "4")}
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_openai_client_reads_the_supplier_error_unchanged(
+    backends: tuple[WyrdTestServer, Receiver], operation: str
+) -> None:
+    server, upstream = backends
+    token = server.access_token()
+    client, sent = recording_client(server, token)
+    error = {
+        "message": "This model does not take that input.",
+        "type": "invalid_request_error",
+        "param": "messages",
+        "code": "unsupported_value",
+    }
+    upstream.refusal = (400, {"error": error})
+
+    for stream in (False, True):
+        with pytest.raises(openai.BadRequestError) as refused:
+            if operation == "responses":
+                client.responses.create(model=REVIEWED, input="hi", stream=stream)
+            else:
+                client.chat.completions.create(model=REVIEWED, messages=MESSAGES, stream=stream)
+        assert refused.value.body == error
+
+    assert_received_as_sent(upstream, sent, token, [OPERATIONS[operation]] * 2)
+
+
+def test_native_output_controls_are_discovered_and_delivered_apart(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    token = server.access_token()
+    client, sent = recording_client(server, token)
+    [item] = capabilities(openai_client(server, token), token, model=REVIEWED)["items"]
+    controls = {"json_object", "json_schema", "strict_tools"}
+    for operation in OPERATIONS:
+        [entry] = [e for e in item["operations"] if e["operation"] == operation]
+        verified = [controls & set(v["features"]) for v in entry["verified"]]
+        assert [found for found in verified if found] == [
+            {"json_object"},
+            {"json_schema"},
+            {"strict_tools"},
+        ]
+
+    loose = '{"anything": 1}'
+    arguments = '{"city": "Oslo"}'
+    strict = {
+        "name": "weather",
+        "strict": True,
+        "parameters": {
+            **WEATHER_TOOL["function"]["parameters"],
+            "additionalProperties": False,
+        },
+    }
+    function = {"name": "weather", "arguments": arguments}
+    call = {"id": "call_1", "type": "function", "function": function}
+    upstream.script(
+        "/v1/chat/completions",
+        chat_answer({"content": loose}),
+        chat_answer({"content": OSLO.model_dump_json()}),
+        chat_answer({"tool_calls": [call]}, "tool_calls"),
+    )
+    item_call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "completed"}
+    upstream.script(
+        "/v1/responses",
+        json_answer(responses_body(responses_message(loose))),
+        json_answer(responses_body(responses_message(OSLO.model_dump_json()))),
+        json_answer(responses_body({**item_call, **function})),
+    )
+
+    chat = client.chat.completions
+    any_object = chat.create(
+        model=REVIEWED, messages=MESSAGES, response_format={"type": "json_object"}
+    )
+    report = chat.parse(model=REVIEWED, messages=MESSAGES, response_format=Report)
+    chat_tool: Any = {"type": "function", "function": strict}
+    called = chat.create(
+        model=REVIEWED, messages=MESSAGES, tools=[chat_tool], parallel_tool_calls=False
+    )
+    responses = client.responses
+    any_response = responses.create(
+        model=REVIEWED, input="hi", text={"format": {"type": "json_object"}}
+    )
+    report_response = responses.parse(model=REVIEWED, input="hi", text_format=Report)
+    response_tool: Any = {"type": "function", **strict}
+    called_response = responses.create(
+        model=REVIEWED, input="hi", tools=[response_tool], parallel_tool_calls=False
+    )
+
+    assert (any_object.choices[0].message.content, any_response.output_text) == (loose, loose)
+    assert (report.choices[0].message.parsed, report_response.output_parsed) == (OSLO, OSLO)
+    [tool_call] = called.choices[0].message.tool_calls or []
+    assert tool_call.type == "function"
+    [response_call] = called_response.output
+    assert response_call.type == "function_call"
+    assert (tool_call.function.arguments, response_call.arguments) == (arguments, arguments)
+
+    paths = ["/v1/chat/completions"] * 3 + ["/v1/responses"] * 3
+    assert_received_as_sent(upstream, sent, token, paths)
+    bodies = [delivery.body for delivery in upstream.deliveries]
+    schema = {"name": "Report", "strict": True, "schema": REPORT_SCHEMA}
+    assert [body.get("response_format") for body in bodies[:3]] == [
+        {"type": "json_object"},
+        {"type": "json_schema", "json_schema": schema},
+        None,
+    ]
+    assert [body.get("text") for body in bodies[3:]] == [
+        {"format": {"type": "json_object"}},
+        {"format": {"type": "json_schema", **schema}},
+        None,
+    ]
+    assert (bodies[2]["tools"], bodies[5]["tools"]) == ([chat_tool], [response_tool])
+
+
+def test_refused_and_truncated_native_answers_are_not_structured_results(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    client = openai_client(server, server.access_token())
+    declined = "I can't report that."
+    whole = OSLO.model_dump_json()
+
+    chat = client.chat.completions
+    upstream.script(
+        "/v1/chat/completions",
+        chat_answer({"refusal": declined}),
+        chat_answer({"content": whole}, "length"),
+    )
+    refused = chat.parse(model=REVIEWED, messages=MESSAGES, response_format=Report)
+    message = refused.choices[0].message
+    assert (message.parsed, message.content, message.refusal) == (None, None, declined)
+    with pytest.raises(openai.LengthFinishReasonError):
+        chat.parse(model=REVIEWED, messages=MESSAGES, response_format=Report)
+
+    refusal = {**responses_message(""), "content": [{"type": "refusal", "refusal": declined}]}
+    cut = whole[:-2]
+    (early, early_stream), (truncated, cut_stream) = map(incomplete_answers, (whole, cut))
+    upstream.script(
+        "/v1/responses",
+        json_answer(responses_body(refusal)),
+        early,
+        early_stream,
+        truncated,
+        truncated,
+        cut_stream,
+    )
+    responses = client.responses
+    refused_response = responses.parse(model=REVIEWED, input="hi", text_format=Report)
+    assert refused_response.output_parsed is None
+    assert refused_response.output[0].model_dump()["content"][0]["refusal"] == declined
+
+    # The client parses whatever JSON is whole, so the status is what tells a
+    # caller that the answer ended early. A typed stream never returns it.
+    unfinished = responses.parse(model=REVIEWED, input="hi", text_format=Report)
+    assert (unfinished.output_parsed, unfinished.status) == (OSLO, "incomplete")
+    with (
+        responses.stream(model=REVIEWED, input="hi", text_format=Report) as stream,
+        pytest.raises(RuntimeError, match=r"response\.completed"),
+    ):
+        stream.get_final_response()
+    with pytest.raises(ValidationError):
+        responses.parse(model=REVIEWED, input="hi", text_format=Report)
+
+    # The plain calls show why it ended, with the partial text as the model left it.
+    form: Any = {
+        "format": {
+            "type": "json_schema",
+            "name": "Report",
+            "strict": True,
+            "schema": REPORT_SCHEMA,
+        }
+    }
+    incomplete = responses.create(model=REVIEWED, input="hi", text=form)
+    streamed = list(responses.create(model=REVIEWED, input="hi", text=form, stream=True))
+    ending = streamed[-1]
+    assert ending.type == "response.incomplete"
+    assert "response.completed" not in {event.type for event in streamed}
+    for response in (incomplete, ending.response):
+        assert response.status == "incomplete"
+        assert response.incomplete_details is not None
+        assert response.incomplete_details.reason == "max_output_tokens"
+        assert response.output_text == cut
+        with pytest.raises(ValidationError):
+            Report.model_validate_json(response.output_text)
+    asked = [d.body for d in upstream.deliveries if d.path == "/v1/responses"]
+    assert [body["text"] for body in asked] == [form] * 6
+    assert [body.get("stream", False) for body in asked] == [False, False, True, False, False, True]
+    streamed_rows = calls(server, "operation = 'responses' AND streaming", "outcome")
+    assert streamed_rows == [{"outcome": "failed"}] * 2
+
+
+def test_an_image_reaches_the_native_model_as_written_and_is_never_fetched(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    token = server.access_token()
+    client, sent = recording_client(server, token)
+    url = f"{upstream.url}/pictures/oslo.png"
+    chat_parts: list[Any] = [
+        {"type": "text", "text": "Where is this?"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+    ]
+    response_parts: list[Any] = [
+        {"type": "input_text", "text": "Where is this?"},
+        {"type": "input_image", "image_url": url, "detail": "high"},
+    ]
+    upstream.script("/v1/responses", json_answer(responses_body(responses_message("hi"))))
+
+    seen = client.chat.completions.create(
+        model=REVIEWED, messages=[{"role": "user", "content": chat_parts}]
+    )
+    seen_response = client.responses.create(
+        model=REVIEWED, input=[{"role": "user", "content": response_parts}]
+    )
+
+    assert (seen.choices[0].message.content, seen_response.output_text) == ("hi", "hi")
+    assert_received_as_sent(upstream, sent, token, list(OPERATIONS.values()))
+    chat, response = [delivery.body for delivery in upstream.deliveries]
+    assert chat["messages"][0]["content"] == chat_parts
+    assert response["input"][0]["content"] == response_parts
+    # The receiver does record a fetch, so its absence above is evidence.
+    httpx2.get(url)
+    assert upstream.deliveries[-1].path == "/pictures/oslo.png"
+
+
+def test_reported_reasoning_is_counted_once_whatever_effort_was_asked(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    limit_calls(server)
+    token = server.access_token()
+    client, sent = recording_client(server, token)
+    private = "sealed-chain-of-thought"
+    thought = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": private}
+    asked: list[tuple[Any, int]] = [("high", 0), (None, 12), ("low", 12)]
+
+    for effort, reasoned in asked:
+        upstream.script(
+            "/v1/chat/completions",
+            chat_answer(
+                {"content": "hi"},
+                usage={
+                    "prompt_tokens": 11,
+                    "completion_tokens": 20,
+                    "total_tokens": 31,
+                    "completion_tokens_details": {"reasoning_tokens": reasoned},
+                },
+            ),
+        )
+        counted = {
+            "input_tokens": 11,
+            "output_tokens": 20,
+            "total_tokens": 31,
+            "output_tokens_details": {"reasoning_tokens": reasoned},
+        }
+        upstream.script(
+            "/v1/responses",
+            json_answer(responses_body(thought, responses_message("hi"), usage=counted)),
+        )
+        chat_effort: dict[str, Any] = {"reasoning_effort": effort} if effort else {}
+        completion = client.chat.completions.create(
+            model=REVIEWED, messages=MESSAGES, max_completion_tokens=64, **chat_effort
+        )
+        response_effort: dict[str, Any] = {"reasoning": {"effort": effort}} if effort else {}
+        response = client.responses.create(
+            model=REVIEWED, input="hi", max_output_tokens=64, **response_effort
+        )
+
+        assert completion.usage is not None and response.usage is not None
+        details = completion.usage.completion_tokens_details
+        assert details is not None and details.reasoning_tokens == reasoned
+        assert response.usage.output_tokens_details.reasoning_tokens == reasoned
+        assert (completion.usage.completion_tokens, response.usage.output_tokens) == (20, 20)
+        chat, answered = [delivery.body for delivery in upstream.deliveries[-2:]]
+        assert (chat.get("reasoning_effort"), answered.get("reasoning")) == (
+            effort,
+            {"effort": effort} if effort else None,
+        )
+
+    assert_received_as_sent(upstream, sent, token, list(OPERATIONS.values()) * 3)
+    # Reasoning is part of the output, so six calls count six times 11 + 20.
+    assert consumed(server, "openai") == (6, 6 * (11 + 20))
+    rows = calls(server, "outcome = 'succeeded'", "*")
+    totals = {("input_tokens", "11"), ("output_tokens", "20")}
+    expected = [
+        totals | ({("reasoning_output_tokens", "12")} if reasoned else set())
+        for _, reasoned in asked
+        for _ in OPERATIONS
+    ]
+    assert [usage([row]) for row in rows] == expected
+    assert private not in repr(rows)
+
+
+def test_contradictory_usage_is_unknown_and_keeps_its_reservation(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    limit_calls(server)
+    client, sent = recording_client(server, server.access_token())
+    chat_usages: list[dict[str, Any]] = [
+        # More reasoning than output cannot be true.
+        {
+            "prompt_tokens": 11,
+            "completion_tokens": 20,
+            "total_tokens": 31,
+            "completion_tokens_details": {"reasoning_tokens": 30},
+        },
+        # Without its output this reads like an embeddings report.
+        {"prompt_tokens": 3, "completion_tokens": None, "total_tokens": 3},
+    ]
+    responses_usage = {
+        "input_tokens": 11,
+        "output_tokens": 20,
+        "total_tokens": 31,
+        "output_tokens_details": {"reasoning_tokens": 30},
+    }
+    answer = responses_body(responses_message("hi"), usage=responses_usage)
+    upstream.script("/v1/responses", json_answer(answer))
+
+    held = 0
+    for count, chat_usage in enumerate(chat_usages, start=1):
+        upstream.script("/v1/chat/completions", chat_answer({"content": "hi"}, usage=chat_usage))
+        completion = client.chat.completions.create(
+            model=REVIEWED, messages=MESSAGES, max_completion_tokens=64
+        )
+        # A native caller still reads what the supplier reported.
+        assert completion.choices[0].message.content == "hi"
+        assert completion.usage is not None
+        assert completion.usage.completion_tokens == chat_usage["completion_tokens"]
+        held += reserved(sent[-1])
+        assert consumed(server, "openai") == (count, held)
+    response = client.responses.create(model=REVIEWED, input="hi", max_output_tokens=64)
+    assert response.output_text == "hi"
+    assert consumed(server, "openai") == (3, held + reserved(sent[-1]))
+
+    rows = calls(server, "outcome = 'succeeded'", "usage, attempts")
+    assert [(row["usage"], [a["usage"] for a in row["attempts"]]) for row in rows] == [
+        (None, [None])
+    ] * 3
+
+
+def test_google_usage_is_counted_whole_or_keeps_its_reservation(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = gateway_server
+    deploy(server, "gemini", models=["gemini-3.5-flash"])
+    limit_calls(server, "gemini")
+    client, sent = recording_client(server, server.access_token())
+    parts = {"promptTokenCount": 3, "candidatesTokenCount": 1, "thoughtsTokenCount": 2}
+
+    def ask(**reported: int | None) -> CompletionUsage | None:
+        """The chat usage of one answered call Google reports ``parts`` and ``reported`` for."""
+        answer = {
+            **google_answer([{"text": "hi"}], final=True),
+            "usageMetadata": {**parts, **reported},
+        }
+        upstream.script(f"{GEMINI_35}:generateContent", json_answer(answer))
+        completion = client.chat.completions.create(
+            model="gemini/gemini-3.5-flash", messages=MESSAGES, max_completion_tokens=64
+        )
+        assert completion.choices[0].message.content == "hi"
+        return completion.usage
+
+    whole = ask(toolUsePromptTokenCount=5, totalTokenCount=11)
+    assert whole is not None
+    assert (whole.prompt_tokens, whole.completion_tokens, whole.total_tokens) == (8, 3, 11)
+    assert consumed(server, "gemini") == (1, 11)
+
+    # Each of these is malformed or cannot be true, so none may release its reservation.
+    contradictory: list[dict[str, int | None]] = [
+        {"totalTokenCount": None},
+        {"totalTokenCount": 0},
+        {"totalTokenCount": 11},
+        {"toolUsePromptTokenCount": 5, "totalTokenCount": 6},
+        {"cachedContentTokenCount": 4, "totalTokenCount": 6},
+    ]
+    held = 11
+    for count, reported in enumerate(contradictory, start=2):
+        assert ask(**reported) is None, reported
+        held += reserved(sent[-1])
+        assert consumed(server, "gemini") == (count, held), reported
+
+    first, *rest = calls(server, "outcome = 'succeeded'", "usage, attempts")
+    assert usage([first]) == {
+        ("input_tokens", "8"),
+        ("output_tokens", "3"),
+        ("reasoning_output_tokens", "2"),
+    }
+    assert [(row["usage"], [a["usage"] for a in row["attempts"]]) for row in rest] == [
+        (None, [None])
+    ] * len(contradictory)
 
 
 DEEPSEEK = "deepseek/deepseek-flash"

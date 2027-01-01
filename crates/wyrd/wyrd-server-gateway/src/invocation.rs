@@ -881,7 +881,8 @@ impl<'a> GatewayInvocation<'a> {
         Ok(plan)
     }
 
-    /// Maps a terminal `execution` of `call` to the caller's answer.
+    /// Maps a terminal `execution` of `call` to the caller's answer. A call that
+    /// failed on an incomplete answer still returns that answer.
     ///
     /// # Errors
     /// Returns `GatewayDeadlineExceeded` for a timed-out call,
@@ -907,17 +908,20 @@ impl<'a> GatewayInvocation<'a> {
             execution.resolved,
             execution.refusal,
         ) {
-            (GatewayCallOutcome::Succeeded, Some(body), Some(resolved), _) => {
-                Ok(GatewayCallResponse {
-                    call_id,
-                    requested: call.requested.clone(),
-                    resolved,
-                    deployment,
-                    status: 200,
-                    custody: call.custody(memory, &body)?,
-                    body,
-                })
-            }
+            (
+                GatewayCallOutcome::Succeeded | GatewayCallOutcome::Failed,
+                Some(body),
+                Some(resolved),
+                _,
+            ) => Ok(GatewayCallResponse {
+                call_id,
+                requested: call.requested.clone(),
+                resolved,
+                deployment,
+                status: 200,
+                custody: call.custody(memory, &body)?,
+                body,
+            }),
             (GatewayCallOutcome::Failed, _, _, Some(refusal)) => {
                 let body =
                     ResponseBody::Json(to_raw_value(&refusal.body).map_err(unavailable)?.into());
@@ -1799,7 +1803,8 @@ fn record_stream_attempt(span: &tracing::Span, outcome: GatewayCallOutcome) {
 
 /// Records a call's closed terminal `outcome` on its `gateway.call` span, and
 /// the stable error code of a non-successful call the caller received as an
-/// answer: a provider refusal or an opened stream that ended early.
+/// answer: a provider refusal, an incomplete answer, or an opened stream that
+/// ended early.
 /// [`GatewayInvocation::run`] records the code of a returned error.
 fn record_call(span: &tracing::Span, outcome: GatewayCallOutcome, answered: bool) {
     span.record("outcome", outcome_name(outcome));

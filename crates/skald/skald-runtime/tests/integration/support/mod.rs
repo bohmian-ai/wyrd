@@ -162,7 +162,8 @@ pub fn google_response(text: &str) -> ProviderResponse {
         usage_metadata: Some(GoogleUsageMetadata {
             prompt_token_count: 2,
             candidates_token_count: 7,
-            total_token_count: 9,
+            total_token_count: Some(9),
+            tool_use_prompt_token_count: 0,
             cached_content_token_count: 0,
             thoughts_token_count: 0,
         }),

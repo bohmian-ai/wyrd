@@ -132,8 +132,9 @@ impl ProviderAdapter {
     /// This is the typed capability source: deployment validation, request
     /// preparation, and the published operation-support table all agree with
     /// it. `OpenAI`-protocol adapters carry every `OpenAI` operation natively;
-    /// Anthropic and Vertex adapters carry Chat Completions only; Gemini
-    /// also carries [`GatewayOperation::Decisions`]. Jev alone carries
+    /// Vertex adapters carry Chat Completions only. Anthropic also carries
+    /// Responses, for models [verified](VerifiedCombination::StatelessResponses)
+    /// on it, and Gemini [`GatewayOperation::Decisions`]. Jev alone carries
     /// [`GatewayOperation::SystemOne`], plus Chat Completions as a
     /// pass-through whose last user message is the typed Jev request; it
     /// never streams, embeds, or calls tools. `DeepSeek` carries Chat
@@ -150,9 +151,11 @@ impl ProviderAdapter {
                 operation,
                 GatewayOperation::ChatCompletions | GatewayOperation::Decisions
             ),
-            Self::Anthropic | Self::Vertex { .. } => {
-                matches!(operation, GatewayOperation::ChatCompletions)
-            }
+            Self::Anthropic => matches!(
+                operation,
+                GatewayOperation::ChatCompletions | GatewayOperation::Responses
+            ),
+            Self::Vertex { .. } => matches!(operation, GatewayOperation::ChatCompletions),
             Self::Jev => matches!(
                 operation,
                 GatewayOperation::SystemOne | GatewayOperation::ChatCompletions
@@ -178,7 +181,8 @@ impl ProviderAdapter {
 
 /// A set of request features a deployment carries together.
 ///
-/// Each value is one combination reviewed end to end. Support for its parts,
+/// Each value is one combination reviewed end to end, through a translation or
+/// in the provider's own dialect. Support for its parts,
 /// for another model of the family, or for a similar combination never implies
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,6 +192,11 @@ pub enum VerifiedCombination {
     /// several calls, the parallel-call switch, and the replay of those calls
     /// with their results.
     StreamedChatTools,
+    /// An `OpenAI` Responses answer, whole or streamed, to a text conversation
+    /// the caller replays in full with `store: false` and an output limit: with
+    /// or without non-strict function tools, any mode or named tool choice, one
+    /// or several calls, and the parallel-call switch.
+    StatelessResponses,
     /// [`Self::StreamedChatTools`] without the parallel-call switch, for a
     /// supplier that cannot be told to call one function at a time. The replay
     /// includes the opaque signature the supplier attached to a call.
@@ -201,6 +210,22 @@ pub enum VerifiedCombination {
     /// Jev's typed questions about one text, answered whole by key, either
     /// natively or as the last user message of a Chat Completions request.
     KeyedQuestions,
+    /// A bounded text conversation answered whole.
+    Text,
+    /// A bounded text conversation answered as a stream.
+    StreamedText,
+    /// A text conversation answered with one JSON object of any shape.
+    JsonObject,
+    /// A text conversation answered under a JSON Schema of closed objects with
+    /// required scalar properties and string enums. The enum values'
+    /// capitalization is the supplier's to keep.
+    JsonSchema,
+    /// Strict function tools the model may call, one at a time.
+    StrictTools,
+    /// A text conversation holding an image.
+    ImageInput,
+    /// A text conversation with an explicit reasoning effort.
+    ReasoningEffort,
 }
 
 impl VerifiedCombination {
@@ -210,6 +235,18 @@ impl VerifiedCombination {
         match self {
             Self::StreamedChatTools => &[
                 GatewayFeature::Conversation,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::ToolChoiceNone,
+                GatewayFeature::ToolChoiceRequired,
+                GatewayFeature::ToolChoiceNamed,
+                GatewayFeature::ParallelToolCalls,
+                GatewayFeature::SequentialToolCalls,
+            ],
+            Self::StatelessResponses => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::StatelessReplay,
                 GatewayFeature::Streaming,
                 GatewayFeature::FunctionTools,
                 GatewayFeature::ToolChoiceAuto,
@@ -237,6 +274,21 @@ impl VerifiedCombination {
                 GatewayFeature::ParallelToolCalls,
             ],
             Self::KeyedQuestions => &[GatewayFeature::KeyedQuestions],
+            Self::Text => &[GatewayFeature::Conversation],
+            Self::StreamedText => &[GatewayFeature::Conversation, GatewayFeature::Streaming],
+            Self::JsonObject => &[GatewayFeature::Conversation, GatewayFeature::JsonObject],
+            Self::JsonSchema => &[GatewayFeature::Conversation, GatewayFeature::JsonSchema],
+            Self::StrictTools => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::StrictTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::SequentialToolCalls,
+            ],
+            Self::ImageInput => &[GatewayFeature::Conversation, GatewayFeature::ImageInput],
+            Self::ReasoningEffort => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::ReasoningEffort,
+            ],
         }
     }
 }
@@ -287,6 +339,17 @@ impl ModelFacts {
     }
 }
 
+/// What was verified of `gpt-5.4`, alike in Chat Completions and Responses.
+const GPT_5_4: &[VerifiedCombination] = &[
+    VerifiedCombination::Text,
+    VerifiedCombination::StreamedText,
+    VerifiedCombination::JsonObject,
+    VerifiedCombination::JsonSchema,
+    VerifiedCombination::StrictTools,
+    VerifiedCombination::ImageInput,
+    VerifiedCombination::ReasoningEffort,
+];
+
 /// What was reviewed of a Gemini model, on each Google channel separately.
 const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
     InterfaceFacts {
@@ -310,7 +373,7 @@ const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
 ///
 /// The one source routing enforces and discovery publishes. A model or
 /// combination absent here is unknown, which never enables a translation.
-const MODEL_FACTS: [ModelFacts; 5] = [
+const MODEL_FACTS: [ModelFacts; 6] = [
     ModelFacts {
         provider: "anthropic",
         model: "claude-sonnet-4-6",
@@ -324,7 +387,10 @@ const MODEL_FACTS: [ModelFacts; 5] = [
                 operation: GatewayOperation::ChatCompletions,
                 input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
                 cache_controls: &[],
-                verified: &[VerifiedCombination::StreamedChatTools],
+                verified: &[
+                    VerifiedCombination::StreamedChatTools,
+                    VerifiedCombination::JsonSchema,
+                ],
             },
             InterfaceFacts {
                 dialect: GatewayDialect::AnthropicMessages,
@@ -332,6 +398,37 @@ const MODEL_FACTS: [ModelFacts; 5] = [
                 input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
                 cache_controls: &[GatewayCacheControl::CacheControlMarkers],
                 verified: &[],
+            },
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::Responses,
+                input_modalities: &[GatewayInputModality::Text],
+                cache_controls: &[],
+                verified: &[VerifiedCombination::StatelessResponses],
+            },
+        ],
+    },
+    ModelFacts {
+        provider: "openai",
+        model: "gpt-5.4",
+        // The identifier names whichever dated snapshot OpenAI points it at.
+        revision: None,
+        context_tokens: Some(1_050_000),
+        max_output_tokens: Some(128_000),
+        interfaces: &[
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::ChatCompletions,
+                input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+                cache_controls: &[GatewayCacheControl::PromptCacheKey],
+                verified: GPT_5_4,
+            },
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::Responses,
+                input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+                cache_controls: &[GatewayCacheControl::PromptCacheKey],
+                verified: GPT_5_4,
             },
         ],
     },

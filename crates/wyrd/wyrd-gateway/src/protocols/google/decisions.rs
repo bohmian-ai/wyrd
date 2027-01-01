@@ -6,7 +6,7 @@ use serde_json::Value;
 use skald_spec::wire::google_decisions::{GoogleDecisionsRequestView, GoogleDecisionsUsage};
 
 use crate::protocols::UnsupportedRequest;
-use crate::protocols::usage::{TokenCounts, typed};
+use crate::protocols::usage::{TokenCounts, TokenSubsets, typed};
 use crate::request::RequestJson;
 
 /// Checks a native Decisions `body` on its borrowed projection, applying the
@@ -28,12 +28,16 @@ pub(crate) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRe
         .map_err(|error| UnsupportedRequest::new(error.field, error.reason))
 }
 
-/// Token totals of a Decisions usage `object`, or `None` when it does not
-/// decode.
+/// Token counts of a Decisions usage `object`, or `None` when it does not
+/// decode, overflows, or reports a total other than its input plus output. A
+/// total Google leaves out contradicts nothing.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
-    typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| TokenCounts {
-        input: usage.total_input_tokens,
-        output: Some(usage.total_output_tokens),
+    let (usage, json) = typed::<GoogleDecisionsUsage>(object)?;
+    TokenCounts::new(
+        usage.total_input_tokens,
+        Some(usage.total_output_tokens),
+        usage.total_tokens,
+        TokenSubsets::default(),
         json,
-    })
+    )
 }

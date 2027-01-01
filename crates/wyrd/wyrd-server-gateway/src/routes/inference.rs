@@ -1,6 +1,8 @@
 //! `OpenAI`-compatible text inference handlers and the governed call every
 //! `OpenAI`-compatible inference and media route runs.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::time::Duration;
 
 use axum::Extension;
@@ -125,8 +127,13 @@ pub async fn chat_completions(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/responses`: one governed Responses call, served only by
-/// deployments that speak the `OpenAI` Responses protocol.
+/// `POST /v1/responses`: one governed Responses call. A deployment that speaks
+/// the `OpenAI` Responses protocol receives it unchanged. An Anthropic one
+/// receives a stateless call (`store: false`, the whole conversation in
+/// `input`) as Messages, for models verified on it.
+///
+/// A call that refers to state its provider holds, such as
+/// `previous_response_id`, never leaves the requested deployment.
 ///
 /// See [`openai_call`] for errors, buffering, and streaming.
 ///

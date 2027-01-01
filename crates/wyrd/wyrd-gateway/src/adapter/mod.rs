@@ -8,7 +8,8 @@
 //! A body already in the deployment's dialect passes through with only its
 //! model rewritten to the native identifier. `OpenAI` Chat Completions
 //! translates to Anthropic Messages or Google `GenerateContent`, or carries a
-//! typed Jev request in its last user message. Anything the target cannot
+//! typed Jev request in its last user message. Stateless `OpenAI` Responses
+//! translates to Anthropic Messages. Anything the target cannot
 //! represent faithfully is rejected before dispatch rather than dropped.
 //!
 //! Nothing here reads a wire format: [`crate::protocols`] owns every check
@@ -17,32 +18,28 @@
 //! picks the [`Wire`] each operation speaks; [`check`] then picks the request
 //! form from that protocol and the ingress dialect. A rule only one provider
 //! needs belongs in its binding, which this module consults; the shared
-//! protocol module and its other providers stay unchanged. A stream reads its
-//! protocol from [`Wire`] alone, but [`complete`] picks a typed buffered
-//! reply's conversion from the [`ProviderResponse`] variant, so providers
-//! sharing that variant differ there only once its arm also matches the
-//! distinguished wire.
+//! protocol module and its other providers stay unchanged. Streamed and
+//! buffered answers both read their protocol from [`Wire`] alone.
 
 mod http;
 mod stream;
 
 use base64::Engine as _;
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 use skald_providers::RequestBody;
-use skald_spec::ProviderResponse;
 use skald_spec::wire::anthropic_messages::AnthropicMessagesRequest;
 use skald_spec::wire::google_generate::GoogleGenerateContentRequest;
 use skald_spec::wire::jev::JevRequest;
-use skald_spec::wire::openai_chat::OpenAiChatResponse;
 use wyrd_spec::gateway::{GatewayOperation, VerifiedCombination};
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
 use crate::engine::{AttemptUsage, JsonAnswer};
-use crate::protocols::openai::chat;
 use crate::protocols::openai::media::{self, MediaRequest};
-use crate::protocols::usage::{counted, usage, usage_member};
+use crate::protocols::openai::{ResponseWriter, chat, responses};
+use crate::protocols::usage::{TokenCounts, accounted, reported, usage_member};
 use crate::protocols::{IngressDialect, UnsupportedRequest, Wire, anthropic, google, jev, openai};
 use crate::request::RequestJson;
 use crate::snapshot::PreparedDeployment;
@@ -58,8 +55,8 @@ pub(crate) enum Prepared<'a> {
     /// A body already in the deployment's dialect, sent unchanged except for
     /// its model; the answer returns unchanged.
     Native(NativeBody<'a>),
-    /// Chat Completions translated to Anthropic Messages; the answer
-    /// translates back. Boxed so the variant does not inflate every `Native`.
+    /// Chat Completions or Responses translated to Anthropic Messages; the
+    /// answer translates back. Boxed so the variant does not inflate every `Native`.
     Anthropic(Box<AnthropicMessagesRequest>),
     /// Chat Completions translated to Google `GenerateContent`; the answer
     /// translates back. Boxed so the variant does not inflate every `Native`.
@@ -68,6 +65,22 @@ pub(crate) enum Prepared<'a> {
     /// answer returns as Jev's own response. Boxed so the variant does not
     /// inflate every `Native`.
     Jev(Box<JevRequest>),
+}
+
+impl Prepared<'_> {
+    /// The request body as compact JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialization error of a member serde cannot write.
+    fn to_json(&self) -> serde_json::Result<Vec<u8>> {
+        match self {
+            Self::Native(body) => body.to_json(),
+            Self::Anthropic(request) => serde_json::to_vec(request),
+            Self::Google(request) => serde_json::to_vec(request),
+            Self::Jev(request) => serde_json::to_vec(request),
+        }
+    }
 }
 
 /// A caller's native JSON object with the deployment's model applied on the wire.
@@ -130,6 +143,8 @@ pub(crate) enum Target<'a> {
     JevChat(jev::ChatQuestions),
     /// A Chat Completions body for an Anthropic deployment.
     Anthropic,
+    /// A stateless Responses body for an Anthropic deployment.
+    AnthropicResponses,
     /// A Chat Completions body for a Gemini or Vertex deployment.
     Google,
 }
@@ -140,12 +155,12 @@ pub(crate) enum Target<'a> {
 /// Planning runs it for each candidate before admission, unless it already
 /// judged the history for the whole plan and needs only [`represent`], and
 /// [`prepare`] runs it again for the dispatched attempt, so both apply one set
-/// of rules. [`chat::history`] judges a Chat history before Anthropic or Google
+/// of rules. [`openai::history`] judges a replayed history before Anthropic or Google
 /// translates it; a native provider judges its own.
 ///
 /// # Errors
 ///
-/// Returns what [`chat::history`] and [`represent`] return.
+/// Returns what [`openai::history`] and [`represent`] return.
 pub(crate) fn check<'a>(
     ingress: IngressDialect,
     operation: GatewayOperation,
@@ -162,18 +177,19 @@ pub(crate) fn check<'a>(
             .protocol(operation)
             .translates_history()
     {
-        chat::history(body)?;
+        openai::history(operation, body)?;
     }
     represent(ingress, operation, stream, body, deployment, model, media)
 }
 
-/// Checks that `deployment` can represent `body`, whose Chat history is valid,
+/// Checks that `deployment` can represent `body`, whose history is valid,
 /// for `model` and selects its upstream form without building it.
 ///
 /// Native bodies are borrowed and translated bodies are checked through their
 /// borrowed projections, without building a target payload. Tools stream
 /// through a translation only for a model the deployment has
-/// [verified](wyrd_spec::gateway::ProviderDeployment::verified) them on. The exception is a
+/// [verified](wyrd_spec::gateway::ProviderDeployment::verified) them on, and
+/// Responses translates only for a model verified on it. The exception is a
 /// Chat Completions body for Jev: its last user message's text, joined first
 /// when split across parts, is decoded into owned [`jev::ChatQuestions`].
 ///
@@ -200,6 +216,7 @@ pub(crate) fn represent<'a>(
     let verified = |combination| deployment.verified(model, combination);
     let tool_stream = verified(VerifiedCombination::StreamedChatTools);
     let parallel_tool_stream = verified(VerifiedCombination::StreamedParallelChatTools);
+    let stateless = verified(VerifiedCombination::StatelessResponses);
     let model = model.as_str();
     media::validate(operation, media, body)?;
     if stream {
@@ -229,7 +246,7 @@ pub(crate) fn represent<'a>(
     };
     let translated = ingress == IngressDialect::OpenAi;
     match wire {
-        Wire::OpenAi | Wire::OpenAiResponses => {
+        Wire::OpenAi | Wire::OpenAiResponses | Wire::OpenAiEmbeddings | Wire::OpenAiMedia => {
             openai::check(operation, body)?;
             let model = openai::carries_model(operation).then_some(model);
             let native = native(body, model)?;
@@ -247,13 +264,17 @@ pub(crate) fn represent<'a>(
             google::decisions::check(body, model)?;
             Ok(Target::Native(native(body, Some(model))?))
         }
+        Wire::Anthropic if translated && operation == GatewayOperation::Responses => {
+            anthropic::responses::check(body, stateless)?;
+            Ok(Target::AnthropicResponses)
+        }
         Wire::Anthropic if translated => {
-            anthropic::check(&chat::view(body)?, tool_stream)?;
+            anthropic::check(body, tool_stream)?;
             Ok(Target::Anthropic)
         }
         Wire::Anthropic => Ok(Target::Native(native(body, Some(model))?)),
         Wire::Google if translated => {
-            google::check(&chat::view(body)?, parallel_tool_stream)?;
+            google::check(body, parallel_tool_stream)?;
             Ok(Target::Google)
         }
         Wire::Google => Ok(Target::Native(native(body, None)?)),
@@ -329,25 +350,40 @@ pub(crate) fn prepare<'a>(
                 chat::request(body)?,
                 model.as_str(),
             )?)),
+            Target::AnthropicResponses => Prepared::Anthropic(Box::new(
+                anthropic::responses::request(responses::request(body)?, model.as_str())?,
+            )),
             Target::Google => Prepared::Google(Box::new(google::request(chat::request(body)?)?)),
         },
     )
 }
 
-/// A successful provider answer as the adapter receives it.
+/// A successful provider answer as the adapter receives it: text not yet
+/// validated as JSON.
 #[derive(Debug)]
 pub(crate) enum Answer {
-    /// Answer text of a native passthrough, not yet validated as JSON.
+    /// Answer of a native passthrough, returned unchanged.
     Native(String),
-    /// Answer of a translated request, decoded by its Skald client.
-    Typed(Box<ProviderResponse>),
+    /// Answer of a request the adapter built, which its protocol decodes.
+    Typed(String),
+}
+
+/// The form a caller reads a buffered answer in.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Caller<'a> {
+    /// The provider's own.
+    Native,
+    /// A chat completion translated from the provider's.
+    Chat,
+    /// A Responses object translated from the provider's, answering this body.
+    Responses(&'a RequestJson),
 }
 
 /// Why a successful provider answer does not complete the attempt.
 #[derive(Debug)]
 pub(crate) enum Unmapped {
-    /// Native answer text that is not JSON at all, which may succeed at
-    /// another deployment.
+    /// Native answer text that is not JSON at all, or a typed answer that is
+    /// not its protocol's, either of which may succeed at another deployment.
     Undecodable(serde_json::Error),
     /// An answer the ingress dialect cannot represent, with the usage that
     /// could be read.
@@ -361,66 +397,88 @@ pub(crate) enum Unmapped {
 /// usage, read as `wire`, and its bytes return unchanged. When `capture`
 /// selects it, that pass is its whole decode, returned for the capture
 /// projection; otherwise only its usage member is decoded, under the same
-/// rules. Every other answer returns no decoded copy. Typed Anthropic and
-/// Google answers translate to a chat completion, serialized once and named
-/// `id` when the provider supplies no usable identifier. A typed Jev answer
-/// returns as Jev's own response with its usage, or, when `translated` (the
-/// Chat Completions pass-through), as a chat completion whose content is
-/// that answer's JSON.
+/// rules. Every other answer returns no decoded copy; its usage is judged
+/// before the rest is decoded, so malformed usage leaves usage unknown and the
+/// answer intact. Typed Anthropic and Google answers translate to a chat
+/// completion, serialized once and named `id` when the provider supplies no
+/// usable identifier, or, for a Responses `caller`, an Anthropic answer to the
+/// response `id`. A typed Jev answer returns as Jev's own response with its
+/// usage, or, for a Chat `caller`, as a
+/// chat completion whose content is that answer's JSON.
 ///
 /// # Errors
 ///
 /// Returns [`Unmapped::Undecodable`] for native text that is not one JSON
-/// value. Returns [`Unmapped::Unrepresentable`] with the usage that could be
-/// read for native JSON a value decode rejects, such as an out-of-range
-/// number or excess nesting, when a translated answer carries content, a
-/// finish state, or a shape the ingress dialect cannot represent, or when the
-/// answer is of a kind no prepared request produces.
+/// value and for a typed answer that does not decode. Returns
+/// [`Unmapped::Unrepresentable`] with the usage that could be read for native
+/// JSON a value decode rejects, such as an out-of-range number or excess
+/// nesting, when a translated answer carries content, a finish state, or a
+/// shape the ingress dialect cannot represent, or when `wire` is one no typed
+/// request is built for.
 pub(crate) fn complete(
     response: Answer,
     wire: Wire,
-    translated: bool,
+    caller: Caller<'_>,
     capture: bool,
     id: &str,
     model: &str,
 ) -> Result<(JsonAnswer, AttemptUsage, Option<Value>), Unmapped> {
-    let chat_completion = |usage: AttemptUsage, chat: Option<OpenAiChatResponse>| {
-        chat.and_then(|chat| to_raw_value(&chat).ok())
-            .map(|chat| (chat.into(), usage.clone(), None))
-            .ok_or(Unmapped::Unrepresentable(usage))
-    };
-    let response = match response {
+    let text = match response {
         Answer::Native(text) => return native_answer(text, wire, capture),
-        Answer::Typed(response) => *response,
+        Answer::Typed(text) => text,
     };
-    match response {
-        ProviderResponse::AnthropicMessage(native) => {
-            let usage = usage(
-                Wire::Anthropic,
-                &serde_json::to_value(&native).unwrap_or_default(),
-            );
-            chat_completion(usage, anthropic::response(native, model))
+    let answer: Value = serde_json::from_str(&text).map_err(Unmapped::Undecodable)?;
+    let counts = reported(wire, &answer);
+    if let (Wire::Anthropic, Caller::Responses(body)) = (wire, caller) {
+        let native = anthropic::answer(answer).map_err(Unmapped::Undecodable)?;
+        let writer = ResponseWriter::for_body(body, id.to_owned(), model);
+        let response = anthropic::responses::response(native, counts.as_ref(), &writer);
+        let completed = response
+            .as_ref()
+            .is_none_or(|response| response["status"] == "completed");
+        let (body, usage, decoded) = translated(accounted(counts), response)?;
+        let body = if completed { body } else { body.cut_short() };
+        return Ok((body, usage, decoded));
+    }
+    let chat = counts.as_ref().map(TokenCounts::chat);
+    let usage = accounted(counts);
+    let completion = match wire {
+        Wire::Anthropic => {
+            anthropic::answer(answer).map(|native| anthropic::response(native, chat, model))
         }
-        ProviderResponse::GeminiGenerateContent(native) => {
-            let usage = usage(
-                Wire::Google,
-                &serde_json::to_value(&native).unwrap_or_default(),
-            );
-            chat_completion(usage, google::response(native, id, model))
+        Wire::Google => {
+            google::answer(answer).map(|native| google::response(native, chat, id, model))
         }
-        ProviderResponse::JevSystemOne(answer) => {
-            let usage = usage(
-                Wire::Jev,
-                &serde_json::to_value(&answer).unwrap_or_default(),
-            );
-            if translated {
-                return chat_completion(usage, jev::chat_response(&answer, id));
+        Wire::Jev => {
+            let answer = jev::answer(answer, chat.is_some()).map_err(Unmapped::Undecodable)?;
+            if !matches!(caller, Caller::Chat) {
+                return translated(usage, Some(answer));
             }
-            to_raw_value(&answer)
-                .map(|body| (body.into(), usage.clone(), None))
-                .map_err(|_| Unmapped::Unrepresentable(usage))
+            Ok(jev::chat_response(&answer, chat, id))
         }
-        _ => Err(Unmapped::Unrepresentable(AttemptUsage::default())),
+        Wire::OpenAi
+        | Wire::OpenAiResponses
+        | Wire::OpenAiEmbeddings
+        | Wire::OpenAiMedia
+        | Wire::GoogleDecisions => Ok(None),
+    }
+    .map_err(Unmapped::Undecodable)?;
+    translated(usage, completion)
+}
+
+/// The result of a translated `answer` with its `usage`, serialized once.
+///
+/// # Errors
+///
+/// Returns [`Unmapped::Unrepresentable`] with `usage` for an answer that did
+/// not translate or cannot be serialized.
+fn translated(
+    usage: AttemptUsage,
+    answer: Option<impl Serialize>,
+) -> Result<(JsonAnswer, AttemptUsage, Option<Value>), Unmapped> {
+    match answer.and_then(|answer| to_raw_value(&answer).ok()) {
+        Some(answer) => Ok((answer.into(), usage, None)),
+        None => Err(Unmapped::Unrepresentable(usage)),
     }
 }
 
@@ -443,11 +501,12 @@ fn native_answer(
     capture: bool,
 ) -> Result<(JsonAnswer, AttemptUsage, Option<Value>), Unmapped> {
     let read = if capture {
-        serde_json::from_str::<Value>(&text).map(|body| (usage(wire, &body), Some(body)))
+        serde_json::from_str::<Value>(&text)
+            .map(|body| (accounted(reported(wire, &body)), Some(body)))
     } else {
         usage_member(wire, &text).map(|member| {
-            let usage = member.map_or_else(AttemptUsage::default, |member| counted(wire, &member));
-            (usage, None)
+            let counts = member.and_then(|member| wire.counts(&member));
+            (accounted(counts), None)
         })
     };
     match read {

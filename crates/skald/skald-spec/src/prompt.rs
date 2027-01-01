@@ -2324,25 +2324,10 @@ fn check_media_source(
     name: &str,
     media: &MediaRef,
 ) -> SkaldResult<()> {
-    use base64::Engine;
-
     let invalid_type = |message: String| Err(SkaldError::InvalidMediaType(message));
     let mime_type = match &media.source {
         MediaSource::Base64 { mime_type, data } => {
-            // Text longer than any in-budget encoding is refused undecoded.
-            let encoded = data.len() as u64;
-            let size = if encoded > MAX_MEDIA_FILE_BYTES.div_ceil(3) * 4 {
-                encoded / 4 * 3
-            } else {
-                base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|_| {
-                        SkaldError::InvalidMediaType(format!(
-                            "media `{name}` data is not valid base64"
-                        ))
-                    })?
-                    .len() as u64
-            };
+            let size = crate::media::decoded_size(name, data)?;
             if size > MAX_MEDIA_FILE_BYTES {
                 return Err(SkaldError::MediaTooLarge {
                     path: placeholder_token(name),

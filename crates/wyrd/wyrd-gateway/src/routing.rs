@@ -17,8 +17,8 @@ use wyrd_spec::gateway::{
 use wyrd_spec::ids::ProviderDeploymentName;
 
 use crate::adapter::{check, represent};
-use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
+use crate::protocols::openai::{self, responses};
 use crate::protocols::{IngressDialect, UnsupportedRequest, Wire};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
@@ -173,6 +173,10 @@ impl CallPlan {
     /// matter of representation: it refuses the call as [`Self::check_history`]
     /// describes instead of moving it to a fallback.
     ///
+    /// A Responses body that refers to anything its provider holds is first
+    /// [pinned](Self::pin) to the requested deployment: no other one has that
+    /// state, so a fallback could only fail or answer without it.
+    ///
     /// # Errors
     ///
     /// Returns the first [`UnsupportedRequest`] when no candidate can
@@ -186,6 +190,13 @@ impl CallPlan {
         media: Option<&MediaRequest>,
     ) -> Result<(), UnsupportedRequest> {
         let operation = self.operation;
+        // Without another candidate there is nothing to read the body for.
+        if operation == GatewayOperation::Responses
+            && self.candidates.iter().any(|c| c.model != self.requested)
+            && responses::holds_state(body)
+        {
+            self.pin(&self.requested.deployment.clone());
+        }
         // One verdict on the history serves every candidate.
         let represents = match self.check_history(ingress, body) {
             Ok(true) => represent,
@@ -219,8 +230,8 @@ impl CallPlan {
         }
     }
 
-    /// Checks the tool history of a Chat Completions `body` that Anthropic or
-    /// Google would translate before any native candidate sees it.
+    /// Checks the tool history of an `OpenAI` `body` that Anthropic or Google
+    /// would translate before any native candidate sees it.
     ///
     /// Without it the translating candidate alone would drop out and the same
     /// malformed history would reach a later candidate. A plan that starts at a
@@ -234,23 +245,22 @@ impl CallPlan {
     ///
     /// # Errors
     ///
-    /// Returns what [`chat::history`] returns.
+    /// Returns what [`openai::history`] returns.
     fn check_history(
         &self,
         ingress: IngressDialect,
         body: &RequestJson,
     ) -> Result<bool, UnsupportedRequest> {
         let translated = ingress == IngressDialect::OpenAi
-            && self.operation == GatewayOperation::ChatCompletions
             && self.candidates.len() > 1
             && self
                 .candidates
                 .iter()
                 .map(|candidate| candidate.deployment.provider().protocol(self.operation))
-                .take_while(|wire| *wire != Wire::OpenAi)
+                .take_while(|wire| !matches!(wire, Wire::OpenAi | Wire::OpenAiResponses))
                 .any(Wire::translates_history);
         if translated {
-            chat::history(body)?;
+            openai::history(self.operation, body)?;
         }
         Ok(translated)
     }
@@ -602,6 +612,236 @@ mod tests {
             ["chat/gpt-4o"],
             "an ordinary chat body is not a Jev request"
         );
+    }
+
+    /// A schema constraint a translation would weaken excludes that candidate:
+    /// the call moves only to one that keeps it, and with none left it is refused
+    /// by the constraint. A schema every candidate keeps excludes none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a plan keeps a weaker candidate or drops an exact one.
+    #[test]
+    fn a_schema_never_moves_to_a_weaker_candidate() {
+        let native = |name: &str, adapter: &str| -> PreparedDeployment {
+            serde_json::from_value(json!({"name": name, "adapter": adapter, "auth": "none"}))
+                .expect("deployment decodes")
+        };
+        let snap = snapshot(
+            vec![
+                native("claude", "anthropic"),
+                native("gemini", "gemini"),
+                native("openai", "openai"),
+            ],
+            json!({"rules": []}),
+        );
+        let (claude, sibling, gemini, openai) = (
+            "claude/claude-sonnet-4-6",
+            "claude/claude-sonnet-5",
+            "gemini/gemini-3.5-flash",
+            "openai/gpt-5.4",
+        );
+        let retained = |code: Value, fallbacks: &[&str]| {
+            let candidates: Vec<_> = fallbacks.iter().map(|address| model(address)).collect();
+            let fallback: GatewayFallbackOverride =
+                serde_json::from_value(json!({"candidates": candidates})).expect("override");
+            let mut plan = CallPlan::new(
+                &snap,
+                GatewayCallId::new_v7(),
+                GatewayOperation::ChatCompletions,
+                model(claude),
+                Some(&fallback),
+            );
+            let body = RequestJson::from(json!({
+                "model": "m", "max_completion_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {
+                    "type": "object", "properties": {"code": code},
+                    "required": ["code"], "additionalProperties": false,
+                }}},
+            }));
+            let kept = plan.retain_representable(IngressDialect::OpenAi, false, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let all = [sibling, gemini, openai];
+        let plain = json!({"type": "string", "enum": ["a"]});
+        assert_eq!(
+            retained(plain, &all),
+            (
+                Ok(()),
+                [claude, sibling, gemini, openai]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        for (keyword, code) in [
+            ("minLength", json!({"type": "string", "minLength": 4})),
+            ("oneOf", json!({"oneOf": [{"type": "string"}]})),
+            (
+                "anyOf",
+                json!({"type": "string", "anyOf": [{"enum": ["a"]}]}),
+            ),
+        ] {
+            assert_eq!(
+                retained(code.clone(), &all),
+                (Ok(()), vec![openai.to_owned()])
+            );
+            let field = format!("response_format.json_schema.schema.properties.code.{keyword}");
+            assert_eq!(retained(code, &[sibling, gemini]), (Err(field), Vec::new()));
+        }
+    }
+
+    /// A Responses call tied to its provider account stays on the
+    /// requested deployment: it loses every fallback, and a target that cannot
+    /// continue it refuses the call instead of passing it on. A portable
+    /// call keeps the fallbacks that can serve it, and a history no provider
+    /// could follow refuses the call instead of moving to one.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a plan keeps another candidate or refuses otherwise.
+    #[test]
+    fn provider_held_responses_state_stays_on_its_deployment() {
+        let anthropic = serde_json::from_value(json!({
+            "name": "claude",
+            "adapter": "anthropic",
+            "auth": {"api_key_header": {"header": "x-api-key", "credential": "key"}},
+        }))
+        .expect("anthropic deployment decodes");
+        let claude = "claude/claude-sonnet-4-6";
+        let snap = snapshot(
+            vec![
+                anthropic,
+                deployment("chat", None, None),
+                deployment("other", None, None),
+            ],
+            json!({"rules": [{"scope": "global", "candidates": [
+                model(claude), model("chat/gpt-4o"), model("other/gpt-4o"),
+            ]}]}),
+        );
+        let retained = |requested: &str, extra: Value| {
+            let mut body =
+                json!({"model": "m", "input": "hi", "max_output_tokens": 8, "store": false});
+            body.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            let mut plan = CallPlan::new(
+                &snap,
+                GatewayCallId::new_v7(),
+                GatewayOperation::Responses,
+                model(requested),
+                None,
+            );
+            let body = RequestJson::from(body);
+            let kept = plan.retain_representable(IngressDialect::OpenAi, false, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let native = ["chat/gpt-4o", "other/gpt-4o"].map(str::to_owned);
+        for (member, value) in [
+            ("previous_response_id", json!("resp_1")),
+            ("conversation", json!("conv_1")),
+            ("prompt", json!({"id": "pmpt_1"})),
+        ] {
+            let state = json!({ member: value });
+            assert_eq!(
+                retained("chat/gpt-4o", state.clone()),
+                (Ok(()), vec![native[0].clone()])
+            );
+            assert_eq!(retained(claude, state), (Err(member.to_owned()), vec![]));
+        }
+        let (held, free) = referring_bodies();
+        for state in held {
+            let kept = retained("chat/gpt-4o", state.clone());
+            assert_eq!(kept, (Ok(()), vec![native[0].clone()]), "{state}");
+            assert_eq!(retained(claude, state.clone()).1, [""; 0], "{state}");
+        }
+        for held_by_none in free {
+            let (_, kept) = retained("chat/gpt-4o", held_by_none.clone());
+            assert!(kept.contains(&native[1]), "{held_by_none}: {kept:?}");
+        }
+        let (kept, candidates) = retained("chat/gpt-4o", json!({"previous_response_id": null}));
+        assert_eq!((kept, candidates.len()), (Ok(()), 3));
+        assert_eq!(
+            retained(claude, json!({"store": true})),
+            (Ok(()), native.to_vec()),
+            "a stored call never reaches Anthropic"
+        );
+        let orphan =
+            json!({"input": [{"type": "function_call_output", "call_id": "a", "output": ""}]});
+        assert_eq!(
+            retained(claude, orphan.clone()),
+            (Err("input[0].call_id".to_owned()), vec![])
+        );
+        assert_eq!(retained("chat/gpt-4o", orphan).1, native);
+    }
+
+    /// Members of Responses bodies only one account can serve, and of similar
+    /// bodies any account can.
+    fn referring_bodies() -> (Vec<Value>, Vec<Value>) {
+        let file = json!({"type": "input_file", "file_id": "file_1"});
+        let output = |parts: Value| json!({"input": [{"type": "function_call", "id": "fc_1", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
+        let replay = |item: Value| json!({"input": [item, {"role": "user", "content": "hi"}]});
+        let called_by = |caller: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}", "caller": caller}, {"type": "function_call_output", "call_id": "a", "output": "3 C", "caller": caller}]});
+        let allowed = |tool: Value| json!({"tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [tool]}});
+        let held_names = json!({"file_id": "a", "vector_store_ids": ["a"], "tunnel_id": "a"});
+        let tool = |tool: Value| json!({"tools": [tool]});
+        let held = vec![
+            json!({"input": [file]}),
+            json!({"input": [{"role": "user", "content": [file]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a \"b\""}, file]}]}),
+            output(json!([file])),
+            replay(json!({"type": "reasoning", "summary": []})),
+            replay(json!({"type": "reasoning", "summary": [], "id": "rs_1"})),
+            replay(json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAA"})),
+            replay(
+                json!({"type": "reasoning", "summary": [], "id": "rs_1", "encrypted_content": "gAAA"}),
+            ),
+            replay(json!({"type": "compaction", "encrypted_content": "gAAA"})),
+            replay(json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAA"})),
+            called_by(json!({"type": "program", "caller_id": "prog_1"})),
+            allowed(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
+            allowed(
+                json!({"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_1"}}),
+            ),
+            allowed(
+                json!({"type": "shell", "environment": {"type": "container_auto", "skills": [{"type": "skill_reference", "skill_id": "skill_1"}]}}),
+            ),
+            tool(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
+            tool(json!({"type": "code_interpreter", "container": "cntr_1"})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_1"]}}),
+            ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"file_id": "file_1"}})),
+            tool(
+                json!({"type": "mcp", "server_label": "s", "server_url": "", "tunnel_id": "tunnel_1"}),
+            ),
+            json!({"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}]}]}),
+            json!({"prompt_cache_options": {"comparison_response_id": "resp_1"}}),
+        ];
+        let free = vec![
+            json!({"input": [{"role": "user", "content": "file_id"}]}),
+            output(json!([{"type": "input_text", "text": "3 C"}])),
+            called_by(json!({"type": "direct"})),
+            allowed(json!({"type": "function", "name": "w"})),
+            json!({"reasoning": {"effort": "low"}, "include": ["reasoning.encrypted_content"]}),
+            json!({"store": true}),
+            tool(json!({"type": "file_search", "vector_store_ids": []})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
+            ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"image_url": "data:"}})),
+            tool(
+                json!({"type": "function", "name": "w", "parameters": {"properties": held_names}, "output_schema": {"properties": held_names}}),
+            ),
+            tool(
+                json!({"type": "namespace", "name": "n", "description": "d", "tools": [{"type": "function", "name": "w", "parameters": {"properties": held_names}, "output_schema": {"properties": held_names}}]}),
+            ),
+            tool(
+                json!({"type": "mcp", "server_label": "s", "server_url": "", "headers": held_names}),
+            ),
+            json!({"prompt_cache_options": {"mode": "explicit"}}),
+        ];
+        (held, free)
     }
 
     /// Turns no provider could follow, with the message and member at fault

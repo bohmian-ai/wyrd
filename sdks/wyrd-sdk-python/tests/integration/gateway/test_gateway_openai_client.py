@@ -1443,20 +1443,23 @@ def test_provider_held_response_state_never_moves_to_another_target(
             for d in upstream.deliveries
         ]
 
-    for count, state in enumerate(held, start=1):
-        with pytest.raises(openai.RateLimitError):
-            client.responses.create(**{**turn, **state})
-        assert sent_to() == [requested] * count
-        sent = upstream.deliveries[-1].body
-        assert {name: sent[name] for name in state} == state
-
-    # The same turn holding its whole conversation does move.
+    # A turn holding its whole conversation moves from account to account.
     assert client.responses.create(**turn).output_text == "hi"
-    assert sent_to()[len(held) :] == [
+    moved = [
         requested,
         ("/v1/responses", "Bearer sk-spare-payer", None),
         ("/v1/messages", None, PAYERS["anthropic"]),
     ]
+    assert sent_to() == moved
+
+    # One that refers to the first account's state stays there, even once that account has
+    # failed often enough to be tried last.
+    for count, state in enumerate(held, start=1):
+        with pytest.raises(openai.RateLimitError):
+            client.responses.create(**{**turn, **state})
+        assert sent_to() == moved + [requested] * count
+        sent = upstream.deliveries[-1].body
+        assert {name: sent[name] for name in state} == state
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(

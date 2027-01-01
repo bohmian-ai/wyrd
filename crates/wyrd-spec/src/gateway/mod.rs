@@ -108,7 +108,7 @@ pub const BUILTIN_PROVIDER_IDS: [&str; 9] = [
 /// tenant, so every running server must read an identity before any may store
 /// it. Their adapters serve no operation. Write validation refuses them;
 /// decoding, reading, revoking and deleting them does not consult this list.
-const INACTIVE_PROVIDER_IDS: [&str; 3] = ["builtin:grok", "builtin:mistral", "builtin:meta"];
+const INACTIVE_PROVIDER_IDS: [&str; 1] = ["builtin:grok"];
 
 /// Request header naming the application Run a gateway call belongs to.
 ///

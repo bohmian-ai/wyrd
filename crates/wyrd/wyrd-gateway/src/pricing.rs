@@ -1149,6 +1149,101 @@ mod tests {
         assert_eq!(scheduled.price(&builtin, "deepseek-flash", now), None);
     }
 
+    /// Mistral and Meta are priced by their own catalog entries only. The
+    /// document copies the published ones: `mistral-large-4` names the served
+    /// identifier in its match rule, and Google lists a model of Meta's name at
+    /// its own price.
+    ///
+    /// # Panics
+    /// Panics when an entry applies outside its rule or its supplier, or a cost
+    /// differs.
+    #[test]
+    fn mistral_and_meta_are_priced_by_their_own_match_rules() {
+        let at = |text: &str| text.parse::<DateTime<Utc>>().expect("time");
+        let now = at("2026-12-31T00:00:00Z");
+        let document = json!([
+            {"id": "google", "models": [{"id": "muse-spark-1.3",
+                "match": {"or": [{"equals": "muse-spark-1.3"}, {"ends_with": "/muse-spark-1.3"}]},
+                "prices": {"input_mtok": 7, "output_mtok": 9}}]},
+            {"id": "meta", "models": [{"id": "muse-spark-1.3",
+                "match": {"equals": "muse-spark-1.3"},
+                "prices": {"input_mtok": 1.25, "cache_read_mtok": 0.15, "output_mtok": 4.25,
+                    "web_searches_kcount": 2.5}}]},
+            {"id": "mistral", "models": [
+                {"id": "mistral-large-2512", "match": {"equals": "mistral-large-2512"},
+                    "prices": {"input_mtok": 0.5, "output_mtok": 1.5}},
+                {"id": "mistral-large-4",
+                    "match": {"or": [{"equals": "mistral-large-4"}, {"equals": "mistral-large-4-0"}]},
+                    "prices": [
+                        {"prices": {"input_mtok": 0.68, "cache_read_mtok": 0.07, "output_mtok": 2.09}},
+                        {"constraint": {"start_date": "2026-10-20"},
+                            "prices": {"input_mtok": 1.36, "cache_read_mtok": 0.14, "output_mtok": 4.18}},
+                        {"constraint": {"start_date": "2026-10-29"},
+                            "prices": {"input_mtok": 0.7, "cache_read_mtok": 0.07, "output_mtok": 2.1}},
+                    ],
+                    "price_variants": [{"when": {"processing": "batch"}, "prices": {"input_mtok": 0.35}}]},
+            ]},
+        ]);
+        let catalog = PriceCatalog::parse(document.to_string().as_bytes(), "abc", now);
+        let catalog = catalog.expect("catalog");
+        let turn = usage(&[
+            ("input_tokens", "tokens", "1000000"),
+            ("output_tokens", "tokens", "1000000"),
+            ("cache_read_input_tokens", "tokens", "400000"),
+        ]);
+        let cost = |adapter: &str, model: &str, when| {
+            let price = catalog.price(&served(json!(adapter)), model, when)?;
+            Some(price.cost(&turn)?.to_decimal().as_str().to_owned())
+        };
+        // 600k input, 400k cached and 1M output, at the rates in force.
+        for (adapter, model, when, expected) in [
+            ("mistral", "mistral-large-4-0", now, Some("2.548")),
+            ("mistral", "mistral-large-4", now, Some("2.548")),
+            (
+                "mistral",
+                "mistral-large-4-0",
+                at("2026-10-21T00:00:00Z"),
+                Some("5.052"),
+            ),
+            ("mistral", "mistral-large-4-1", now, None),
+            ("mistral", "mistral-large-4-0-fast", now, None),
+            ("mistral", "mistral-large-40", now, None),
+            ("mistral", "mistral-large", now, None),
+            ("mistral", "muse-spark-1.3", now, None),
+            ("meta", "muse-spark-1.3", now, Some("5.06")),
+            ("meta", "vendor/muse-spark-1.3", now, None),
+            ("meta", "muse-spark-1.3-contributor", now, None),
+            ("meta", "mistral-large-4-0", now, None),
+            ("gemini", "muse-spark-1.3", now, Some("16")),
+        ] {
+            assert_eq!(
+                cost(adapter, model, when).as_deref(),
+                expected,
+                "{adapter} {model}"
+            );
+        }
+        for (name, url) in [
+            ("mistral-large-4-0", "https://api.mistral.ai/v1"),
+            ("muse-spark-1.3", "https://api.meta.ai/v1"),
+        ] {
+            let own = served(json!({"openai_compatible": {"base_url": url}}));
+            assert_eq!(catalog.price(&own, name, now), None, "{url}");
+        }
+
+        // Without a Meta entry, Google's never stands in, nor the reverse.
+        let without = |supplier: &str| {
+            let mut document = document.clone();
+            let providers = document.as_array_mut().expect("providers");
+            providers.retain(|provider| provider["id"] != supplier);
+            PriceCatalog::parse(document.to_string().as_bytes(), "abc", now).expect("catalog")
+        };
+        for (missing, adapter) in [("meta", "meta"), ("google", "gemini")] {
+            let price = without(missing);
+            let price = price.price(&served(json!(adapter)), "muse-spark-1.3", now);
+            assert_eq!(price, None, "{adapter}");
+        }
+    }
+
     /// A tenant price wins over the catalog, which prices the models the tenant
     /// does not; a document without usable entries is no catalog.
     #[test]

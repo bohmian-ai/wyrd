@@ -142,6 +142,8 @@ impl PreparedDeployment {
             | Provider::Vertex(_)
             | Provider::Jev(_)
             | Provider::DeepSeek(_)
+            | Provider::Mistral(_)
+            | Provider::Meta(_)
             | Provider::Inactive => None,
         }
     }

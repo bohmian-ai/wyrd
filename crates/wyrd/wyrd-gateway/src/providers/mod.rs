@@ -19,10 +19,13 @@ mod compatible;
 mod deepseek;
 mod gemini;
 mod jev;
+mod meta;
+mod mistral;
 mod openai;
 mod vertex;
 
-use skald_providers::{HttpTransport, RetryPolicy};
+use skald_providers::auth::OpenAiAuth;
+use skald_providers::{HttpTransport, OpenAiClient, RetryPolicy};
 use skald_spec::ProviderName;
 use url::Url;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderDeployment};
@@ -37,6 +40,8 @@ use compatible::Compatible;
 use deepseek::DeepSeek;
 use gemini::Gemini;
 use jev::Jev;
+use meta::Meta;
+use mistral::Mistral;
 use openai::OpenAi;
 use vertex::Vertex;
 
@@ -63,6 +68,10 @@ pub struct BuiltinEndpoints {
     pub jev: Option<Url>,
     /// `DeepSeek` API base, which has no `/v1` segment.
     pub deepseek: Option<Url>,
+    /// Mistral API base, including its `/v1` segment.
+    pub mistral: Option<Url>,
+    /// Meta API base, including its `/v1` segment.
+    pub meta: Option<Url>,
 }
 
 /// The supplier one deployment is bound to, with its non-secret
@@ -84,6 +93,10 @@ pub(crate) enum Provider {
     Jev(Jev),
     /// `DeepSeek`.
     DeepSeek(DeepSeek),
+    /// Mistral.
+    Mistral(Mistral),
+    /// Meta.
+    Meta(Meta),
     /// A tenant's own OpenAI-compatible endpoint.
     Compatible(Compatible),
     /// A built-in supplier this release reads but does not enable.
@@ -141,6 +154,26 @@ impl<'a> Connection<'a> {
     fn key(&self) -> Option<&'a str> {
         self.credential.map(ProviderSecret::expose)
     }
+
+    /// The attempt's credential as an `OpenAI`-protocol bearer for the
+    /// supplier whose own endpoint is `public`.
+    ///
+    /// The credential is bound to `public` unless the connection configures
+    /// another base, never to the client's `OpenAI` default. Returns `None`
+    /// when the attempt has no credential.
+    fn openai_auth(&self, public: &str) -> Option<OpenAiAuth> {
+        let base = self.base.unwrap_or(public);
+        Some(OpenAiAuth::new(self.key()?).with_base_url(base))
+    }
+
+    /// Pairs `auth` with the pooled transport composed at startup.
+    ///
+    /// This opens no connection and builds no network client or pool: the
+    /// transport handle is shared. The pair lives for one attempt, so a rotated
+    /// or revoked credential is never sent again.
+    fn openai_client(&self, auth: OpenAiAuth) -> OpenAiClient {
+        OpenAiClient::with_transport(auth, self.transport.clone(), self.retry.clone())
+    }
 }
 
 impl Provider {
@@ -154,6 +187,8 @@ impl Provider {
             Self::Gemini(_) => Gemini::protocol(operation),
             Self::Vertex(_) => Vertex::PROTOCOL,
             Self::Jev(_) => Jev::PROTOCOL,
+            Self::Mistral(_) => Mistral::PROTOCOL,
+            Self::Meta(_) => Meta::PROTOCOL,
             Self::Compatible(_) => Compatible::protocol(operation),
         }
     }
@@ -168,6 +203,8 @@ impl Provider {
             | Self::Vertex(_)
             | Self::Jev(_)
             | Self::DeepSeek(_)
+            | Self::Mistral(_)
+            | Self::Meta(_)
             | Self::Compatible(_)
             | Self::Inactive => false,
         }
@@ -188,6 +225,8 @@ impl Provider {
     ) -> Result<Option<&'static str>, UnsupportedRequest> {
         match self {
             Self::DeepSeek(_) => DeepSeek::withheld(operation, body).map(Some),
+            Self::Mistral(_) => Mistral::withheld(body).map(Some),
+            Self::Meta(_) => Meta::withheld(body).map(Some),
             Self::OpenAi(_)
             | Self::Anthropic(_)
             | Self::Gemini(_)
@@ -208,6 +247,8 @@ impl Provider {
             Self::Vertex(_) => Some(Vertex::CATALOG_ID),
             Self::Jev(_) => Jev::CATALOG_ID,
             Self::DeepSeek(_) => Some(DeepSeek::CATALOG_ID),
+            Self::Mistral(_) => Some(Mistral::CATALOG_ID),
+            Self::Meta(_) => Some(Meta::CATALOG_ID),
             Self::Compatible(_) => Compatible::CATALOG_ID,
             Self::Inactive => None,
         }
@@ -223,6 +264,8 @@ impl Provider {
             Self::Vertex(_) => Vertex::answers_prompt(prompt),
             Self::Jev(_) => Jev::answers_prompt(prompt),
             Self::DeepSeek(_) => DeepSeek::answers_prompt(prompt),
+            Self::Mistral(_) => Mistral::answers_prompt(prompt),
+            Self::Meta(_) => Meta::answers_prompt(prompt),
             Self::Compatible(_) => Compatible::answers_prompt(prompt),
             Self::Inactive => false,
         }
@@ -242,6 +285,8 @@ impl Provider {
             Self::Vertex(_) => endpoints.vertex.as_ref().into(),
             Self::Jev(_) => endpoints.jev.as_ref().into(),
             Self::DeepSeek(_) => endpoints.deepseek.as_ref().into(),
+            Self::Mistral(_) => endpoints.mistral.as_ref().into(),
+            Self::Meta(_) => endpoints.meta.as_ref().into(),
             Self::Compatible(provider) => Destination::Configured(provider.endpoint()?),
             Self::Inactive => return None,
         })
@@ -267,22 +312,53 @@ impl From<&ProviderDeployment> for Provider {
                 Self::Compatible(Compatible::new(base_url.as_str(), auth))
             }
             ProviderAdapter::DeepSeek => Self::DeepSeek(DeepSeek::new(auth)),
-            ProviderAdapter::Grok | ProviderAdapter::Mistral | ProviderAdapter::Meta => {
-                Self::Inactive
-            }
+            ProviderAdapter::Mistral => Self::Mistral(Mistral::new(auth)),
+            ProviderAdapter::Meta => Self::Meta(Meta::new(auth)),
+            ProviderAdapter::Grok => Self::Inactive,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
+    use wyrd_spec::gateway::ProviderAuth;
     use wyrd_spec::ids::ModelId;
 
     use super::*;
     use crate::adapter::check;
     use crate::request::RequestJson;
     use crate::snapshot::PreparedDeployment;
+
+    /// Requires `bind` to send a bearer credential to `expected` when no base
+    /// URL is configured, with no other header.
+    ///
+    /// # Panics
+    /// Panics when the credential is refused or its destination or headers
+    /// differ.
+    pub(crate) fn assert_public_destination(
+        bind: impl Fn(&ProviderAuth, &Connection<'_>) -> Option<OpenAiAuth>,
+        expected: &str,
+    ) {
+        let secret = ProviderSecret::new("sk-supplier".to_owned().into());
+        let transport = HttpTransport::new(skald_providers::TransportConfig::default())
+            .expect("transport builds");
+        let credential = serde_json::from_value(json!({"bearer": {"credential": "key"}}));
+        let connection = Connection {
+            base: None,
+            credential: Some(&secret),
+            model: "m",
+            transport: &transport,
+            retry: &RetryPolicy::default(),
+            betas: AnthropicBetas::default(),
+        };
+        let auth = bind(&credential.expect("auth decodes"), &connection)
+            .expect("bearer authentication is accepted");
+        assert_eq!(auth.base_url(), expected);
+        let headers = auth.headers().expect("headers build");
+        assert_eq!(headers.len(), 1, "only the supplier's own credential");
+        assert_eq!(headers["authorization"], "Bearer sk-supplier");
+    }
 
     /// Each provider builds a client only for the authentication it accepts,
     /// so a deployment stored with another style never sends its credential.
@@ -317,8 +393,8 @@ mod tests {
             (compatible, [true, true, true, true]),
             (json!("deepseek"), [false, true, false, false]),
             (json!("grok"), [false; 4]),
-            (json!("mistral"), [false; 4]),
-            (json!("meta"), [false; 4]),
+            (json!("mistral"), [false, true, false, false]),
+            (json!("meta"), [false, true, false, false]),
         ] {
             let built = styles.map(|auth: &Value| {
                 let deployment: PreparedDeployment = serde_json::from_value(
@@ -332,6 +408,8 @@ mod tests {
                     Provider::Vertex(provider) => provider.client(&connection).is_some(),
                     Provider::Jev(provider) => provider.client(&connection).is_some(),
                     Provider::DeepSeek(provider) => provider.client(&connection).is_some(),
+                    Provider::Mistral(provider) => provider.client(&connection).is_some(),
+                    Provider::Meta(provider) => provider.client(&connection).is_some(),
                     Provider::Compatible(provider) => provider.client(&connection).is_some(),
                     provider @ Provider::Inactive => {
                         provider.destination(&BuiltinEndpoints::default()).is_some()

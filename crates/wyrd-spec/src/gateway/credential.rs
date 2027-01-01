@@ -261,7 +261,7 @@ mod tests {
 
     /// Proves a credential's provider is a Wyrd name or one of the exact
     /// `builtin:` identities, that no other field accepts one, and that of them
-    /// only `DeepSeek`'s may be written, beside a tenant's own provider of any of
+    /// all but Grok's may be written, beside a tenant's own provider of any of
     /// their names.
     ///
     /// # Panics
@@ -281,7 +281,7 @@ mod tests {
             let read = write("a-key", &builtin).expect("the identity decodes");
             assert_eq!(read.provider.as_str(), builtin);
             let refused = read.validate().map_err(|error| error.field);
-            let expected = (name == "deepseek").then_some(());
+            let expected = (name != "grok").then_some(());
             assert_eq!(refused, expected.ok_or("provider".to_owned()), "{name}");
             assert!(write(&builtin, name).is_err(), "names keep their grammar");
             let custom = write("a-key", name).expect("a custom provider decodes");

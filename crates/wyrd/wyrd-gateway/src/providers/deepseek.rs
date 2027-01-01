@@ -147,11 +147,7 @@ impl DeepSeek {
     /// Returns `None` when the provider does not accept the deployment's
     /// authentication or the attempt has no credential.
     pub(crate) fn client(&self, connection: &Connection<'_>) -> Option<OpenAiClient> {
-        Some(OpenAiClient::with_transport(
-            self.auth(connection)?,
-            connection.transport.clone(),
-            connection.retry.clone(),
-        ))
+        Some(connection.openai_client(self.auth(connection)?))
     }
 
     /// The attempt's credential bound to `DeepSeek`'s own endpoint, never the
@@ -162,19 +158,16 @@ impl DeepSeek {
         if !self.accepted {
             return None;
         }
-        let base = connection.base.unwrap_or(Self::BASE_URL);
-        Some(OpenAiAuth::new(connection.key()?).with_base_url(base))
+        connection.openai_auth(Self::BASE_URL)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use skald_providers::{HttpTransport, RetryPolicy, TransportConfig};
 
     use super::*;
-    use crate::credential::ProviderSecret;
-    use crate::protocols::anthropic::AnthropicBetas;
+    use crate::providers::tests::assert_public_destination;
 
     /// Without an override the key goes to `DeepSeek`'s own HTTPS host, which a
     /// loopback receiver cannot show, and never to the `OpenAI` default.
@@ -183,23 +176,10 @@ mod tests {
     /// Panics when the destination or the bearer header differs.
     #[test]
     fn production_requests_go_to_deepseek_over_https() {
-        let secret = ProviderSecret::new("sk-deepseek".to_owned().into());
-        let transport = HttpTransport::new(TransportConfig::default()).expect("transport builds");
-        let credential = serde_json::from_value(json!({"bearer": {"credential": "key"}}));
-        let auth = DeepSeek::new(&credential.expect("auth decodes"))
-            .auth(&Connection {
-                base: None,
-                credential: Some(&secret),
-                model: "deepseek-flash",
-                transport: &transport,
-                retry: &RetryPolicy::default(),
-                betas: AnthropicBetas::default(),
-            })
-            .expect("bearer authentication is accepted");
-        assert_eq!(auth.base_url(), "https://api.deepseek.com");
-        let headers = auth.headers().expect("headers build");
-        assert_eq!(headers.len(), 1, "only the supplier's own credential");
-        assert_eq!(headers["authorization"], "Bearer sk-deepseek");
+        assert_public_destination(
+            |auth, connection| DeepSeek::new(auth).auth(connection),
+            "https://api.deepseek.com",
+        );
     }
 
     /// The storage switch never reaches `DeepSeek`, whether the body is kept as

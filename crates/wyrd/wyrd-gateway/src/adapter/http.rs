@@ -110,6 +110,8 @@ impl HttpProviderDispatch {
             Provider::Vertex(provider) => Client::Vertex(provider.client(&connection)?),
             Provider::Jev(provider) => Client::Jev(provider.client(&connection)?),
             Provider::DeepSeek(provider) => Client::OpenAi(provider.client(&connection)?),
+            Provider::Mistral(provider) => Client::OpenAi(provider.client(&connection)?),
+            Provider::Meta(provider) => Client::OpenAi(provider.client(&connection)?),
             Provider::Compatible(provider) => Client::OpenAi(provider.client(&connection)?),
             Provider::Inactive => return None,
         })
@@ -118,7 +120,7 @@ impl HttpProviderDispatch {
 
 /// Skald client of one deployment's adapter.
 enum Client {
-    /// `OpenAI`, `DeepSeek` or an OpenAI-compatible endpoint.
+    /// `OpenAI`, `DeepSeek`, Mistral, Meta or an OpenAI-compatible endpoint.
     OpenAi(OpenAiClient),
     /// Anthropic Messages.
     Anthropic(AnthropicClient),

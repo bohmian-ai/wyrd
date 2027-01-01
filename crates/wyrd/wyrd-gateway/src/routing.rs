@@ -426,6 +426,8 @@ mod tests {
                 ),
                 native("judge", json!("jev")),
                 native("deepseek", json!("deepseek")),
+                native("mistral", json!("mistral")),
+                native("meta", json!("meta")),
             ],
             json!({"rules": [{"scope": "global", "candidates": [model("claude/m")]}]}),
         );
@@ -446,6 +448,10 @@ mod tests {
             ("jev", "openai", false),
             ("openai", "deepseek", false),
             ("deepseek", "deepseek", false),
+            ("openai", "mistral", false),
+            ("mistral", "mistral", false),
+            ("openai", "meta", false),
+            ("meta", "meta", false),
         ] {
             let plan = chat(&snap, &format!("{deployment}/m"));
             let outcome = plan.require_compatible_initial(&provider(prompt));

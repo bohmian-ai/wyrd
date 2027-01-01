@@ -47,15 +47,17 @@ impl DeepSeek {
     ///
     /// `DeepSeek` silently ignores what it does not support, so a request
     /// relying on stored state or on a tool the provider runs is refused here
-    /// instead of being answered without it. Reasoning may be replayed as the
-    /// plain text `DeepSeek` returns it in.
+    /// instead of being answered without it. Reasoning is replayed as the plain
+    /// text `DeepSeek` returns it in; it ignores encrypted content, so reasoning
+    /// carrying nothing else is refused too.
     ///
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming `store` unless it is absent, null
     /// or `false`, and for Responses what [`responses::stateless`] returns, or
     /// `input` when the body still
-    /// [needs something stored](responses::needs_stored_beyond_text).
+    /// [needs something stored](responses::needs_stored_beyond_text), reasoning
+    /// without its text included.
     pub(super) fn withheld(
         operation: GatewayOperation,
         body: &RequestJson,
@@ -74,7 +76,7 @@ impl DeepSeek {
             if responses::needs_stored_beyond_text(body) {
                 return Err(UnsupportedRequest::new(
                     "input",
-                    "names a response or file, or an item without its content, stored at the provider; send the content",
+                    "names a response or file stored at the provider, or an item without its content, such as reasoning without reasoning_text; send the content",
                 ));
             }
         }
@@ -238,7 +240,7 @@ mod tests {
     }
 
     /// Something only the provider holds is refused however deep the body names
-    /// it, and reasoning that carries its own content is not.
+    /// it, and so is reasoning without the plain text `DeepSeek` reads.
     ///
     /// # Panics
     /// Panics when a request is accepted or refused otherwise.
@@ -257,13 +259,18 @@ mod tests {
         let thought = |text: &str| json!([{"type": "reasoning_text", "text": text}]);
         let readable = reasoning(json!({"content": thought("because")}));
         let sealed = reasoning(json!({"encrypted_content": "gAAA"}));
+        let both = reasoning(json!({"encrypted_content": "gAAA", "content": thought("because")}));
         let summary = json!([{"type": "summary_text", "text": "because"}]);
         let file = json!({"type": "input_file", "file_id": "f"});
         let image = json!({"type": "input_image", "file_id": "f"});
         let read = json!({"type": "function_call_output", "call_id": "c", "output": [file]});
         let cases = [
             (json!({"input": [user, readable, call, result]}), None),
-            (json!({"input": [user, sealed, call, result]}), None),
+            (json!({"input": [user, both, call, result]}), None),
+            (
+                json!({"input": [user, sealed, call, result]}),
+                Some("input"),
+            ),
             (
                 json!({"input": [user, reasoning(json!({}))]}),
                 Some("input"),

@@ -2800,7 +2800,11 @@ def test_deepseek_calls_tied_to_stored_state_never_reach_any_supplier(
         ({"extra_body": {"prompt_cache_options": {"comparison_response_id": "resp_1"}}}, "input"),
         ({"input": [{"role": "user", "content": [file]}]}, "input"),
         ({"input": [*MESSAGES, call, read]}, "input"),
-        *(({"input": [*MESSAGES, item]}, "input") for item in INCOMPLETE_REASONING),
+        *(
+            ({"input": [*MESSAGES, item]}, "input")
+            # DeepSeek ignores encrypted content, so reasoning with nothing else is lost.
+            for item in (*INCOMPLETE_REASONING, {**REASONING, "encrypted_content": "gAAA"})
+        ),
         ({"input": [{"type": "item_reference", "id": "msg_1"}]}, "body"),
         ({"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}, "tools[0]"),
         ({"previous_response_id": "resp_1"}, "previous_response_id"),

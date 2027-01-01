@@ -87,12 +87,13 @@ pub(crate) fn needs_stored(body: &RequestJson) -> bool {
     refers(body, item_refers)
 }
 
-/// [`needs_stored`] for a supplier that reads replayed reasoning as plain text:
-/// reasoning that carries its [text](reasoning_readable) needs nothing stored
-/// either.
+/// [`needs_stored`] for a supplier that reads replayed reasoning only as plain
+/// text: reasoning needs its stored original unless it carries its
+/// [text](reasoning_readable). Encrypted content does not replace it, because
+/// such a supplier ignores that content.
 pub(crate) fn needs_stored_beyond_text(body: &RequestJson) -> bool {
     refers(body, |item| {
-        item_names(item) || (reasoning_unsealed(item) && !reasoning_readable(item))
+        item_names(item) || (kind(item) == "reasoning" && !reasoning_readable(item))
     })
 }
 

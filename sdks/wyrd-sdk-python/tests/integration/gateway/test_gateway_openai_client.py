@@ -1183,6 +1183,12 @@ def test_openai_client_replays_a_stateless_responses_tool_turn(
     ]
     [entry] = responses_interfaces(found)
     assert found["address"] == TOOL_MODEL
+    # The turn below leaves both tool settings out, which is all it proves of them.
+    [turn] = entry["verified"]
+    assert set(turn["features"]) == STATELESS_FEATURES | {
+        "tool_choice_auto",
+        "parallel_tool_calls",
+    }
     assert ["stored_output"] in [refusal["features"] for refusal in entry["refused"]]
     [unreviewed] = [item for item in listed if item["address"] == "anthropic/claude-sonnet-5"]
     assert responses_interfaces(unreviewed) == []
@@ -2889,7 +2895,13 @@ def test_grok_is_discovered_for_stateless_responses_alone(
     assert found[GROK]["payer"] == "workspace"
     [entry] = found[GROK]["operations"]
     assert entry["operation"] == "responses"
-    assert any(STATELESS_FEATURES <= set(v["features"]) for v in entry["verified"])
+    [turn] = entry["verified"]
+    # What the tool turn below proves, and no other tool choice or parallel call.
+    assert set(turn["features"]) == STATELESS_FEATURES | {
+        "tool_choice_auto",
+        "tool_choice_named",
+        "sequential_tool_calls",
+    }
     # Only the reviewed model is vouched for, not every name the supplier takes.
     assert not any(entry["verified"] for entry in found["unlisted/grok-4.7-latest"]["operations"])
 

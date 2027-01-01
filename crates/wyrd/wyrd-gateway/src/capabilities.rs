@@ -341,6 +341,15 @@ mod tests {
             .collect()
     }
 
+    /// The feature sets verified for the dialect at `index`.
+    fn verified(item: &GatewayModelCapabilities, index: usize) -> Vec<&[GatewayFeature]> {
+        item.operations[index]
+            .verified
+            .iter()
+            .map(|combination| combination.features.as_slice())
+            .collect()
+    }
+
     /// Discovery lists a dialect for an operation of a model exactly when the
     /// gateway accepts a valid body of it there, so an Anthropic model not
     /// reviewed for Responses never lists it.
@@ -435,13 +444,10 @@ mod tests {
             &[F::Streaming, F::FunctionTools, F::ImageInput],
         ];
         assert_eq!(refused(&reviewed, 0)[6..], combined);
-        let verified = |features: &[F]| {
-            let entries = &reviewed.operations[0].verified;
-            entries.iter().any(|entry| entry.features == features)
-        };
-        assert!(verified(&[F::Conversation, F::JsonSchema]));
+        let verified = verified(&reviewed, 0);
+        assert!(verified.contains(&&[F::Conversation, F::JsonSchema][..]));
         assert!(
-            !verified(&[F::Conversation, F::Streaming, F::JsonSchema]),
+            !verified.contains(&&[F::Conversation, F::Streaming, F::JsonSchema][..]),
             "the parts of two combinations are not a third"
         );
         assert_eq!(reviewed.operations[0].context_tokens, Some(1_000_000));
@@ -507,8 +513,48 @@ mod tests {
         );
     }
 
+    /// The reviewed models publish the native turns their journeys prove: text
+    /// whole and streamed everywhere, and a streamed tool call on Anthropic and
+    /// Gemini alone. Nothing native is refused.
+    ///
+    /// # Panics
+    /// Panics when a native interface is missing, claims more or less, or
+    /// refuses a request.
+    #[test]
+    fn native_dialects_publish_what_their_journeys_prove() {
+        use GatewayFeature as F;
+        let text: [&[F]; 2] = [&[F::Conversation], &[F::Conversation, F::Streaming]];
+        let call: &[F] = &[
+            F::Conversation,
+            F::Streaming,
+            F::FunctionTools,
+            F::ToolChoiceAuto,
+        ];
+        let [_, anthropic, gemini, vertex, ..] = adapters();
+        let google = (GatewayDialect::GeminiGenerateContent, "gemini-3.5-flash");
+        for (adapter, (dialect, model), expected) in [
+            (
+                anthropic,
+                (GatewayDialect::AnthropicMessages, "claude-sonnet-4-6"),
+                vec![text[0], text[1], call],
+            ),
+            (gemini, google, vec![text[0], text[1], call]),
+            (vertex, google, text.to_vec()),
+        ] {
+            let (_, item) = described(&adapter, model);
+            let index = item
+                .operations
+                .iter()
+                .position(|entry| entry.dialect == dialect)
+                .expect("listed");
+            assert_eq!(verified(&item, index), expected, "{adapter}");
+            assert!(refused(&item, index).is_empty(), "{adapter}");
+        }
+    }
+
     /// The reviewed Anthropic model publishes stateless Responses, streamed with
-    /// tools, and refuses a stored answer by the member that asks for it.
+    /// tools the model may call, without the tool modes no journey proves, and
+    /// refuses a stored answer by the member that asks for it.
     ///
     /// # Panics
     /// Panics when the entry is missing or tells anything else.
@@ -521,10 +567,15 @@ mod tests {
             .iter()
             .position(|entry| entry.operation == GatewayOperation::Responses)
             .expect("listed");
-        let verified = &item.operations[entry].verified[0].features;
-        for feature in [F::StatelessReplay, F::Streaming, F::FunctionTools] {
-            assert!(verified.contains(&feature), "{feature:?}");
-        }
+        let turn: &[F] = &[
+            F::Conversation,
+            F::StatelessReplay,
+            F::Streaming,
+            F::FunctionTools,
+            F::ToolChoiceAuto,
+            F::ParallelToolCalls,
+        ];
+        assert_eq!(verified(&item, entry), [turn]);
         let expected: [&[F]; 8] = [
             &[F::UnboundedOutput],
             &[F::StoredOutput],
@@ -540,8 +591,8 @@ mod tests {
     }
 
     /// Both Google channels publish the streamed tool turn for the reviewed model
-    /// alone, without the parallel switch they refuse, and leave native
-    /// `GenerateContent` and Gemini Decisions unjudged.
+    /// alone, without the parallel switch they refuse, and Gemini Decisions stays
+    /// unjudged.
     ///
     /// # Panics
     /// Panics when a channel, a sibling or a native interface claims otherwise.
@@ -562,10 +613,11 @@ mod tests {
             let streamed = &[F::Streaming, F::FunctionTools][..];
             assert!(!refused(&reviewed, 0).contains(&streamed));
             assert!(refused(&sibling, 0).contains(&streamed));
-            assert!(sibling.operations[0].verified.is_empty());
             assert_eq!(reviewed.operations.len(), 1 + native);
-            for entry in &reviewed.operations[1..] {
-                assert!(entry.verified.is_empty(), "{entry:?}");
+            assert!(sibling.operations.iter().all(|o| o.verified.is_empty()));
+            for entry in &reviewed.operations {
+                let decisions = entry.dialect == GatewayDialect::GeminiDecisions;
+                assert_eq!(entry.verified.is_empty(), decisions, "{entry:?}");
             }
         }
     }
@@ -625,8 +677,8 @@ mod tests {
         assert_eq!(reviewed.supplier, "deepseek");
     }
 
-    /// Grok lists Responses alone, verified for the reviewed model only, and
-    /// refuses a stored answer by the member that asks for it.
+    /// Grok lists Responses alone, verified for the reviewed model only and only
+    /// with the tool choices its journey makes, and refuses a stored answer by the member that asks for it.
     ///
     /// # Panics
     /// Panics when another operation is listed or a claim or refusal differs.
@@ -647,10 +699,16 @@ mod tests {
             assert_eq!(item.supplier, "grok");
         }
         let (_, item) = described(&grok, "grok-4.7");
-        let features = &item.operations[0].verified[0].features;
-        for feature in [F::StatelessReplay, F::Streaming, F::FunctionTools] {
-            assert!(features.contains(&feature), "{feature:?}");
-        }
+        let turn: &[F] = &[
+            F::Conversation,
+            F::StatelessReplay,
+            F::Streaming,
+            F::FunctionTools,
+            F::ToolChoiceAuto,
+            F::ToolChoiceNamed,
+            F::SequentialToolCalls,
+        ];
+        assert_eq!(verified(&item, 0), [turn], "one call at a time");
     }
 
     /// Mistral and Meta list Chat Completions alone, each with what was verified

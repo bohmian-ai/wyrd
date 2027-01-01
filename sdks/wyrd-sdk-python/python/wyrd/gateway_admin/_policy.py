@@ -160,8 +160,12 @@ Jev calls carry no usage bound, so a rejecting budget or token limit refuses the
 The DeepSeek adapter needs a bearer credential for provider ``builtin:deepseek``
 and serves ``chat_completions`` and stateless ``responses``: it refuses stored
 responses, continuations and tools other than functions.
-``"grok"``, ``"mistral"`` and ``"meta"`` are read but not yet written: this
-release serves nothing on them and refuses to store one.
+The Mistral and Meta adapters need a bearer credential for provider
+``builtin:mistral`` or ``builtin:meta`` and serve ``chat_completions`` only. Meta
+calls may not set ``stop``, and Meta's terms require its written authorization
+for use through a gateway, also with your own key; Wyrd does not check for one.
+``"grok"`` is read but not yet written: this release serves nothing on it and
+refuses to store one.
 """
 
 

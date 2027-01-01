@@ -292,6 +292,32 @@ Responses item lifecycle. No prompt-based schema enforcement or new IO.
    - **Limits.** The supplier is the local mock. A Google or OpenAI stream that
      spread its counts over several reports would be read from the last alone.
 
+10. Merge integration. Merge commit and tested code revision
+   `20d6d68ea6ebdb6af5a8e86cef3c2ba994e4f3de`, which merges `origin/main` `bfa9cf2e49`
+   (TASK-009). The later commit changes this file only.
+   - **Conflicts.** Nine files conflicted. Both sides' features, translations,
+     routing rules, guide text and tests are kept.
+   - **Usage.** The Responses translation no longer decodes Anthropic usage
+     itself. `TokenCounts::responses` writes it from the counts that also feed
+     Chat usage and accounting, buffered and streamed. Usage that is not
+     accepted is `null` for the caller and unknown for accounting, and the
+     answer is kept. `a_typed_answer_survives_malformed_usage` gained a Responses
+     case, and `unaccepted_streamed_usage_is_null_in_the_finished_response` covers
+     streams.
+   - **Discovery.** `claude-sonnet-4-6` lists schemas on Chat and stateless
+     replay on Responses; Responses there still refuses schemas.
+   - **Commands, all exit 0.** `dev:test` on `wyrd-gateway` (157 passed),
+     `wyrd-spec` (851 passed) and `wyrd-skald-spec` (132 passed). `py:setup`,
+     `test:ingress:journey` and `test:principals:integration`. Under repository
+     Postgres: `wyrd-server-gateway --lib` (118 passed),
+     `test:gateway:native:inner` (34 passed, 2 skipped), and the Python gateway
+     directory, which holds `test_gateway_openai_client.py`, with the Decisions
+     and gateway admin files (107 passed). Clippy `--all-features --all-targets
+     -- -D warnings` on `wyrd-skald-spec`, `wyrd-skald-providers`, `wyrd-spec`,
+     `wyrd-gateway` and `wyrd-server-gateway`; `lint:workspace:governance` at
+     base `bfa9cf2e49`, `fmt:check`, `codegen:check`, `check:deps`, `py:lints`,
+     `py:typecheck`, `docs:check`; `git diff --check origin/main HEAD`.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec and wyrd-gateway for schema, usage

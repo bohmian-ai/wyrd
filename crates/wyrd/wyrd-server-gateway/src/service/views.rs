@@ -8,6 +8,8 @@
 //! only when this replica does not hold it. Section mutations lock the
 //! policy row once and write only the section or model they name.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use wyrd_gateway::{PreparedDeployment, PriceBook, PriceCatalog};

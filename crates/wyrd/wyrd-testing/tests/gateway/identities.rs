@@ -336,6 +336,28 @@ async fn assert_writes_refused(journey: &Journey, adapter: &str, model: &str) {
     assert_eq!(stored(journey).await, before, "{adapter} was partly stored");
 }
 
+/// Requires a `builtin:` identity and an adapter Wyrd never defined to be
+/// refused before anything is stored.
+///
+/// # Panics
+/// Panics when either is accepted.
+async fn assert_unknown_refused(journey: &Journey) {
+    let before = stored(journey).await;
+    let secret = json!({"managed_secret": {"secret": "sk-submitted"}});
+    let key = json!({"name": "submitted-key", "provider": "builtin:unknown", "source": secret});
+    let target = json!({"name": "submitted", "adapter": "unknown",
+        "auth": {"bearer": {"credential": "openai-key"}}});
+    for (route, body) in [
+        ("provider-credentials/submitted-key", key),
+        ("provider-deployments/submitted", target),
+    ] {
+        let (status, text) = administer(journey, Method::PUT, route, Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {text}");
+        assert!(!text.contains("sk-submitted"), "{route}: {text}");
+    }
+    assert_eq!(stored(journey).await, before);
+}
+
 /// Rows of every new adapter arrive while a tenant is served. It keeps its
 /// models, prices and keys, through that invalidation and a restart's cold
 /// load; administrators read the rows redacted and may delete them, and no
@@ -365,6 +387,7 @@ async fn new_identities_load_beside_a_working_tenant_and_accept_no_write() {
     for (adapter, model) in ADAPTERS {
         assert_writes_refused(&journey, adapter, model).await;
     }
+    assert_unknown_refused(&journey).await;
 
     for (adapter, _) in ADAPTERS {
         for route in [

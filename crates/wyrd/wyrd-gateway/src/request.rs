@@ -184,6 +184,8 @@ impl RequestJson {
     /// [`RequestBody::Object`] applies it: a present `model` member keeps its
     /// position with the new value and an absent one follows the others.
     ///
+    /// A `withheld` member is left out.
+    ///
     /// Kept text is copied member by member, so the bytes equal those of the
     /// decoded body.
     ///
@@ -191,14 +193,23 @@ impl RequestJson {
     ///
     /// Returns the serialization error of a member serde cannot write, or of
     /// a decoded body that is not an object.
-    pub fn to_json(&self, model: Option<&str>) -> serde_json::Result<Vec<u8>> {
+    pub fn to_json(
+        &self,
+        model: Option<&str>,
+        withheld: Option<&str>,
+    ) -> serde_json::Result<Vec<u8>> {
         let Some((text, members)) = &self.text else {
             let Value::Object(members) = self.tree() else {
                 return Err(de::Error::custom("request body is not a JSON object"));
             };
-            return RequestBody::Object { members, model }.to_json();
+            return RequestBody::Object {
+                members,
+                model,
+                withheld,
+            }
+            .to_json();
         };
-        write_members(text, members, model, None)
+        write_members(text, members, model, withheld, None)
     }
 
     /// This object body with its top-level `model` member set to `model`,
@@ -214,7 +225,7 @@ impl RequestJson {
     pub fn with_model(mut self, model: &str) -> serde_json::Result<Self> {
         if let Some((text, members)) = &self.text {
             let mut kept = Vec::with_capacity(members.len() + 1);
-            let json = write_members(text, members, Some(model), Some(&mut kept))?;
+            let json = write_members(text, members, Some(model), None, Some(&mut kept))?;
             return Ok(Self {
                 text: Some((Bytes::from(json), kept)),
                 tree: OnceLock::new(),
@@ -230,7 +241,9 @@ impl RequestJson {
 
 /// Compact JSON bytes of the kept object `text` with `model` applied: a
 /// present `model` member keeps its position with the new value and an
-/// absent one follows the others. When `kept` is given, it receives the
+/// absent one follows the others. The `withheld` member is left out;
+/// comparing its bytes finds every spelling, because kept text writes a name
+/// only as `serde_json` does and [`RequestJson::parse`] decodes any other. When `kept` is given, it receives the
 /// members of the written bytes.
 ///
 /// # Errors
@@ -246,12 +259,16 @@ fn write_members(
     text: &[u8],
     members: &[Member],
     model: Option<&str>,
+    withheld: Option<&str>,
     mut kept: Option<&mut Vec<Member>>,
 ) -> serde_json::Result<Vec<u8>> {
     let mut json = Vec::with_capacity(text.len() + model.map_or(0, |model| model.len() + 11));
     let mut replaced = false;
     json.push(b'{');
     for member in members {
+        if withheld.is_some_and(|name| &text[member.name.clone()] == name.as_bytes()) {
+            continue;
+        }
         if json.len() > 1 {
             json.push(b',');
         }

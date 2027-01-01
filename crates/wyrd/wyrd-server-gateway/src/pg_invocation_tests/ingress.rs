@@ -1052,6 +1052,7 @@ async fn public_ingress_fallback_override() {
             gemini: Some(root.clone()),
             vertex: Some(root.clone()),
             jev: Some(root),
+            deepseek: None,
         },
     )
     .expect("gateway dispatch builds");

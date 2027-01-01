@@ -260,14 +260,15 @@ mod tests {
     }
 
     /// Proves a credential's provider is a Wyrd name or one of the exact
-    /// `builtin:` identities, that no other field accepts one, and that only a
-    /// tenant's own provider of the same name may be written.
+    /// `builtin:` identities, that no other field accepts one, and that of them
+    /// only `DeepSeek`'s may be written, beside a tenant's own provider of any of
+    /// their names.
     ///
     /// # Panics
     ///
     /// Panics when an identity decodes or validates otherwise.
     #[test]
-    fn builtin_identities_are_read_but_not_written() {
+    fn builtin_identities_are_exact_and_only_enabled_ones_are_written() {
         let write = |name: &str, provider: &str| {
             serde_json::from_value::<ProviderCredentialWrite>(json!({
                 "name": name,
@@ -279,7 +280,9 @@ mod tests {
             let builtin = format!("builtin:{name}");
             let read = write("a-key", &builtin).expect("the identity decodes");
             assert_eq!(read.provider.as_str(), builtin);
-            assert_eq!(read.validate().expect_err("read only").field, "provider");
+            let refused = read.validate().map_err(|error| error.field);
+            let expected = (name == "deepseek").then_some(());
+            assert_eq!(refused, expected.ok_or("provider".to_owned()), "{name}");
             assert!(write(&builtin, name).is_err(), "names keep their grammar");
             let custom = write("a-key", name).expect("a custom provider decodes");
             custom.validate().expect("a custom provider is written");

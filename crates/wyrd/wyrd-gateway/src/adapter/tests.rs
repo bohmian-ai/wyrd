@@ -143,7 +143,8 @@ pub(crate) fn dispatch(server: &MockServer) -> HttpProviderDispatch {
             anthropic: Some(base.clone()),
             gemini: Some(base.clone()),
             vertex: Some(base.clone()),
-            jev: Some(base),
+            jev: Some(base.clone()),
+            deepseek: Some(base),
         },
     )
     .expect("dispatch builds")
@@ -431,6 +432,7 @@ async fn request_preparation_avoids_duplicate_body_materialization() {
     let applied = NativeBody {
         body: &modelless,
         model: Some("first-model"),
+        withheld: None,
     };
     assert_eq!(
         serde_json::to_string(&applied).expect("serializes"),

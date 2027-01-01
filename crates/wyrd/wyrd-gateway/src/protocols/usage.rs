@@ -15,6 +15,7 @@ use wyrd_spec::gateway::GatewayUsageAmount;
 
 use super::Wire;
 use crate::engine::AttemptUsage;
+use crate::pricing::subset_parent;
 
 /// Reads token usage of `wire` from a provider answer.
 ///
@@ -157,8 +158,8 @@ struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 /// Reads token usage of `wire` from its usage `object`: input and output
 /// totals plus each nonzero subset of [`Wire::usage_subsets`].
 ///
-/// Usage is unknown when the object does not decode or when its input and
-/// output together overflow, which a chat completion's total cannot report
+/// Usage is unknown when the object does not decode, when a subset exceeds the
+/// total it is part of, or when its input and output together overflow, which a chat completion's total cannot report
 /// either, so a caller and accounting always agree on whether usage is known.
 pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let Some(TokenCounts {
@@ -172,16 +173,28 @@ pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     if input.checked_add(output.unwrap_or(0)).is_none() {
         return AttemptUsage::default();
     }
-    let subsets = wire.usage_subsets().iter().map(|(dimension, pointers)| {
-        let quantity = pointers
-            .iter()
-            .find_map(|pointer| object.pointer(pointer)?.as_u64())
-            .filter(|quantity| *quantity > 0);
-        (*dimension, quantity)
+    let subsets = || {
+        wire.usage_subsets().iter().map(|(dimension, pointers)| {
+            let quantity = pointers
+                .iter()
+                .find_map(|pointer| object.pointer(pointer)?.as_u64())
+                .filter(|quantity| *quantity > 0);
+            (*dimension, quantity)
+        })
+    };
+    let contradictory = subsets().any(|(dimension, quantity)| {
+        let whole = match subset_parent(dimension) {
+            Some("output_tokens") => output,
+            _ => Some(input),
+        };
+        quantity > whole
     });
+    if contradictory {
+        return AttemptUsage::default();
+    }
     let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
         .into_iter()
-        .chain(subsets)
+        .chain(subsets())
         .filter_map(|(dimension, quantity)| Some((dimension, quantity?)))
         .map(|(dimension, quantity)| {
             Some(GatewayUsageAmount {
@@ -302,8 +315,8 @@ mod tests {
     }
 
     /// Provider usage decodes through the typed Skald usage of its wire: only
-    /// that projection is kept, and usage that does not decode or overflows is
-    /// unknown.
+    /// that projection is kept, and usage that is malformed, contradicts itself
+    /// or overflows is unknown, never partly counted.
     #[test]
     fn provider_usage_is_typed_and_bounded() {
         let padding = "x".repeat(1 << 20);
@@ -340,6 +353,37 @@ mod tests {
             (
                 Wire::OpenAi,
                 json!({"usage": {"prompt_tokens": "3", "completion_tokens": 5, "total_tokens": 8}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"prompt_tokens": 3, "completion_tokens": "5", "total_tokens": 3}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8,
+                    "prompt_tokens_details": {"cached_tokens": -1}}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 9}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"input_tokens": 3, "output_tokens": 5, "total_tokens": 3}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1, "total_tokens": u64::MAX}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8,
+                    "prompt_tokens_details": {"cached_tokens": 4}}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"usage": {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8,
+                    "output_tokens_details": {"reasoning_tokens": 6}}}),
             ),
             (
                 Wire::Anthropic,

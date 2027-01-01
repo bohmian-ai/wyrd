@@ -75,25 +75,28 @@ pub(crate) enum Prepared<'a> {
 ///
 /// The override is applied as the body serializes, never by copying it: a
 /// present `model` member keeps its position with the new value, and an
-/// absent one follows the caller's members. Every other member serializes
-/// exactly as submitted.
+/// absent one follows the caller's members. A `withheld` member is skipped, and
+/// every other member serializes exactly as submitted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct NativeBody<'a> {
     /// The caller's object body, shared by every attempt of the call.
     pub(crate) body: &'a RequestJson,
     /// The deployment's native model, when the dialect carries it in the body.
     pub(crate) model: Option<&'a str>,
+    /// The top-level member the provider must not receive, as its binding
+    /// decided.
+    pub(crate) withheld: Option<&'static str>,
 }
 
 impl NativeBody<'_> {
-    /// Serializes the body with its model applied as compact JSON bytes,
+    /// Serializes the body as sent upstream, as compact JSON bytes,
     /// through [`RequestJson::to_json`].
     ///
     /// # Errors
     ///
     /// Returns the serialization error of a member serde cannot write.
     pub(crate) fn to_json(self) -> serde_json::Result<Vec<u8>> {
-        self.body.to_json(self.model)
+        self.body.to_json(self.model, self.withheld)
     }
 }
 
@@ -105,6 +108,7 @@ impl<'a> From<NativeBody<'a>> for RequestBody<'a> {
             Value::Object(members) => Self::Object {
                 members,
                 model: body.model,
+                withheld: body.withheld,
             },
             other => Self::Json(other),
         }
@@ -189,7 +193,8 @@ pub(crate) fn check<'a>(
 ///
 /// Returns [`UnsupportedRequest`] for an operation the adapter does not carry,
 /// a native body sent to a different dialect, streaming of an operation that
-/// does not stream, a `stream` member that disagrees with `stream`, a `media`
+/// does not stream, a member the provider [would
+/// ignore](crate::providers::Provider::withheld), a `stream` member that disagrees with `stream`, a `media`
 /// route or file set [`media::validate`] rejects, or any translated feature
 /// without a faithful target representation. Images and Audio pass through
 /// only to `OpenAI`-protocol adapters, as do Batches lifecycle bodies. Jev
@@ -239,7 +244,11 @@ pub(crate) fn represent<'a>(
         Wire::OpenAi | Wire::OpenAiResponses => {
             openai::check(operation, body)?;
             let model = openai::carries_model(operation).then_some(model);
-            Ok(Target::Native(native(body, model)?))
+            let native = native(body, model)?;
+            Ok(Target::Native(NativeBody {
+                withheld: provider.withheld(operation, body)?,
+                ..native
+            }))
         }
         Wire::Jev if translated => Ok(Target::JevChat(jev::chat_questions(&chat::view(body)?)?)),
         Wire::Jev => {
@@ -619,7 +628,11 @@ fn native<'a>(
     if !body.is_object() {
         return Err(UnsupportedRequest::new("body", "must be a JSON object"));
     }
-    Ok(NativeBody { body, model })
+    Ok(NativeBody {
+        body,
+        model,
+        withheld: None,
+    })
 }
 
 #[cfg(test)]

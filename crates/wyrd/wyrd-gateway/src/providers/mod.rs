@@ -16,6 +16,7 @@
 
 mod anthropic;
 mod compatible;
+mod deepseek;
 mod gemini;
 mod jev;
 mod openai;
@@ -28,10 +29,12 @@ use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderDeployment};
 
 use crate::credential::ProviderSecret;
 use crate::protocols::anthropic::AnthropicBetas;
-use crate::protocols::{IngressDialect, Wire};
+use crate::protocols::{IngressDialect, UnsupportedRequest, Wire};
+use crate::request::RequestJson;
 
 use anthropic::Anthropic;
 use compatible::Compatible;
+use deepseek::DeepSeek;
 use gemini::Gemini;
 use jev::Jev;
 use openai::OpenAi;
@@ -58,6 +61,8 @@ pub struct BuiltinEndpoints {
     pub vertex: Option<Url>,
     /// TypeSafe API base, without the `/v1` segment.
     pub jev: Option<Url>,
+    /// `DeepSeek` API base, which has no `/v1` segment.
+    pub deepseek: Option<Url>,
 }
 
 /// The supplier one deployment is bound to, with its non-secret
@@ -77,6 +82,8 @@ pub(crate) enum Provider {
     Vertex(Vertex),
     /// TypeSafe Jev.
     Jev(Jev),
+    /// `DeepSeek`.
+    DeepSeek(DeepSeek),
     /// A tenant's own OpenAI-compatible endpoint.
     Compatible(Compatible),
     /// A built-in supplier this release reads but does not enable.
@@ -142,7 +149,7 @@ impl Provider {
     /// Meaningful only for an operation [`ProviderAdapter::serves`] admits.
     pub(crate) const fn protocol(&self, operation: GatewayOperation) -> Wire {
         match self {
-            Self::OpenAi(_) | Self::Inactive => OpenAi::protocol(operation),
+            Self::OpenAi(_) | Self::DeepSeek(_) | Self::Inactive => OpenAi::protocol(operation),
             Self::Anthropic(_) => Anthropic::PROTOCOL,
             Self::Gemini(_) => Gemini::protocol(operation),
             Self::Vertex(_) => Vertex::PROTOCOL,
@@ -160,8 +167,34 @@ impl Provider {
             | Self::Anthropic(_)
             | Self::Vertex(_)
             | Self::Jev(_)
+            | Self::DeepSeek(_)
             | Self::Compatible(_)
             | Self::Inactive => false,
+        }
+    }
+
+    /// Checks what only this provider cannot honor in a native
+    /// `OpenAI`-protocol `body` of `operation`, and names the top-level member
+    /// withheld from it, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedRequest`] naming the member this provider would
+    /// ignore rather than honor.
+    pub(crate) fn withheld(
+        &self,
+        operation: GatewayOperation,
+        body: &RequestJson,
+    ) -> Result<Option<&'static str>, UnsupportedRequest> {
+        match self {
+            Self::DeepSeek(_) => DeepSeek::withheld(operation, body).map(Some),
+            Self::OpenAi(_)
+            | Self::Anthropic(_)
+            | Self::Gemini(_)
+            | Self::Vertex(_)
+            | Self::Jev(_)
+            | Self::Compatible(_)
+            | Self::Inactive => Ok(None),
         }
     }
 
@@ -174,6 +207,7 @@ impl Provider {
             Self::Gemini(_) => Some(Gemini::CATALOG_ID),
             Self::Vertex(_) => Some(Vertex::CATALOG_ID),
             Self::Jev(_) => Jev::CATALOG_ID,
+            Self::DeepSeek(_) => Some(DeepSeek::CATALOG_ID),
             Self::Compatible(_) => Compatible::CATALOG_ID,
             Self::Inactive => None,
         }
@@ -188,6 +222,7 @@ impl Provider {
             Self::Gemini(_) => Gemini::answers_prompt(prompt),
             Self::Vertex(_) => Vertex::answers_prompt(prompt),
             Self::Jev(_) => Jev::answers_prompt(prompt),
+            Self::DeepSeek(_) => DeepSeek::answers_prompt(prompt),
             Self::Compatible(_) => Compatible::answers_prompt(prompt),
             Self::Inactive => false,
         }
@@ -206,6 +241,7 @@ impl Provider {
             Self::Gemini(_) => endpoints.gemini.as_ref().into(),
             Self::Vertex(_) => endpoints.vertex.as_ref().into(),
             Self::Jev(_) => endpoints.jev.as_ref().into(),
+            Self::DeepSeek(_) => endpoints.deepseek.as_ref().into(),
             Self::Compatible(provider) => Destination::Configured(provider.endpoint()?),
             Self::Inactive => return None,
         })
@@ -230,10 +266,10 @@ impl From<&ProviderDeployment> for Provider {
             ProviderAdapter::OpenAiCompatible { base_url } => {
                 Self::Compatible(Compatible::new(base_url.as_str(), auth))
             }
-            ProviderAdapter::DeepSeek
-            | ProviderAdapter::Grok
-            | ProviderAdapter::Mistral
-            | ProviderAdapter::Meta => Self::Inactive,
+            ProviderAdapter::DeepSeek => Self::DeepSeek(DeepSeek::new(auth)),
+            ProviderAdapter::Grok | ProviderAdapter::Mistral | ProviderAdapter::Meta => {
+                Self::Inactive
+            }
         }
     }
 }
@@ -279,7 +315,7 @@ mod tests {
             (vertex, [false, true, false, false]),
             (json!("jev"), [false, true, false, false]),
             (compatible, [true, true, true, true]),
-            (json!("deepseek"), [false; 4]),
+            (json!("deepseek"), [false, true, false, false]),
             (json!("grok"), [false; 4]),
             (json!("mistral"), [false; 4]),
             (json!("meta"), [false; 4]),
@@ -295,6 +331,7 @@ mod tests {
                     Provider::Gemini(provider) => provider.client(&connection).is_some(),
                     Provider::Vertex(provider) => provider.client(&connection).is_some(),
                     Provider::Jev(provider) => provider.client(&connection).is_some(),
+                    Provider::DeepSeek(provider) => provider.client(&connection).is_some(),
                     Provider::Compatible(provider) => provider.client(&connection).is_some(),
                     provider @ Provider::Inactive => {
                         provider.destination(&BuiltinEndpoints::default()).is_some()

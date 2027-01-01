@@ -238,7 +238,8 @@ impl Debug for MediaAnswer {
 }
 
 /// A request body as the encoders take it: a JSON value, or a borrowed JSON
-/// object with an optional `model` set as it encodes.
+/// object with an optional `model` set, and an optional member left out, as it
+/// encodes.
 ///
 /// Setting the model never copies the object: a present `model` member keeps
 /// its position with the new value, an absent one follows the other members,
@@ -252,8 +253,10 @@ pub enum RequestBody<'a> {
     Object {
         /// The object's members, as submitted.
         members: &'a Map<String, Value>,
-        /// The model to set, or `None` to encode the members unchanged.
+        /// The model to set, or `None` to keep the stored one.
         model: Option<&'a str>,
+        /// Name of a member the provider must not receive, if any.
+        withheld: Option<&'a str>,
     },
 }
 
@@ -264,6 +267,7 @@ impl<'a> From<&'a Value> for RequestBody<'a> {
             Value::Object(members) => Self::Object {
                 members,
                 model: None,
+                withheld: None,
             },
             other => Self::Json(other),
         }
@@ -308,12 +312,12 @@ impl RequestBody<'_> {
     /// string needs escapes and every float takes its longest form.
     ///
     /// Only a capacity hint: escapes make the output longer, and shorter
-    /// floats or a replaced model make it shorter.
+    /// floats, a replaced model or a withheld member make it shorter.
     #[must_use]
     pub fn len_hint(self) -> usize {
         match self {
             Self::Json(value) => json_len_hint(value),
-            Self::Object { members, model } => {
+            Self::Object { members, model, .. } => {
                 let model = model.map_or(0, |model| model.len() + r#","model":"""#.len());
                 object_len_hint(members) + model
             }
@@ -354,16 +358,20 @@ fn object_len_hint(members: &Map<String, Value>) -> usize {
 }
 
 /// The `members` of a [`RequestBody::Object`] in encoding order with `model`
-/// applied.
+/// applied and the `withheld` one left out.
 fn entries<'a>(
     members: &'a Map<String, Value>,
     model: Option<&'a str>,
+    withheld: Option<&'a str>,
 ) -> impl Iterator<Item = (&'a str, Member<'a>)> {
     let absent = model.filter(|_| !members.contains_key("model"));
-    let stored = members.iter().map(move |(name, value)| match model {
-        Some(model) if name == "model" => (name.as_str(), Member::Model(model)),
-        _ => (name.as_str(), Member::Value(value)),
-    });
+    let stored = members
+        .iter()
+        .filter(move |(name, _)| withheld != Some(name.as_str()))
+        .map(move |(name, value)| match model {
+            Some(model) if name == "model" => (name.as_str(), Member::Model(model)),
+            _ => (name.as_str(), Member::Value(value)),
+        });
     stored.chain(absent.map(|model| ("model", Member::Model(model))))
 }
 
@@ -372,8 +380,9 @@ fn entries<'a>(
 fn fields<'a>(
     members: &'a Map<String, Value>,
     model: Option<&'a str>,
+    withheld: Option<&'a str>,
 ) -> impl Iterator<Item = (&'a str, Member<'a>)> {
-    entries(members, model).flat_map(|(name, value)| {
+    entries(members, model, withheld).flat_map(|(name, value)| {
         let (scalar, items): (_, &[Value]) = match value {
             Member::Value(Value::Array(items)) => (None, items),
             value => (Some((name, value)), &[]),
@@ -388,7 +397,11 @@ impl serde::Serialize for RequestBody<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
             Self::Json(value) => value.serialize(serializer),
-            Self::Object { members, model } => serializer.collect_map(entries(members, model)),
+            Self::Object {
+                members,
+                model,
+                withheld,
+            } => serializer.collect_map(entries(members, model, withheld)),
         }
     }
 }
@@ -796,7 +809,12 @@ impl OpenAiClient {
 /// value.
 async fn multipart(body: RequestBody<'_>, files: &[UploadFile]) -> ProviderResult<Payload> {
     let rejected = |detail: &str| ProviderError::bad_request("openai", detail);
-    let RequestBody::Object { members, model } = body else {
+    let RequestBody::Object {
+        members,
+        model,
+        withheld,
+    } = body
+    else {
         return Err(rejected("a multipart body must be a JSON object"));
     };
     let boundary: String = rand::rng()
@@ -840,7 +858,7 @@ async fn multipart(body: RequestBody<'_>, files: &[UploadFile]) -> ProviderResul
         payload.extend_from_slice(b"\r\n");
         Ok(())
     };
-    for (name, value) in fields(members, model) {
+    for (name, value) in fields(members, model, withheld) {
         text(name, value)?;
     }
     // In-memory parts accumulate in `payload`; each spooled file closes the
@@ -903,7 +921,7 @@ fn multipart_len_hint(
     model: Option<&str>,
     files: &[UploadFile],
 ) -> usize {
-    let text = fields(members, model)
+    let text = fields(members, model, None)
         .map(|(name, value)| {
             let value = match value {
                 Member::Value(Value::Null | Value::Array(_) | Value::Object(_)) => return 0,

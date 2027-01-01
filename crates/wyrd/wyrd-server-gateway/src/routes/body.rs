@@ -1230,10 +1230,14 @@ mod usage_bound_tests {
             if let Value::Object(members) = &owned {
                 for model in [None, Some("native-m"), Some("q\"m")] {
                     assert_eq!(
-                        parsed.to_json(model).expect("encodes"),
-                        skald_providers::RequestBody::Object { members, model }
-                            .to_json()
-                            .expect("encodes"),
+                        parsed.to_json(model, None).expect("encodes"),
+                        skald_providers::RequestBody::Object {
+                            members,
+                            model,
+                            withheld: None
+                        }
+                        .to_json()
+                        .expect("encodes"),
                         "provider bytes with model {model:?}: {text}"
                     );
                 }
@@ -1352,8 +1356,9 @@ mod usage_bound_tests {
         });
         assert_eq!(bound[0].quantity.as_str(), arrived_text.len().to_string());
         assert!(allocated < 4096, "bounding copies text: {allocated} bytes");
-        let (encoded, allocated) =
-            CountingAllocator::measure(|| checked.to_json(Some("native-m")).expect("encodes"));
+        let (encoded, allocated) = CountingAllocator::measure(|| {
+            checked.to_json(Some("native-m"), None).expect("encodes")
+        });
         assert!(
             allocated < encoded.len() + 1024,
             "encoding writes one buffer: {allocated} bytes for {}",

@@ -250,7 +250,7 @@ mod tests {
     }
 
     /// Every adapter a deployment may use.
-    fn adapters() -> [Value; 6] {
+    fn adapters() -> [Value; 7] {
         [
             json!("openai"),
             json!("anthropic"),
@@ -258,6 +258,7 @@ mod tests {
             json!({"vertex": {"project": "acme", "location": "us-central1"}}),
             json!("jev"),
             json!({"openai_compatible": {"base_url": "https://acme.example/v1"}}),
+            json!("deepseek"),
         ]
     }
 
@@ -306,6 +307,7 @@ mod tests {
                 decisions_body().into(),
             ),
         ];
+        let responses = json!({"model": "m", "input": "hi"}).into();
         let model = ModelId::new("m").expect("model");
         for adapter in adapters() {
             let (deployment, item) = described(&adapter, "m");
@@ -316,6 +318,10 @@ mod tests {
                 GatewayOperation::Decisions,
             ] {
                 for (dialect, ingress, body) in &requests {
+                    let body = match (dialect, operation) {
+                        (GatewayDialect::OpenAi, GatewayOperation::Responses) => &responses,
+                        _ => body,
+                    };
                     let accepted =
                         check(*ingress, operation, false, body, &deployment, &model, None).is_ok();
                     let listed = item
@@ -437,18 +443,44 @@ mod tests {
         }
     }
 
+    /// `DeepSeek` lists Chat Completions and Responses alone, and publishes the
+    /// streamed tool turn on both for the reviewed model only.
+    ///
+    /// # Panics
+    /// Panics when another operation is listed or a combination differs.
+    #[test]
+    fn deepseek_publishes_the_turn_on_both_its_routes() {
+        let [.., deepseek] = adapters();
+        let (_, reviewed) = described(&deepseek, "deepseek-flash");
+        let (_, sibling) = described(&deepseek, "deepseek-v4-pro");
+        let listed = |item: &GatewayModelCapabilities| -> Vec<_> {
+            item.operations
+                .iter()
+                .map(|entry| (entry.operation, entry.verified.len()))
+                .collect()
+        };
+        use GatewayOperation::{ChatCompletions, Responses};
+        assert_eq!(listed(&reviewed), [(ChatCompletions, 1), (Responses, 1)]);
+        assert_eq!(listed(&sibling), [(ChatCompletions, 0), (Responses, 0)]);
+        let features = &reviewed.operations[1].verified[0].features;
+        assert!(features.contains(&GatewayFeature::FunctionTools));
+        assert!(!features.contains(&GatewayFeature::ToolChoiceRequired));
+        assert_eq!(reviewed.supplier, "deepseek");
+    }
+
     /// No published combination contains one the gateway refuses.
     ///
     /// # Panics
     /// Panics when a verified combination contains a refused one.
     #[test]
     fn verified_combinations_are_never_refused() {
-        let [_, anthropic, gemini, vertex, jev, _] = adapters();
+        let [_, anthropic, gemini, vertex, jev, _, deepseek] = adapters();
         for (adapter, model) in [
             (anthropic, "claude-sonnet-4-6"),
             (gemini, "gemini-3.5-flash"),
             (vertex, "gemini-3.5-flash"),
             (jev, "jev-1.16.0"),
+            (deepseek, "deepseek-flash"),
         ] {
             let (_, item) = described(&adapter, model);
             for entry in &item.operations {

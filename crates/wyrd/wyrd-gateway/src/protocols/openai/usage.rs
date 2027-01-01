@@ -35,20 +35,26 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 
 /// Token totals of a chat, Responses, or embeddings usage `object`, tried in
 /// that order.
+///
+/// `None` when the object decodes as none of them, when its total is not the
+/// sum of its parts, or when it reports output that is malformed, which must
+/// not read as an embeddings answer without any.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
-    typed::<OpenAiUsage>(object)
-        .map(|(usage, json)| (usage.prompt_tokens, Some(usage.completion_tokens), json))
-        .or_else(|| {
-            typed::<OpenAiResponsesUsage>(object)
-                .map(|(usage, json)| (usage.input_tokens, Some(usage.output_tokens), json))
-        })
-        .or_else(|| {
-            typed::<OpenAiEmbeddingUsage>(object)
-                .map(|(usage, json)| (usage.prompt_tokens, None, json))
-        })
-        .map(|(input, output, json)| TokenCounts {
-            input,
-            output,
-            json,
-        })
+    let (input, output, total, json) = if let Some((usage, json)) = typed::<OpenAiUsage>(object) {
+        let output = Some(usage.completion_tokens);
+        (usage.prompt_tokens, output, usage.total_tokens, json)
+    } else if let Some((usage, json)) = typed::<OpenAiResponsesUsage>(object) {
+        let output = Some(usage.output_tokens);
+        (usage.input_tokens, output, usage.total_tokens, json)
+    } else if object.get("completion_tokens").is_none() {
+        let (usage, json) = typed::<OpenAiEmbeddingUsage>(object)?;
+        (usage.prompt_tokens, None, usage.total_tokens, json)
+    } else {
+        return None;
+    };
+    (input.checked_add(output.unwrap_or(0)) == Some(total)).then_some(TokenCounts {
+        input,
+        output,
+        json,
+    })
 }

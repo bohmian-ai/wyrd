@@ -339,8 +339,8 @@ impl Sweep {
     /// a standard routine sweep (no `--cases`, `--profile` or `--pace`)
     /// on the full clock, whose every case is VALID and was measured from
     /// the same clean commit in a `dist` build. A Verification sweep must
-    /// also have run on the designated host and submitted its mixed load by
-    /// a confirmed queue reference ([`Sweep::qualified`]).
+    /// also have run on the host its commit designates and submitted its
+    /// mixed load by a queue reference it proves ([`Sweep::qualified`]).
     ///
     /// # Errors
     ///
@@ -401,16 +401,31 @@ impl Sweep {
     }
 
     /// Checks what only a Verification record must prove to enter history:
-    /// it was measured on the Linux host [`HOST_FILE`] designates, and a
-    /// mixed one was offered a confirmed queue reference's rate, measured
-    /// and repeated from a clean tree.
+    /// it was measured on the Linux host [`HOST_FILE`] designates in the
+    /// measured commit, and a mixed one proves the queued rate it was offered
+    /// ([`reference::qualifies`]). The file is never read from the working
+    /// tree, where anyone could designate this host after the run.
     ///
     /// # Errors
     ///
     /// Returns which of them it does not prove.
     fn qualified(&self, engine: &Record) -> Result<(), String> {
-        let designated = std::fs::read_to_string(self.root.join(HOST_FILE))
-            .map_err(|_| format!("names no designated host: {HOST_FILE} does not hold one yet"))?;
+        let commit = &engine.commit;
+        if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("names no measured commit: `{commit}`"));
+        }
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["show", &format!("{commit}:{HOST_FILE}")])
+            .output()
+            .map_err(|error| format!("names no designated host: git: {error}"))?;
+        let designated = String::from_utf8_lossy(&shown.stdout);
+        if !shown.status.success() || designated.trim().is_empty() {
+            return Err(format!(
+                "names no designated host: commit {commit} holds no {HOST_FILE}"
+            ));
+        }
         if engine.host.os != "linux" || engine.host.fingerprint != designated.trim() {
             return Err(format!(
                 "was measured on `{}`, not the designated Linux host `{}`",
@@ -421,15 +436,7 @@ impl Sweep {
         if engine.steps.iter().all(|step| step.id != MIXED) {
             return Ok(());
         }
-        let reference = engine.controls.values.get("queue_reference");
-        let control = |name: &str| reference.and_then(|reference| reference.get(name));
-        if control("status").is_none_or(|status| status != "confirmed") {
-            return Err("offered a queued rate no independent repeat confirmed".to_owned());
-        }
-        if control("dirty").is_none_or(|dirty| dirty != false) {
-            return Err("offered a queued rate measured from a dirty tree".to_owned());
-        }
-        Ok(())
+        reference::qualifies(engine, self.clock)
     }
 
     /// Copies the sweep record, its case records and its [`SUMMARY_FILE`],
@@ -1099,6 +1106,34 @@ pub async fn case(arguments: &[String], root: &Path) -> u8 {
     }
 }
 
+/// The flags of a case process's `arguments` that its engine plan takes too:
+/// the shared switches, the `profile` mode, `category`'s own valued flags and
+/// the queue reference.
+///
+/// # Errors
+///
+/// Returns the refusal of a repeated or valueless flag.
+fn forwarded(
+    category: Category,
+    arguments: &[String],
+    profile: Option<ProfileMode>,
+) -> Result<Vec<String>, String> {
+    let mut forwarded: Vec<String> = CASE_SWITCHES
+        .into_iter()
+        .filter(|switch| arguments.iter().any(|argument| argument == switch))
+        .map(str::to_owned)
+        .collect();
+    if let Some(mode) = profile {
+        forwarded.extend(["--profile".to_owned(), mode.name().to_owned()]);
+    }
+    for flag in category.valued().iter().chain([&REFERENCE_FLAG]) {
+        if let Some(value) = flags::value(arguments, flag)? {
+            forwarded.extend([(*flag).to_owned(), value.to_owned()]);
+        }
+    }
+    Ok(forwarded)
+}
+
 /// [`case`]'s work.
 ///
 /// # Errors
@@ -1147,19 +1182,8 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
         .ok_or("--clock takes fast or full")?;
     let smoke = rest.iter().any(|argument| argument == "--smoke");
     let profile = levels::profile(&rest)?;
-    let mut forwarded: Vec<String> = Vec::new();
-    for switch in CASE_SWITCHES {
-        if rest.iter().any(|argument| argument == switch) {
-            forwarded.push(switch.to_owned());
-        }
-    }
-    for flag in category.valued().iter().chain([&REFERENCE_FLAG]) {
-        if let Some(value) = flags::value(&rest, flag)? {
-            forwarded.extend([(*flag).to_owned(), value.to_owned()]);
-        }
-    }
+    let plan_arguments = Case::plan_arguments(&unit, &forwarded(category, &rest, profile)?);
     crate::start_benchmark()?;
-    let plan_arguments = Case::plan_arguments(&unit, &forwarded);
     let context = Context {
         level: Level::One,
         arguments: &plan_arguments,
@@ -1338,13 +1362,14 @@ fn interrupt_on_stop(notice: Option<&'static str>) -> CancellationToken {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use chrono::Utc;
     use tokio_util::sync::CancellationToken;
     use wyrd_capacity::experiment::{Allowances, Lifecycle, Record, Verdict};
+    use wyrd_capacity::profile::ProfileMode;
 
     use super::Sweep;
     use crate::cases::{Case, Category, Clock, Request, resolve};
@@ -1504,10 +1529,58 @@ mod tests {
         assert!(read("docker").contains("wyrd-l1-"), "{}", read("docker"));
     }
 
+    /// Every spelling of `--profile`, with the mode it asks for.
+    pub const PROFILES: [(&[&str], Option<ProfileMode>); 5] = [
+        (&[], None),
+        (&["--profile", "cpu"], Some(ProfileMode::Cpu)),
+        (&["--profile", "heap"], Some(ProfileMode::Heap)),
+        (&["--profile", "both"], Some(ProfileMode::Both)),
+        (&["--profile"], Some(ProfileMode::Both)),
+    ];
+
+    /// The engine plan's arguments that a case process of `selector` given
+    /// `profile` builds.
+    pub fn planned(category: Category, selector: &str, profile: &[&str]) -> Vec<String> {
+        let case = category.case(selector).expect("registered");
+        let given: Vec<String> = ["capacity", "--clock", "full"]
+            .iter()
+            .chain(profile)
+            .map(|argument| (*argument).to_owned())
+            .collect();
+        let mode = crate::levels::profile(&given).expect("a mode");
+        let flags = super::forwarded(category, &given, mode).expect("forwarded");
+        Case::plan_arguments(&[case], &flags)
+    }
+
+    /// Runs `git` in `root` as a throwaway identity, without this user's
+    /// signing or hooks, and returns what it printed.
+    fn git(root: &std::path::Path, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(arguments)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .trim()
+            .to_owned()
+    }
+
     /// Full records of every `--soak` Verification case, each measured
-    /// clean from one `dist` build on the designated host, with latencies
-    /// spread over as many histogram buckets as 90,000 calls fill.
-    async fn soak_records(host: &str) -> Vec<CaseRecord> {
+    /// clean from one `dist` build of `commit` on `host`, with latencies
+    /// spread over as many histogram buckets as 90,000 calls fill, and the
+    /// mixed one offered half the rate a confirmed reference of that host
+    /// and build fixed.
+    async fn soak_records(host: &str, commit: &str) -> Vec<CaseRecord> {
         let nanos: Vec<u64> = (0..90_000).map(|call| 200_000 + call * 220).collect();
         let latencies = wyrd_benchmark::Distribution::of_durations(&nanos).expect("durations");
         let mut records = Vec::new();
@@ -1528,6 +1601,10 @@ mod tests {
                             repetition.set(work, count);
                         }
                     }
+                    if repetition.metrics.contains_key("queued_seconds") {
+                        let seconds = wyrd_capacity::experiment::Reading::exact(repetition.seconds);
+                        repetition.set("queued_seconds", seconds);
+                    }
                     let ids: Vec<String> = repetition.metrics.keys().cloned().collect();
                     for (q, suffix) in [
                         (0.99, "_p99_ms"),
@@ -1542,6 +1619,11 @@ mod tests {
                             );
                         }
                     }
+                    if repetition.metrics.contains_key("queued_lateness_p99_ms") {
+                        let prompt =
+                            wyrd_capacity::experiment::Reading::quantile(&latencies, 0.99, 1e7);
+                        repetition.set("queued_lateness_p99_ms", prompt);
+                    }
                 }),
             )
             .await;
@@ -1554,26 +1636,33 @@ mod tests {
             );
             let engine = record.record.as_mut().expect("a record");
             engine.dirty = false;
-            engine.commit = "0123456789abcdef".to_owned();
+            commit.clone_into(&mut engine.commit);
             engine.build["profile"] = "dist".into();
             engine.host.os = "linux".to_owned();
             engine.host.fingerprint = host.to_owned();
-            if case.id == super::MIXED {
-                engine.controls.values.insert(
-                    "queue_reference".to_owned(),
-                    serde_json::json!({
-                        "status": "confirmed", "dirty": false, "solo_rate": 1_000.0,
-                        "submit_rate": 500.0,
-                    }),
-                );
-            }
             records.push(record);
         }
+        let solo = records.iter().find(|record| record.case == super::SOLO);
+        let reference =
+            crate::verification::reference::tests::confirmed(solo.expect("the solo case"));
+        let mixed = records
+            .iter_mut()
+            .find(|record| record.case == super::MIXED);
+        let engine = mixed.and_then(|mixed| mixed.record.as_mut());
+        let engine = engine.expect("the mixed case's record");
+        engine.steps[0]
+            .params
+            .insert("submit_rate".to_owned(), reference.submit_rate().into());
+        engine
+            .controls
+            .values
+            .insert("queue_reference".to_owned(), reference.control());
         records
     }
 
-    /// Verification history takes only a sweep measured on the designated
-    /// Linux host whose mixed case was offered a confirmed, clean reference;
+    /// Verification history takes only a sweep measured on the Linux host its
+    /// own commit designates, never one the working tree names, whose mixed
+    /// case carries every run that confirmed its queued rate;
     /// every file of a full one fits the history limit and renders the same
     /// table from there, and a comparison leaves a provisional mixed case out. A mixed case without any reference is UNMEASURED,
     /// never launched, and keeps its sweep local.
@@ -1586,7 +1675,27 @@ mod tests {
     async fn verification_history_needs_the_designated_host_and_a_confirmed_reference() {
         const DESIGNATED: &str = "designated host, 16 CPU / 64 GiB, linux";
         let root = tempfile::tempdir().expect("root");
-        let records = soak_records(DESIGNATED).await;
+        git(root.path(), &["init", "--quiet"]);
+        let commit = || {
+            git(
+                root.path(),
+                &["commit", "--quiet", "--allow-empty", "--message", "one"],
+            );
+            git(root.path(), &["rev-parse", "HEAD"])
+        };
+        let designate = |host: &str| {
+            let file = root.path().join(super::HOST_FILE);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+            std::fs::write(file, format!("{host}\n")).expect("designated");
+        };
+        let undesignated = commit();
+        designate("another host, 16 CPU / 64 GiB, linux");
+        git(root.path(), &["add", super::HOST_FILE]);
+        let elsewhere = commit();
+        designate(DESIGNATED);
+        git(root.path(), &["add", super::HOST_FILE]);
+        let here = commit();
+        let records = soak_records(DESIGNATED, &here).await;
         let solo = records
             .iter()
             .find(|record| record.case == super::SOLO)
@@ -1632,16 +1741,30 @@ mod tests {
         assert_eq!(swept.exit_code(), 0);
         assert_eq!(super::print_summary(&sweep, &swept), 0);
         let refused = |sweep: &Sweep| sweep.historical(&swept).expect_err("refused");
-        assert!(refused(&sweep).contains("no designated host"));
-        let designate = |host: &str| {
-            let file = root.path().join(super::HOST_FILE);
-            std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
-            std::fs::write(file, format!("{host}\n")).expect("designated");
+        let measured_from = |commit: &str| {
+            for name in swept.cases.iter().filter_map(|entry| entry.record.as_ref()) {
+                let file = sweep.directory.join(name);
+                let bytes = std::fs::read(&file).expect("saved");
+                let mut case: CaseRecord = serde_json::from_slice(&bytes).expect("a case");
+                commit.clone_into(&mut case.record.as_mut().expect("a record").commit);
+                std::fs::write(&file, serde_json::to_vec_pretty(&case).expect("json"))
+                    .expect("changed");
+            }
         };
+        // The working tree designates this host all along.
+        for (commit, why) in [
+            (undesignated.as_str(), "no designated host"),
+            (&elsewhere, "not the designated Linux host"),
+            ("unknown", "no measured commit"),
+            ("0123456789abcdef", "no designated host"),
+        ] {
+            measured_from(commit);
+            let said = refused(&sweep);
+            assert!(said.contains(why), "{commit}: {said}");
+        }
+        measured_from(&here);
         designate("another host, 16 CPU / 64 GiB, linux");
-        assert!(refused(&sweep).contains("not the designated Linux host"));
-        designate(DESIGNATED);
-        assert_eq!(sweep.historical(&swept).as_deref(), Ok("012345678"));
+        assert_eq!(sweep.historical(&swept).as_deref(), Ok(&here[..9]));
 
         let name = swept
             .cases
@@ -1651,20 +1774,107 @@ mod tests {
             .expect("a mixed record");
         let file = sweep.directory.join(name);
         let saved = std::fs::read(&file).expect("saved");
+        let original: serde_json::Value = serde_json::from_slice(&saved).expect("json");
+        let runs = "/record/controls/values/queue_reference/reference";
+        let source = original.pointer(&format!("{runs}/source")).expect("source");
+        let (none, source) = (serde_json::Value::Null, source.clone());
+        let another = "another host, build profile, clock or workload";
         for (pointer, value, why) in [
             ("/record/host/os", "macos".into(), "designated Linux host"),
             (
-                "/record/controls/values/queue_reference/status",
-                "provisional".into(),
-                "no independent repeat",
+                "/record/controls/values/queue_reference",
+                none.clone(),
+                "no complete",
+            ),
+            (runs, none.clone(), "no complete"),
+            (
+                &format!("{runs}/source/commit"),
+                none.clone(),
+                "no complete",
             ),
             (
-                "/record/controls/values/queue_reference/dirty",
+                &format!("{runs}/confirmed"),
+                none.clone(),
+                "no independent repeat",
+            ),
+            (&format!("{runs}/key/host/2"), "elsewhere".into(), another),
+            (&format!("{runs}/key/profile"), "release".into(), another),
+            (&format!("{runs}/key/clock"), "fast".into(), another),
+            (
+                &format!("{runs}/key/workload/workload_version"),
+                "assert-0".into(),
+                another,
+            ),
+            (&format!("{runs}/source/commit"), "".into(), "no source"),
+            (&format!("{runs}/source/record"), "".into(), "no source"),
+            (
+                &format!("{runs}/source/build/profile"),
+                none.clone(),
+                "no source",
+            ),
+            (&format!("{runs}/source/dirty"), true.into(), "dirty tree"),
+            (
+                &format!("{runs}/variation/1/dirty"),
                 true.into(),
                 "dirty tree",
             ),
+            (
+                &format!("{runs}/confirmed/repeat/seconds"),
+                0.0.into(),
+                "no work",
+            ),
+            (
+                &format!("{runs}/variation/1"),
+                source.clone(),
+                "do not confirm",
+            ),
+            (
+                &format!("{runs}/variation"),
+                serde_json::json!([]),
+                "do not confirm",
+            ),
+            (
+                &format!("{runs}/confirmed/repeat"),
+                source,
+                "do not confirm",
+            ),
+            (
+                &format!("{runs}/confirmed/repeat/completions"),
+                9_000.0.into(),
+                "do not confirm",
+            ),
+            (
+                &format!("{runs}/confirmed/repeat/build"),
+                serde_json::json!({ "profile": "dist", "server": "rebuilt" }),
+                "do not confirm",
+            ),
+            (
+                &format!("{runs}/confirmed/tolerance"),
+                0.5.into(),
+                "do not confirm",
+            ),
+            (
+                "/record/steps/0/params/submit_rate",
+                400.0.into(),
+                "half the rate",
+            ),
+            (
+                "/record/controls/values/queue_reference/submit_rate",
+                400.0.into(),
+                "half the rate",
+            ),
+            (
+                "/record/controls/values/queue_reference/solo_rate",
+                none.clone(),
+                "half the rate",
+            ),
+            (
+                "/record/controls/values/queue_reference/status",
+                "provisional".into(),
+                "half the rate",
+            ),
         ] {
-            let mut other: serde_json::Value = serde_json::from_slice(&saved).expect("json");
+            let mut other = original.clone();
             *other.pointer_mut(pointer).expect(pointer) = value;
             std::fs::write(&file, serde_json::to_vec(&other).expect("json")).expect("changed");
             let said = refused(&sweep);
@@ -1672,7 +1882,7 @@ mod tests {
         }
         std::fs::write(&file, &saved).expect("restored");
 
-        let published = sweep.publish(&swept, "012345678").expect("every file fits");
+        let published = sweep.publish(&swept, &here[..9]).expect("every file fits");
         let rendered = |directory: &std::path::Path| {
             summary::report(&directory.join(summary::SWEEP_FILE))
                 .expect("reads")

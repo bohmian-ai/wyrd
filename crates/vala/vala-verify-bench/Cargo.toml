@@ -19,6 +19,7 @@ bench = false
 [dependencies]
 async-trait = { workspace = true }
 hdrhistogram = { workspace = true }
+nix = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

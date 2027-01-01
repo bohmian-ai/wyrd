@@ -1268,6 +1268,7 @@ impl Bench {
         }
         if let (Some(streamed), Some(background)) = (streamed, background) {
             let opened_with = backlog(&first);
+            repetition.set("queued_opening", Reading::exact(opened_with));
             if opened_with > 0.0 {
                 repetition.invalid.push(format!(
                     "the window opened with {opened_with} queued items, not a drained queue"
@@ -2850,11 +2851,12 @@ fn credits(snapshot: &BenchmarkSnapshot) -> u64 {
 /// recorded before any was sent. Under `pace` it also waits for each
 /// submission's due slot; one held because the depth is full keeps that
 /// slot, is sent late once a credit makes room, and is never sent when none
-/// does by `stop`. It waits on that one count and never asks after an
-/// execution. A refused submission is not replaced, so its slot stays empty.
-/// Returns once every submission sent was answered, with each read of the
-/// paced stream's backlog: the submissions due by then less those credited,
-/// held ones included, by seconds into the window.
+/// does by `stop`. No submission starts at or after `stop` ([`dispatch`]),
+/// and one whose admission returns then is late. It waits on that one count
+/// and never asks after an execution. A refused submission is not replaced,
+/// so its slot stays empty. Returns once every submission sent was answered,
+/// with each read of the paced stream's backlog: the submissions due by then
+/// less those credited, held ones included, by seconds into the window.
 ///
 /// # Errors
 ///
@@ -2876,61 +2878,67 @@ async fn refill(
     let start = pace.map_or_else(Instant::now, |pace| pace.start);
     let every = (stop.saturating_duration_since(start) / TREND_SAMPLES).max(DRAIN_POLL / 10);
     let mut reads = tokio::time::interval_at(start + every, every);
-    let mut answered = |joined: Result<_, tokio::task::JoinError>| match joined {
-        Ok((sequence, latency_us, Ok(execution))) => {
-            measured.executions.push(Owed {
-                execution,
-                sequence,
-                op,
-                queued: true,
-            });
-            measured.record(latency_us, Ok(true), false);
+    let mut answered = |joined: Result<_, tokio::task::JoinError>| {
+        let (sequence, started) = match joined {
+            Ok((sequence, Some(started))) => (sequence, started),
+            Ok((_, None)) => return,
+            Err(_) => return measured.record(0, Err("panicked"), false),
+        };
+        let Started {
+            lateness_us,
+            latency_us,
+            late,
+            returned,
+        } = started;
+        if let Some(pace) = pace {
+            let offset = pace.due(0, sequence).saturating_duration_since(start);
+            let offset = u64::try_from(offset.as_micros()).unwrap_or(u64::MAX);
+            measured.lateness_us.push((offset, lateness_us));
         }
-        Ok((_, latency_us, Err(code))) => {
-            let code: String = code;
-            measured.record(latency_us, Err(&code), false);
+        let returned: Result<Submission, String> = returned;
+        match returned {
+            Ok(Submission::Queued(execution)) => {
+                measured.executions.push(Owed {
+                    execution: *execution.id(),
+                    sequence,
+                    op,
+                    queued: true,
+                });
+                measured.record(latency_us, Ok(true), late);
+            }
+            Ok(Submission::Recorded) => {
+                measured.record(latency_us, Err("recorded-not-queued"), late);
+            }
+            Err(code) => measured.record(latency_us, Err(&code), late),
         }
-        Err(_) => measured.record(0, Err("panicked"), false),
     };
-    let mut lateness_us = Vec::new();
     let mut count = Box::pin(server.recorded(&http, COMMITTED, committed));
     loop {
         let now = Instant::now();
-        // Every slot due before the window's end is sent if there is room,
-        // even one whose timer fired after it.
-        let due = match pace {
-            Some(pace) => pace.scheduled(now.min(stop).saturating_duration_since(start)),
-            None if now < stop => u64::MAX,
-            None => 0,
-        };
+        if now >= stop {
+            break;
+        }
+        let due = pace.map_or(u64::MAX, |pace| {
+            pace.scheduled(now.saturating_duration_since(start))
+        });
         let room = depth + committed.saturating_sub(opening);
         while sent < due.min(room) {
             let sequence = sent;
             sent += 1;
-            if let Some(pace) = pace {
-                let slot = pace.due(0, sequence);
-                let offset = slot.saturating_duration_since(start).as_micros();
-                lateness_us.push((u64::try_from(offset).unwrap_or(u64::MAX), micros(slot)));
-            }
+            let slot = pace.map_or(now, |pace| pace.due(0, sequence));
             let state = states[usize::try_from(sequence).unwrap_or(0) % states.len()].clone();
             tasks.spawn(async move {
-                let sending = Instant::now();
-                let submitted = with_benchmark_labels(QUEUED_CASE, phase, async {
-                    let run = state.run_for_card("model")?;
-                    let (verifier, inputs) = op.arrival(sequence);
-                    run.observe().submit(verifier, inputs).await
-                })
-                .await;
-                let submitted = match submitted {
-                    Ok(Submission::Queued(execution)) => Ok(*execution.id()),
-                    Ok(Submission::Recorded) => Err("recorded-not-queued".to_owned()),
-                    Err(error) => Err(error.code().to_owned()),
-                };
-                (sequence, micros(sending), submitted)
+                let run = state.run_for_card("model");
+                let (verifier, inputs) = op.arrival(sequence);
+                let call = Box::pin(with_benchmark_labels(QUEUED_CASE, phase, async {
+                    match run {
+                        Ok(run) => run.observe().submit(verifier, inputs).await,
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| error.code().to_owned())
+                }));
+                (sequence, dispatch(slot, stop, call).await)
             });
-        }
-        if now >= stop {
-            break;
         }
         let next = pace
             .filter(|_| sent < room)
@@ -2956,22 +2964,63 @@ async fn refill(
     while let Some(joined) = tasks.join_next().await {
         answered(joined);
     }
-    measured.lateness_us = lateness_us;
     Ok((measured, jobs))
+}
+
+/// One submission that started inside its window.
+struct Started<T> {
+    /// From its due slot until it started, microseconds.
+    lateness_us: u64,
+    /// From its start until it returned, microseconds.
+    latency_us: u64,
+    /// Whether it returned at or after the window's end.
+    late: bool,
+    /// What it returned.
+    returned: T,
+}
+
+/// Starts `call`, due at `slot`, unless the window ended at `stop`: then it
+/// is dropped unpolled and returns `None`. It reads the clock in the
+/// submission's own task immediately before the first poll, so a task the
+/// driver runs late is late by that wait too.
+async fn dispatch<T>(
+    slot: Instant,
+    stop: Instant,
+    call: impl Future<Output = T>,
+) -> Option<Started<T>> {
+    let started = Instant::now();
+    if started >= stop {
+        return None;
+    }
+    let returned = call.await;
+    let ended = Instant::now();
+    let micros = |from: Instant, to: Instant| {
+        u64::try_from(to.saturating_duration_since(from).as_micros()).unwrap_or(u64::MAX)
+    };
+    Some(Started {
+        lateness_us: micros(slot, started),
+        latency_us: micros(started, ended),
+        late: ended >= stop,
+        returned,
+    })
 }
 
 /// How fast a backlog grew over `samples`, its items by seconds into the
 /// window, as a share of the `offered` items a second: the least-squares
-/// slope, as the bounds two standard errors around it. Bounds on both sides
-/// of a limit cannot tell work in flight from a growing backlog, and leave
-/// it unproven; so do fewer than three samples, which have no spread.
-fn growth(samples: &[(f64, f64)], offered: f64) -> Reading {
+/// slope, as the bounds three standard errors around it; and whether it
+/// rises. Bounds wholly above zero establish sustained growth, 1, however
+/// small. Bounds that reach zero and stay within [`super::GROWTH_RESOLUTION`]
+/// rule it out, 0. Any other bounds cannot tell noise from growth, and give
+/// the interval of both. Fewer than three samples have no spread, so both
+/// readings are missing.
+fn growth(samples: &[(f64, f64)], offered: f64) -> [Reading; 2] {
     let count = samples.len() as f64;
     let mean = |of: fn(&(f64, f64)) -> f64| samples.iter().map(of).sum::<f64>() / count;
     let (at, items) = (mean(|sample| sample.0), mean(|sample| sample.1));
     let spread: f64 = samples.iter().map(|sample| (sample.0 - at).powi(2)).sum();
     if samples.len() < 3 || spread <= 0.0 || offered <= 0.0 {
-        return Reading::missing(format!("{} backlog reads show no trend", samples.len()));
+        let missing = || Reading::missing(format!("{} backlog reads show no trend", samples.len()));
+        return [missing(), missing()];
     }
     let slope = samples
         .iter()
@@ -2982,18 +3031,34 @@ fn growth(samples: &[(f64, f64)], offered: f64) -> Reading {
         .iter()
         .map(|sample| (sample.1 - items - slope * (sample.0 - at)).powi(2))
         .sum();
-    let error = 2.0 * (residual / (count - 2.0) / spread).sqrt();
-    // `bounded` widens its lower bound by one unit: a millionth of the rate.
+    let error = 3.0 * (residual / (count - 2.0) / spread).sqrt();
+    // In millionths of the rate: `bounded` widens its lower bound by one,
+    // and a slope under one is rounding.
     let unit = offered * 1e-6;
-    Reading::bounded((slope - error) / unit, (slope + error) / unit, 1e6)
-        .with_samples(samples.len() as u64)
+    let (low, high) = ((slope - error) / unit, (slope + error) / unit);
+    let rising = if low > 1.0 {
+        Reading::exact(1.0)
+    } else if high <= super::GROWTH_RESOLUTION * 1e6 {
+        Reading::exact(0.0)
+    } else {
+        Reading::bounded(0.0, 1.0, 1.0)
+    };
+    [Reading::bounded(low, high, 1e6), rising]
+        .map(|reading| reading.with_samples(samples.len() as u64))
 }
 
 /// Sets what a mixed window's queued stream offered, admitted and settled,
 /// apart from the direct calls beside it: `within` holds the commits of the
 /// window, `drained` adds its drain's, and `pace` is the schedule it was
 /// offered on over `window`. A backlog still growing in the window is its
-/// own reading, so a drain that later empties it changes nothing.
+/// own reading, so a drain that later empties it changes nothing, and an
+/// admission that returned in the drain is not outstanding at the window's
+/// end.
+///
+/// # Errors
+///
+/// Returns a workload error when the window's two snapshots are not two
+/// reads of one server process in order.
 fn set_stream(
     repetition: &mut Repetition,
     streamed: &Streamed,
@@ -3022,10 +3087,9 @@ fn set_stream(
         Reading::count(scheduled.saturating_sub(sent)),
     );
     repetition.set("queued_errors", Reading::count(measured.unexpected(None)));
-    repetition.set(
-        "queued_outstanding",
-        Reading::count(admitted.saturating_sub(settled)),
-    );
+    let held = admitted.saturating_sub(measured.late + settled);
+    repetition.set("queued_outstanding", Reading::count(held));
+    repetition.set("queued_seconds", Reading::exact(seconds));
     repetition.set(
         "queued_rate",
         Reading::exact(settled as f64 / seconds.max(f64::MIN_POSITIVE)),
@@ -3040,7 +3104,9 @@ fn set_stream(
         ("job_backlog", &streamed.jobs, pace.rate),
         ("scribe_backlog", &streamed.scribe, pace.rate + direct_rate),
     ] {
-        repetition.set(&format!("{id}_growth"), growth(samples, offered));
+        let [growth, rising] = growth(samples, offered);
+        repetition.set(&format!("{id}_growth"), growth);
+        repetition.set(&format!("{id}_rising"), rising);
         repetition.set(
             &format!("{id}_peak"),
             samples
@@ -4346,11 +4412,12 @@ mod tests {
 
     /// The mixed case judges both streams in every window. Its goals miss or
     /// stay unproven without invalidating it: sustained growth of a backlog
-    /// fails the rate, whatever a drain later empties, noise proves nothing,
-    /// a delayed start misses only the arrival goal, and one slow window
-    /// misses although the pooled percentile is fast. A missed slot, an
-    /// excessively late start, a stream short of its 1,000 samples, or an
-    /// error makes it INVALID instead.
+    /// fails the rate, however small and whatever a drain later empties,
+    /// noise proves nothing, a delayed start misses only the arrival goal,
+    /// and one slow window misses although the pooled percentile is fast. On
+    /// either stream a missed slot or a start-lateness p99 over 5 ms, a
+    /// stream short of its 1,000 samples, or an error makes it INVALID
+    /// instead; exactly 5 ms does not.
     ///
     /// # Panics
     ///
@@ -4364,7 +4431,11 @@ mod tests {
         const LAST: Phase = Phase::Repetition(2);
         fn backlog(items: fn(u32) -> f64) -> Reading {
             let samples: Vec<(f64, f64)> = (1..20).map(|at| (f64::from(at), items(at))).collect();
-            super::growth(&samples, 500.0)
+            let [_, rising] = super::growth(&samples, 500.0);
+            rising
+        }
+        fn lateness(micros: u64) -> Reading {
+            Reading::percentile(&vec![micros; 15_000], 0.99, 1e3)
         }
         fn p99(nanos: u64, samples: usize) -> Reading {
             let latencies = Distribution::of_durations(&vec![nanos; samples]).expect("durations");
@@ -4381,17 +4452,24 @@ mod tests {
             }
         }
         let missed = Some(Outcome::Missed);
-        let cases: [(&str, Change, Verdict, &str, Option<Outcome>); 10] = [
+        let cases: [(&str, Change, Verdict, &str, Option<Outcome>); 14] = [
             (
                 "a deep but flat backlog",
-                |window| window.set("job_backlog_growth", backlog(|_| 64.0)),
+                |window| window.set("job_backlog_rising", backlog(|_| 64.0)),
                 Verdict::Valid,
                 "",
                 None,
             ),
             (
-                "a backlog rising by 5% of the rate",
-                |window| window.set("job_backlog_growth", backlog(|at| f64::from(at) * 25.0)),
+                "a flat backlog that wavers by a job",
+                |window| window.set("job_backlog_rising", backlog(|at| f64::from(8 + at % 2))),
+                Verdict::Valid,
+                "",
+                None,
+            ),
+            (
+                "a backlog rising steadily by 0.4% of the rate",
+                |window| window.set("job_backlog_rising", backlog(|at| f64::from(at) * 2.0)),
                 Verdict::Valid,
                 "job-backlog",
                 missed,
@@ -4400,18 +4478,39 @@ mod tests {
                 "a noisy backlog",
                 |window| {
                     let noise = backlog(|at| if at % 2 == 0 { 0.0 } else { 400.0 });
-                    window.set("scribe_backlog_growth", noise);
+                    window.set("scribe_backlog_rising", noise);
                 },
                 Verdict::Valid,
                 "scribe-backlog",
                 Some(Outcome::Unsettled),
             ),
             (
-                "a submission held past the window",
+                "a queued submission never sent",
                 |window| window.set("queued_unsent", Reading::count(1)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+            (
+                "queued starts exactly 5 ms late",
+                |window| window.set("queued_lateness_p99_ms", lateness(5_000)),
                 Verdict::Valid,
-                "queued-sent",
-                missed,
+                "",
+                None,
+            ),
+            (
+                "queued starts over 5 ms late",
+                |window| window.set("queued_lateness_p99_ms", lateness(5_001)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+            (
+                "direct starts exactly 5 ms late",
+                |window| window.arrivals = Some(paced(0, 5_000.0)),
+                Verdict::Valid,
+                "",
+                None,
             ),
             (
                 "a delayed start",
@@ -4435,8 +4534,8 @@ mod tests {
                 None,
             ),
             (
-                "an excessively late start",
-                |window| window.arrivals = Some(paced(0, 60_000.0)),
+                "direct starts over 5 ms late",
+                |window| window.arrivals = Some(paced(0, 5_001.0)),
                 Verdict::Invalid,
                 "",
                 None,
@@ -4464,6 +4563,7 @@ mod tests {
                 Box::new(move |_, phase, window| {
                     window.arrivals = Some(paced(0, 100.0));
                     window.set("server_http_p99_ms", p99(300_000, 90_000));
+                    window.set("queued_lateness_p99_ms", lateness(100));
                     if phase == LAST {
                         change(window);
                     }
@@ -4494,12 +4594,44 @@ mod tests {
                 .reading("server_http_p99_ms");
             assert!(pooled.value.is_some_and(|p99| p99 < 0.5), "{what}");
         }
-        assert!(!super::growth(&[(1.0, 0.0), (2.0, 0.0)], 500.0).is_present());
+        let sparse = super::growth(&[(1.0, 0.0), (2.0, 0.0)], 500.0);
+        assert!(sparse.iter().all(|reading| !reading.is_present()));
+    }
+
+    /// A submission is as late as its task actually started it, one whose
+    /// task runs only after the window ended is never sent, and one answered
+    /// after the end is late.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a delayed dispatch hides its wait or sends past the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_submission_is_timed_where_it_starts() {
+        let slot = tokio::time::Instant::now();
+        let at = |ms: u64| slot + Duration::from_millis(ms);
+        let sent = std::sync::atomic::AtomicU64::new(0);
+        let call = || async {
+            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        for (woke, lateness_us, late) in [(0, 0, false), (7, 7_000, false), (9, 9_000, true)] {
+            tokio::time::sleep_until(at(woke)).await;
+            let started = super::dispatch(slot, at(woke + 2 + u64::from(!late)), call())
+                .await
+                .expect("it starts inside the window");
+            assert_eq!(
+                (started.lateness_us, started.latency_us, started.late),
+                (lateness_us, 2_000, late)
+            );
+        }
+        assert!(super::dispatch(slot, at(11), call()).await.is_none());
+        assert_eq!(sent.into_inner(), 3, "nothing is sent at the window's end");
     }
 
     /// A mixed window counts its queued stream apart from its direct calls:
     /// due submissions never sent, refusals by code, and executions admitted
-    /// but not settled by its end each show in their own reading.
+    /// but not settled by its end each show in their own reading, and one
+    /// admitted only in the drain is not outstanding at its end.
     ///
     /// # Panics
     ///
@@ -4510,7 +4642,7 @@ mod tests {
         let opening = wyrd_benchmark::snapshot();
         let mut measured = super::Measured::default();
         for sequence in 0..6 {
-            measured.record(1_000, Ok(true), false);
+            measured.record(1_000, Ok(true), sequence >= 4);
             measured.executions.push(super::Owed {
                 execution: wyrd_spec::ids::ExecutionId::new_v7(),
                 sequence,
@@ -4520,6 +4652,7 @@ mod tests {
         }
         measured.record(1_000, Err("WYRD_VERIFICATION_429_STAGING_FULL"), false);
         let closing = wyrd_benchmark::snapshot();
+        let seconds = (closing.taken_ns - opening.taken_ns) as f64 / 1e9;
         let drained = wyrd_capacity::capacity::Population::between(&opening, closing.clone())
             .expect("one process");
         let streamed = super::Streamed {
@@ -4545,12 +4678,14 @@ mod tests {
             ("queued_admitted", 6.0),
             ("queued_unsent", 3.0),
             ("queued_errors", 1.0),
-            ("queued_outstanding", 6.0),
+            ("queued_outstanding", 4.0),
+            ("queued_seconds", seconds),
+            ("job_backlog_rising", 0.0),
             ("job_backlog_peak", 64.0),
         ] {
             assert_eq!(window.reading(id).value, Some(expected), "{id}");
         }
-        assert!(!window.reading("scribe_backlog_growth").is_present());
+        assert!(!window.reading("scribe_backlog_rising").is_present());
         assert!(
             window
                 .observations
@@ -4559,6 +4694,43 @@ mod tests {
             "{:?}",
             window.observations
         );
+    }
+
+    /// A hosted case's `--profile` reaches its workload in the mode asked
+    /// for, which starts the client drivers of its own language, profiled.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a mode is lost or changed between the case and its plan,
+    /// or another SDK's driver would be profiled.
+    #[test]
+    fn a_profiled_case_profiles_its_server_and_sdk() {
+        use super::{Language, Level};
+        for (case, language) in [
+            ("direct-verify-assert-r3000", Language::Rust),
+            ("direct-verify-assert-python-r3000", Language::Python),
+            (
+                "direct-verify-assert-typescript-r3000",
+                Language::TypeScript,
+            ),
+        ] {
+            for (profile, mode) in crate::sweep::tests::PROFILES {
+                let arguments = crate::sweep::tests::planned(
+                    crate::cases::Category::Verification,
+                    case,
+                    profile,
+                );
+                let context = crate::levels::Context {
+                    level: Level::One,
+                    arguments: &arguments,
+                    root: std::path::Path::new("."),
+                };
+                let base = super::super::tests::base(Level::One);
+                let (_, bench) = super::super::hosted(&context, base).expect("it plans");
+                assert_eq!(bench.profile, mode, "{case} {profile:?}");
+                assert_eq!(bench.languages, [language].into(), "{case}");
+            }
+        }
     }
 
     /// A warmup is discarded only once its own work was right: an invalid

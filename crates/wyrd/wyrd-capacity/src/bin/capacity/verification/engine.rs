@@ -6,9 +6,10 @@
 //! engine, from admission until the result is built, over bounded in-memory
 //! hosts on a fixed number of worker threads. Each task runs one execution at
 //! a time, so a step's `clients` is the executions in progress. This driver
-//! only starts windows and reads the child's CPU and memory, so the child's
-//! CPU is the engine's and this process's is the driver's. Its executions are
-//! neither hosted requests nor durable jobs, and are never compared as them.
+//! only starts windows and reads the child's memory; the child reads its own
+//! CPU over the exact interval its tasks shared. So the child's CPU is the
+//! engine's and this process's is the driver's. Its executions are neither
+//! hosted requests nor durable jobs, and are never compared as them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -87,14 +88,9 @@ pub fn plan(context: &Context<'_>, mut base: Declaration) -> Result<Plan, String
             binary.display()
         )
     })?;
-    let declaration = declare(base);
     Ok(Plan {
-        workload: Box::new(EngineBench {
-            binary,
-            profile: crate::levels::profile(context.arguments)?,
-            process: None,
-        }),
-        declaration,
+        workload: Box::new(EngineBench::new(binary, context)?),
+        declaration: declare(base),
     })
 }
 
@@ -117,7 +113,7 @@ pub fn declare(mut base: Declaration) -> Declaration {
         ),
         (
             "workload",
-            "closed loop: each of `clients` tasks starts its next execution once the last one's verdict was read, all on one shared engine",
+            "closed loop: each of `clients` tasks starts its next execution once the last one's verdict was read, all on one shared engine over one shared interval; a task yields its worker after every 64 executions, so every task takes part; executions, seconds and engine CPU cover that interval",
         ),
         (
             "processes",
@@ -168,6 +164,11 @@ pub fn declare(mut base: Declaration) -> Declaration {
             "executions",
             "engine: executions started inside the window and answered after it; never counted as its work",
         ),
+        Metric::raw(
+            "idle_tasks",
+            "tasks",
+            "engine: tasks that started no execution inside the window, so fewer than `clients` took part",
+        ),
         Metric::raw("elapsed_mean_us", "µs", latency),
         Metric::raw("elapsed_p50_us", "µs", latency),
         Metric::raw("elapsed_p99_us", "µs", latency),
@@ -192,8 +193,16 @@ pub fn declare(mut base: Declaration) -> Declaration {
             "engine: answered executions its recording was not handed exactly once, counted as the difference of the two totals",
         ),
     ];
-    base.criteria = ["errors", "wrong", "repeated", "unrecorded"]
-        .map(|metric| Criterion::every(&format!("no-{metric}"), metric, &steps, Op::Le, 0.0))
+    base.criteria = ["errors", "wrong", "repeated", "unrecorded", "idle_tasks"]
+        .map(|metric| {
+            Criterion::every(
+                &format!("no-{}", metric.replace('_', "-")),
+                metric,
+                &steps,
+                Op::Le,
+                0.0,
+            )
+        })
         .into_iter()
         // Zero limits no latency: it only holds each window to the p99
         // sample floor.
@@ -208,6 +217,12 @@ pub fn declare(mut base: Declaration) -> Declaration {
 /// What the engine process executed in one window.
 #[derive(Debug, Deserialize)]
 struct Executed {
+    /// The shared interval's seconds.
+    seconds: f64,
+    /// CPU seconds the engine process used over it.
+    cpu_seconds: f64,
+    /// Tasks that started nothing inside it.
+    idle: u64,
     /// Executions answered inside the window.
     executions: u64,
     /// Executions answered after it.
@@ -227,16 +242,17 @@ struct Executed {
 }
 
 impl Executed {
-    /// The window of `seconds` these executions made.
+    /// The window these executions made, over the interval they shared.
     ///
     /// # Errors
     ///
     /// Returns a workload error for a histogram that cannot be rebuilt.
-    fn repetition(self, seconds: f64) -> Result<Repetition, ExperimentError> {
+    fn repetition(self) -> Result<Repetition, ExperimentError> {
         let latency =
             Distribution::restore(self.bounds, &self.latency).map_err(ExperimentError::workload)?;
         let mut repetition = Repetition {
-            seconds,
+            seconds: self.seconds,
+            server_cpu_seconds: Some(self.cpu_seconds),
             processes: vec![BINARY.to_owned()],
             memory_interval_ms: PEAK_SAMPLE_INTERVAL_MS,
             ..Repetition::default()
@@ -252,6 +268,7 @@ impl Executed {
         for (id, count) in [
             ("executions", self.executions),
             ("executions_after_window", self.late),
+            ("idle_tasks", self.idle),
             ("errors", self.errors.values().sum()),
             ("wrong", self.wrong),
             ("repeated", self.repeated),
@@ -280,6 +297,22 @@ struct EngineBench {
     profile: Option<ProfileMode>,
     /// The running engine process.
     process: Option<ForeignDriver>,
+}
+
+impl EngineBench {
+    /// The workload of `context`'s run over the engine process `binary`,
+    /// which starts only in [`Workload::prepare`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a malformed `--profile`.
+    fn new(binary: PathBuf, context: &Context<'_>) -> Result<Self, String> {
+        Ok(Self {
+            binary,
+            profile: crate::levels::profile(context.arguments)?,
+            process: None,
+        })
+    }
 }
 
 #[async_trait]
@@ -330,8 +363,9 @@ impl Workload for EngineBench {
         note
     }
 
-    /// Runs `step`'s concurrency for `window` and reads the engine process's
-    /// CPU over it. A warmup must execute as correctly as a measured window.
+    /// Runs `step`'s concurrency for `window`; the engine process reports its
+    /// own CPU over the interval its tasks shared. A warmup must execute as
+    /// correctly as a measured window.
     ///
     /// # Errors
     ///
@@ -355,12 +389,7 @@ impl Workload for EngineBench {
                 ExperimentError::workload(format!("step `{}` declares no concurrency", step.id))
             })?;
         let engine = process.pid;
-        let cpu = || {
-            (
-                process_cpu_seconds(engine),
-                process_cpu_seconds(std::process::id()),
-            )
-        };
+        let cpu = || process_cpu_seconds(std::process::id());
         let memory = PeakSampler::start(engine);
         let opened = cpu();
         let stop = Instant::now() + window;
@@ -371,9 +400,8 @@ impl Workload for EngineBench {
                 cpu()
             }
         );
-        let mut repetition = executed?.repetition(window.as_secs_f64())?;
-        repetition.server_cpu_seconds = elapsed(opened.0, stopped.0);
-        repetition.driver_cpu_seconds = elapsed(opened.1, stopped.1);
+        let mut repetition = executed?.repetition()?;
+        repetition.driver_cpu_seconds = elapsed(opened, stopped);
         match memory.finish() {
             Ok(memory) => {
                 repetition.peak_memory_bytes = Some(memory.peak);
@@ -411,7 +439,7 @@ mod tests {
     use serde_json::json;
     use wyrd_capacity::experiment::{Level, Repetition};
 
-    use super::{Executed, declare, selected};
+    use super::{EngineBench, Executed, declare, selected};
     use crate::verification::tests::base;
 
     /// The arguments of a run naming `steps`.
@@ -426,12 +454,13 @@ mod tests {
     /// Panics when the window cannot be read.
     fn window(executions: u64, recorded: u64, errors: serde_json::Value) -> Repetition {
         serde_json::from_value::<Executed>(json!({
+            "seconds": 10.25, "cpu_seconds": 41.0, "idle": 0,
             "executions": executions, "late": 2, "wrong": 0, "repeated": 0,
             "recorded": recorded, "errors": errors,
             "bounds": [1, 1_u64 << 42, 3], "latency": [[9_000, 1_500], [40_000, 500]],
         }))
         .expect("the engine process's answer")
-        .repetition(10.0)
+        .repetition()
         .expect("its histogram rebuilds")
     }
 
@@ -473,6 +502,7 @@ mod tests {
                 "no-wrong",
                 "no-repeated",
                 "no-unrecorded",
+                "no-idle-tasks",
                 "elapsed-samples"
             ]
         );
@@ -491,6 +521,11 @@ mod tests {
     #[test]
     fn windows_read_the_engine_process_answer() {
         let clean = window(2_000, 2_002, json!({}));
+        assert_eq!(
+            (clean.seconds, clean.server_cpu_seconds),
+            (10.25, Some(41.0)),
+            "the rate and the CPU share the engine's own interval"
+        );
         assert_eq!(clean.reading("executions").value, Some(2_000.0));
         assert_eq!(clean.reading("executions_after_window").value, Some(2.0));
         assert_eq!(clean.reading("unrecorded").value, Some(0.0));
@@ -515,5 +550,31 @@ mod tests {
             !window(1_999, 2_001, json!({})).invalid.is_empty(),
             "an untimed answer invalidates the window"
         );
+    }
+
+    /// A case's `--profile` reaches the engine process's own workload, which
+    /// samples that process's heap only when the mode asks for it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a mode is lost or changed between the case and its plan.
+    #[test]
+    fn a_profiled_case_profiles_the_engine_process() {
+        for (profile, mode) in crate::sweep::tests::PROFILES {
+            let arguments = crate::sweep::tests::planned(
+                crate::cases::Category::Verification,
+                "engine-verify-c64",
+                profile,
+            );
+            assert_eq!(selected(&arguments), Ok(true));
+            let context = crate::levels::Context {
+                level: Level::One,
+                arguments: &arguments,
+                root: std::path::Path::new("."),
+            };
+            context.known(&[], &[]).expect("the plan accepts it");
+            let bench = EngineBench::new("engine".into(), &context).expect("a workload");
+            assert_eq!(bench.profile, mode, "{profile:?}");
+        }
     }
 }

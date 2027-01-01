@@ -662,6 +662,8 @@ impl Profiler {
     /// Starts `program` on each of `targets`, a role and PID each, writing
     /// under `directory` and keeping the sampled executables under
     /// `symbols`. A PID listed twice is captured once, under its first role.
+    /// The measured process is the server, or the engine in a run without
+    /// one; targets that name neither are noted.
     ///
     /// Never fails: a directory that cannot be created or a profiler that
     /// cannot spawn becomes a note, and the run continues unprofiled.
@@ -679,10 +681,13 @@ impl Profiler {
             requested: true,
             symbols: symbols.to_path_buf(),
         };
-        if !targets.iter().any(|(role, _)| *role == Role::Server) {
+        if !targets
+            .iter()
+            .any(|(role, _)| matches!(role, Role::Server | Role::Engine))
+        {
             profiler
                 .notes
-                .push("no server process to profile".to_owned());
+                .push("no server or engine process to profile".to_owned());
         }
         if targets.is_empty() {
             return profiler;
@@ -1122,7 +1127,8 @@ mod tests {
 
     /// One CPU capture runs per process, named by its role, so the driver's
     /// capture never passes for the server's; a PID listed under both roles
-    /// is captured once; a step without a server notes it.
+    /// is captured once. An engine run is complete without a server; a step
+    /// with neither notes it, and so does a collector that is not installed.
     ///
     /// # Panics
     ///
@@ -1166,11 +1172,41 @@ mod tests {
         ready(&step, &[format!("cpu-server-{driver}.json.gz")]);
         assert_eq!(shared.finish().captures.len(), 1, "one capture per process");
 
+        let engine = Profiler::start(
+            &program,
+            &[(Role::Driver, driver), (Role::Engine, 1)],
+            &step,
+            &symbols,
+        );
+        ready(
+            &step,
+            &[
+                "cpu-engine-1.json.gz".to_owned(),
+                format!("cpu-driver-{driver}.json.gz"),
+            ],
+        );
+        let note = engine.finish();
+        assert!(note.complete, "an engine run owes no server: {note:?}");
+        assert_eq!(note.captures.len(), 2);
+
+        for measured in [
+            &[(Role::Engine, 1)][..],
+            &[(Role::Server, 1), (Role::Python, 2)],
+        ] {
+            let missing = directory.path().join("not-installed");
+            let note = Profiler::start(&missing, measured, &step, &symbols).finish();
+            assert!(!note.complete);
+            assert_eq!(note.notes.len(), measured.len(), "{note:?}");
+            assert!(note.notes.iter().all(|n| n.contains("did not start")));
+        }
+
         let alone = Profiler::start(&program, &[(Role::Driver, driver)], &step, &symbols);
         let note = alone.finish();
         assert!(!note.complete);
         assert!(
-            note.notes.iter().any(|n| n.contains("no server process")),
+            note.notes
+                .iter()
+                .any(|n| n.contains("no server or engine process")),
             "{note:?}"
         );
     }

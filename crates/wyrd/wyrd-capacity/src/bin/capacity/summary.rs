@@ -977,17 +977,20 @@ fn verified(
         .and_then(|case| case.record.as_ref())
     {
         let reference = record.controls.values.get("queue_reference");
-        // An aggregate holds only judged or derived work, so sum the windows.
+        // An aggregate holds only judged or derived work, so sum the windows,
+        // each over the seconds its completions were counted in.
         let windows = record
             .steps
             .first()
             .map_or(&[][..], |step| step.repetitions.as_slice());
-        let seconds: f64 = windows.iter().map(|window| window.seconds).sum();
-        let queued = windows
-            .iter()
-            .map(|window| exact(&window.reading("queued_verifications")))
-            .sum::<Result<f64, String>>()
-            .map(|completed| completed / seconds);
+        let sum = |metric: &str| {
+            windows
+                .iter()
+                .map(|window| exact(&window.reading(metric)))
+                .sum::<Result<f64, String>>()
+        };
+        let queued = sum("queued_verifications")
+            .and_then(|completed| Ok(completed / sum("queued_seconds")?));
         lines.push(format!(
             "{MIXED}: queued stream {} of {} offered, on a {} reference; direct usable result p99 {}, and {} alone",
             fixed(queued, 1, "verifications/s"),

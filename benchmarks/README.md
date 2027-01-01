@@ -191,12 +191,12 @@ judged in every window on its own; the first four are strict p99 limits:
 | `arrival-p99`: the call's due slot until its result is usable | `direct-verify-assert-*`, `mixed-*` | < 2 ms |
 | `server-http-p99`: the server's whole HTTP request, encoding included | `direct-verify-assert-*`, `mixed-*` | < 500 µs |
 | `agent-overhead-p99`: the execution less its model and tool time | canonical `direct-verify-*` | < 500 µs |
-| `queued-sent`: queued submissions due but never sent | `mixed-*` | 0 |
-| `job-backlog`, `scribe-backlog`: how fast the waiting jobs, or Scribe's pending records, grew inside the window | `mixed-*` | < 1% of the rate offered |
+| `job-backlog`, `scribe-backlog`: whether the waiting jobs, or Scribe's pending records, kept growing inside the window | `mixed-*` | no established growth |
 
 One window at or over the limit misses the goal. A reading whose bucket
-spans the limit leaves it unsettled; for a backlog that means the rate is
-unproven. A missed goal leaves the case VALID;
+spans the limit leaves it unsettled. A backlog misses at any growth its reads
+establish, however small. It is met only when they rule out growth above 0.2%
+of the rate offered; otherwise the rate is unproven. A missed goal leaves the case VALID;
 missing evidence makes it INVALID. Correctness and
 integrity checks and sample floors still judge every window, in the harness
 smoke too, and a failure makes the case INVALID. The full case report keeps
@@ -446,7 +446,9 @@ What each engine covers:
     resolved Verifier with no requirements through the production engine,
     from admission to the built result, on 16 worker threads, over bounded
     in-memory hosts. There is no server, SDK, PostgreSQL or Scribe, and each
-    task runs one execution at a time. `-c4`, `-c16` and `-c128` are
+    task runs one execution at a time. All tasks share one start and one end,
+    and the engine process reads its own CPU over that same interval. A task
+    that never got to execute makes the case INVALID. `-c4`, `-c16` and `-c128` are
     targeted. Read `rate` in executions/s, `elapsed_p99_us` and
     `cpu_us_per_execution`. `server CPU` and memory are the engine
     process's; its memory includes 16 bytes kept per execution to prove
@@ -474,10 +476,12 @@ What each engine covers:
   - **The mixed case.** `mixed-verify-assert-r3000` runs the
     `direct-verify-assert-r3000` load and paced queued submissions on one
     server at once, each with at most 64 outstanding. Its direct calls carry
-    the three latency goals; compare them with the direct case alone. The
-    queued stream has its own readings: `queued_scheduled`,
+    the three latency goals; compare them with the direct case alone. Each
+    stream alone makes the case INVALID with one submission never started in
+    the window or a start-lateness p99 over 5 ms. The queued stream has its own readings: `queued_scheduled`,
     `queued_admitted`, `queued_unsent`, `queued_errors`,
-    `queued_outstanding` at the window's end, `queued_rate`,
+    `queued_opening` and `queued_outstanding` at the window's two ends,
+    `queued_seconds`, `queued_rate`,
     `queued_after_window`, `queued_lateness_p99_ms`, `commit_p99_ms` and
     `queue_wait_p99_ms`. `job_backlog_growth` and `scribe_backlog_growth`
     are the trends of 19 reads inside the window, as shares of the rate
@@ -497,8 +501,8 @@ What each engine covers:
 
     Confirmation therefore takes at least four solo runs of one build, and a
     later build never changes the rate: it is measured against the original
-    pace. Every mixed record names the source, both rates and the status in
-    its `queue_reference` control. A provisional case is left out of
+    pace. Every mixed record carries both rates, the status and the whole
+    reference, every run included, in its `queue_reference` control. A provisional case is left out of
     `capacity compare` and of history. Without a reference, a mixed case is
     `UNMEASURED` and is not started; run the solo case first. To start
     over, delete the reference's file.
@@ -745,9 +749,12 @@ as not read. Run each rate with
 a rate with at least two independent runs that met every goal and none that
 missed one. The reading names the highest rate confirmed on all three, every
 tested rate above it that is not confirmed and why, and the next tested
-failure with each SDK's first missed goal and whether the server or that SDK
-limited it. The server's ceiling is unknown when nothing failed or a driver
-saturated first. It never starts a run.
+failure with each SDK's first missed goal and what the run shows limited it:
+the server when its own request time missed, that SDK when only the call did,
+and neither when only the arrival goal did, since the wait came before the
+call. The server's ceiling is unknown when nothing failed, when a driver
+saturated at or below the failing rate, or when no miss there was the
+server's. It never starts a run.
 
 A step's detail ends with its `diagnostics`: readings stored in each
 repetition as `diagnostic.<observation>.<stat>` (`count`, and `p50_us`,
@@ -835,9 +842,12 @@ published copy.
 
 Verification has two more conditions. Every case must have run on the
 designated Linux host: the one whose record fingerprint the committed file
-`benchmarks/verification-host` holds. Until a maintainer commits that file,
-no Verification sweep enters history. The mixed case must also have used a
-confirmed queue reference measured from a clean tree.
+`benchmarks/verification-host` holds in the measured commit; a copy in the
+working tree counts for nothing. Until a maintainer commits that file, no
+Verification sweep enters history. The mixed case's record must also prove its
+queued rate: its reference is for the same host, build profile, clock and
+workload, its runs are clean and confirm it again when replayed, and the rate
+offered is half the source's.
 
 To keep a run's records, commit them inside `benchmarks/history/` (on the
 `benchmark-records` branch) and push that branch. Never commit records on a

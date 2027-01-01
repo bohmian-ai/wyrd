@@ -105,10 +105,11 @@ pub const MIXED: &str = "mixed-verify-assert-r3000";
 /// The flag that names the saved queue reference a [`MIXED`] run submits by.
 pub const REFERENCE_FLAG: &str = "--queue-reference";
 
-/// Fastest a mixed window's backlog may grow, as a share of the work offered
-/// a second. Work in flight neither grows nor shrinks, so any steady growth
-/// above this is load the server does not keep up with.
-pub const GROWTH_LIMIT: f64 = 0.01;
+/// The finest backlog growth a mixed window must be able to rule out, as a
+/// share of the work offered a second. It excuses no growth: one the reads
+/// establish misses at any size. Reads too noisy to rule out growth above
+/// this prove nothing.
+pub const GROWTH_RESOLUTION: f64 = 0.002;
 
 /// Strict goal for a direct call's client p99s, from its invocation and from
 /// its due slot, milliseconds; equality misses.
@@ -301,6 +302,23 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
     if context.level == Level::One && engine::selected(context.arguments)? {
         return engine::plan(context, base);
     }
+    let (declaration, bench) = hosted(context, base)?;
+    Ok(Plan {
+        declaration,
+        workload: Box::new(bench),
+    })
+}
+
+/// The declaration and workload of a run through the server, as [`plan`]
+/// plans it.
+///
+/// # Errors
+///
+/// Returns what [`plan`] does.
+fn hosted(
+    context: &Context<'_>,
+    base: Declaration,
+) -> std::result::Result<(Declaration, run::Bench), String> {
     let mixed = named(context.arguments, MIXED)?;
     let valued: &[&str] = match context.level {
         Level::One if mixed => &[REFERENCE_FLAG],
@@ -331,16 +349,14 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
         judge: checked("model"),
         single: checked("assert"),
     };
-    Ok(Plan {
-        declaration,
-        workload: Box::new(run::Bench::new(
-            context.level,
-            logs,
-            bound,
-            crate::levels::profile(context.arguments)?,
-            languages,
-        )),
-    })
+    let bench = run::Bench::new(
+        context.level,
+        logs,
+        bound,
+        crate::levels::profile(context.arguments)?,
+        languages,
+    );
+    Ok((declaration, bench))
 }
 
 /// Whether `--steps` names `id`.
@@ -561,21 +577,26 @@ fn queued_metrics() -> Vec<Metric> {
 /// The metrics only the mixed step fills: its queued stream's own counts,
 /// apart from the direct calls `verifications` counts.
 fn mixed_metrics() -> Vec<Metric> {
-    let trend = "least-squares slope of 19 or more evenly spaced reads inside the window, as the two-standard-error bounds of its share of the work offered a second; the drain never changes it, and bounds on both sides of the limit leave the rate unproven";
+    let trend = "least-squares slope of 19 or more evenly spaced reads inside the window, as the three-standard-error bounds of its share of the work offered a second; the drain never changes it";
+    let rising = "1 when the whole growth interval is above zero, however small: the rate is not sustained; 0 when the interval reaches zero and stays within 0.002, the resolution; otherwise the interval 0 to 1, which leaves the rate unproven";
     [
         ("queued_verifications", "verifications", "server: queued completions committed inside the window; never added to the direct `verifications`"),
         ("queued_after_window", "verifications", "server: queued executions of the window whose completion committed in its drain"),
         ("queued_scheduled", "submissions", "client: queued submissions due inside the window at the reference's rate"),
         ("queued_admitted", "submissions", "client: queued submissions whose durable admission returned"),
-        ("queued_unsent", "submissions", "client: queued submissions due inside the window and never sent, because the step's depth stayed outstanding until it ended"),
+        ("queued_unsent", "submissions", "client: queued submissions due inside the window and not started before it ended, held by a full depth or dispatched too late; any makes the case INVALID"),
         ("queued_errors", "submissions", "client: refused queued submissions, also in `errors`"),
-        ("queued_outstanding", "executions", "queued executions admitted and not yet committed when the window ended; it opened with none"),
-        ("queued_rate", "verifications/s", "server: queued completions committed inside the window per second of it"),
-        ("queued_lateness_p99_ms", "ms", "client: p99 of how long after its due slot each queued submission was sent, waits for a full depth included"),
+        ("queued_outstanding", "executions", "queued executions whose admission returned before the window ended, less those committed by then; admissions that returned in the drain are left out"),
+        ("queued_opening", "executions", "server: queued items outstanding when the window opened; any makes the case INVALID"),
+        ("queued_seconds", "s", "server: seconds between the two snapshots `queued_verifications` was counted between"),
+        ("queued_rate", "verifications/s", "server: `queued_verifications` over `queued_seconds`"),
+        ("queued_lateness_p99_ms", "ms", "client: p99 from each queued submission's due slot until its public `submit` started, waits for a full depth or a delayed task included; over 5 ms makes the case INVALID"),
         ("submit_p99_ms", "ms", "client: p99 of the public `submit` until its durable admission returned"),
         ("job_backlog_growth", "share", trend),
+        ("job_backlog_rising", "share", rising),
         ("job_backlog_peak", "executions", "the most queued submissions due and not yet committed at any read, those held back included"),
         ("scribe_backlog_growth", "share", trend),
+        ("scribe_backlog_rising", "share", rising),
         ("scribe_backlog_peak", "records", "server: the most records pending in Scribe's outbox at any read"),
     ]
     .map(|(id, unit, boundary)| Metric::raw(id, unit, boundary))
@@ -1072,14 +1093,28 @@ fn direct(
         );
     }
     if mixed {
-        base.criteria.extend(
-            [
-                ("queued-sent", "queued_unsent", 0.0),
-                ("job-backlog", "job_backlog_growth", GROWTH_LIMIT),
-                ("scribe-backlog", "scribe_backlog_growth", GROWTH_LIMIT),
-            ]
-            .map(|(id, metric, limit)| Criterion::goal(id, metric, &mixes, Op::Le, limit)),
-        );
+        // The direct stream is the window's `arrivals`, which the runner
+        // holds to the same two rules.
+        let lateness_ms = base.validity.lateness_p99_us / 1e3;
+        base.criteria.extend([
+            Criterion::every("queued-sent", "queued_unsent", &mixes, Op::Le, 0.0),
+            Criterion::every(
+                "queued-lateness",
+                "queued_lateness_p99_ms",
+                &mixes,
+                Op::Le,
+                lateness_ms,
+            )
+            .percentile(99),
+            Criterion::goal("job-backlog", "job_backlog_rising", &mixes, Op::Le, 0.0),
+            Criterion::goal(
+                "scribe-backlog",
+                "scribe_backlog_rising",
+                &mixes,
+                Op::Le,
+                0.0,
+            ),
+        ]);
     }
     base
 }
@@ -1687,8 +1722,9 @@ mod tests {
     }
 
     /// The mixed step carries the direct step's goals and the queued step's
-    /// sample floors, judges each stream's backlog and unsent submissions as
-    /// goals, and takes its submission rate only from a queue reference.
+    /// sample floors, holds the queued stream's sends and their lateness as
+    /// strictly as the direct one's, judges each backlog as a goal, and takes
+    /// its submission rate only from a queue reference.
     ///
     /// # Panics
     ///
@@ -1724,7 +1760,8 @@ mod tests {
                 ("invocation-p99", true),
                 ("arrival-p99", true),
                 ("server-http-p99", true),
-                ("queued-sent", true),
+                ("queued-sent", false),
+                ("queued-lateness", false),
                 ("job-backlog", true),
                 ("scribe-backlog", true),
             ]

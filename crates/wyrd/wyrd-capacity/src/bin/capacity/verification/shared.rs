@@ -22,6 +22,42 @@ use crate::summary::{CaseRecord, SweepMode};
 /// Independent passing runs that confirm a rate for one SDK.
 const REPEATS: usize = 2;
 
+/// What a run's goals show about why it missed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// The server's own request time missed, which no SDK can cause.
+    Server,
+    /// The call took too long although the server answered in time.
+    Sdk,
+    /// The call and the server were both in time, so the wait was before the
+    /// call started: in the driver, which neither goal measures.
+    Start,
+    /// Another goal is unsettled or unjudged, so nothing is shown.
+    Unknown,
+}
+
+impl Limit {
+    /// What the outcomes `of` a run's goals show about its miss.
+    fn of(of: impl Fn(&str) -> Option<Outcome>) -> Self {
+        match (of("server-http-p99"), of("invocation-p99")) {
+            (Some(Outcome::Missed), _) => Self::Server,
+            (Some(Outcome::Met), Some(Outcome::Missed)) => Self::Sdk,
+            (Some(Outcome::Met), Some(Outcome::Met)) => Self::Start,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// How the report says it after the missed goal.
+    const fn says(self) -> &'static str {
+        match self {
+            Self::Server => "limited by the server",
+            Self::Sdk => "limited by its SDK",
+            Self::Start => "delayed before the call started, by neither its SDK nor the server",
+            Self::Unknown => "its limit is unknown",
+        }
+    }
+}
+
 /// What one run says about its rate.
 #[derive(Debug, Clone, PartialEq)]
 enum Found {
@@ -31,9 +67,8 @@ enum Found {
     Missed {
         /// The first missed goal, in declared order.
         goal: String,
-        /// Whether the server's own request time missed its goal, which no
-        /// SDK can cause.
-        server: bool,
+        /// What the run's other goals show caused it.
+        limit: Limit,
     },
     /// The run cannot tell.
     Unproven {
@@ -117,9 +152,12 @@ fn found(case: &CaseRecord, record: &Record, step: &StepRecord) -> Found {
     if let Some((goal, _)) = goals.iter().find(|goal| missed(goal)) {
         return Found::Missed {
             goal: (*goal).to_owned(),
-            server: goals
-                .iter()
-                .any(|goal| missed(goal) && goal.0 == "server-http-p99"),
+            limit: Limit::of(|id| {
+                goals
+                    .iter()
+                    .find(|goal| goal.0 == id)
+                    .and_then(|goal| goal.1)
+            }),
         };
     }
     match goals
@@ -317,9 +355,10 @@ fn read(cases: &[(String, CaseRecord)]) -> Result<String, String> {
 }
 
 /// The bracket `tested` establishes. The highest confirmed rate must lie
-/// below the lowest failing one, so a pass above a failure claims nothing. A
-/// driver that saturated first leaves the server's ceiling unknown, and so
-/// does a search in which nothing failed.
+/// below the lowest failing one, so a pass above a failure claims nothing. The
+/// server's ceiling is unknown when any run up to and at the failing rate
+/// saturated its driver, whatever else failed there; when nothing failed; and
+/// when no miss at the failing rate was the server's.
 fn bracket(tested: &BTreeMap<u64, BTreeMap<Language, Vec<Run>>>) -> String {
     let standings = |rate: u64| {
         Language::ALL.map(|language| {
@@ -342,7 +381,6 @@ fn bracket(tested: &BTreeMap<u64, BTreeMap<Language, Vec<Run>>>) -> String {
         || "Highest confirmed on all three SDKs: none\n".to_owned(),
         |rate| format!("Highest confirmed on all three SDKs: {rate}/s\n"),
     );
-    let mut saturated = None;
     for rate in tested
         .keys()
         .copied()
@@ -358,7 +396,6 @@ fn bracket(tested: &BTreeMap<u64, BTreeMap<Language, Vec<Run>>>) -> String {
                     Standing::Untested => "was not run".to_owned(),
                     Standing::Failed(_) => "failed".to_owned(),
                     Standing::Unproven(Found::Unproven { driver: true, .. }) => {
-                        saturated.get_or_insert(rate);
                         "saturated its driver".to_owned()
                     }
                     Standing::Unproven(_) => "is unproven".to_owned(),
@@ -372,26 +409,49 @@ fn bracket(tested: &BTreeMap<u64, BTreeMap<Language, Vec<Run>>>) -> String {
         let misses: Vec<String> = standings(rate)
             .into_iter()
             .filter_map(|(language, standing)| match standing {
-                Standing::Failed(Found::Missed { goal, server }) => Some(format!(
-                    "{} missed {goal}, limited by {}",
+                Standing::Failed(Found::Missed { goal, limit }) => Some(format!(
+                    "{} missed {goal}, {}",
                     language.name(),
-                    if *server { "the server" } else { "its SDK" }
+                    limit.says()
                 )),
                 _ => None,
             })
             .collect();
         let _ = writeln!(out, "Next tested failure: {rate}/s: {}", misses.join("; "));
     }
-    match (saturated, failed) {
-        (Some(rate), _) => {
-            let _ = writeln!(
-                out,
-                "Server ceiling: unknown: the driver saturated first, at {rate}/s"
-            );
+    let any = |rate: &u64, wanted: fn(&Found) -> bool| {
+        tested[rate]
+            .values()
+            .flatten()
+            .any(|run| wanted(&run.found))
+    };
+    let saturated = tested
+        .keys()
+        .filter(|rate| highest.is_none_or(|highest| **rate > highest))
+        .filter(|rate| failed.is_none_or(|failed| **rate <= failed))
+        .find(|rate| {
+            any(rate, |found| {
+                matches!(found, Found::Unproven { driver: true, .. })
+            })
+        });
+    let server = |found: &Found| {
+        matches!(
+            found,
+            Found::Missed {
+                limit: Limit::Server,
+                ..
+            }
+        )
+    };
+    let unknown = match (saturated, failed) {
+        (Some(rate), _) => format!("the driver saturated first, at {rate}/s"),
+        (None, None) => "no tested rate failed".to_owned(),
+        (None, Some(rate)) if !any(&rate, server) => {
+            format!("no miss at {rate}/s was the server's")
         }
-        (None, None) => out.push_str("Server ceiling: unknown: no tested rate failed\n"),
-        (None, Some(_)) => {}
-    }
+        (None, Some(_)) => return out,
+    };
+    let _ = writeln!(out, "Server ceiling: unknown: {unknown}");
     out
 }
 
@@ -464,6 +524,16 @@ mod tests {
             &mut self.runs.last_mut().expect("just pushed").1
         }
 
+        /// Adds an INVALID run of `sdk` at `rate` whose driver saturated.
+        fn saturates(&mut self, sdk: &str, rate: u64) {
+            let case = self.run(sdk, rate);
+            case.verdict = Verdict::Invalid;
+            case.reasons = vec!["the driver used 7 cores".to_owned()];
+            let record = case.record.as_mut().expect("a record");
+            let reason = Reason::new("driver.saturated", "the driver used 7 cores");
+            record.reasons.push(reason);
+        }
+
         /// Adds a VALID run of `sdk` at `rate` that missed `goals`.
         fn misses(&mut self, sdk: &str, rate: u64, goals: &[&str]) -> &mut CaseRecord {
             let case = self.run(sdk, rate);
@@ -475,6 +545,53 @@ mod tests {
             }
             case
         }
+    }
+
+    /// A miss of the arrival goal alone blames neither the SDK nor the
+    /// server, one beside an unsettled server goal names no limit, and a
+    /// driver that saturated at the failing rate itself leaves the server's
+    /// ceiling unknown although the server missed there too.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a miss is blamed on what its run did not show.
+    #[tokio::test(start_paused = true)]
+    async fn a_miss_is_blamed_only_on_what_the_run_shows() {
+        let mut saved = Saved::new().await;
+        saved.passes(3_000, 2);
+        saved.misses("python", 4_000, &["arrival-p99"]);
+        let report = read(&saved.runs).expect("evidence");
+        assert!(
+            report.contains("python missed arrival-p99, delayed before the call started, by neither its SDK nor the server\nServer ceiling: unknown: no miss at 4000/s was the server's\n"),
+            "{report}"
+        );
+
+        let unsettled = saved.misses("typescript", 4_000, &["invocation-p99"]);
+        let step = &mut unsettled.record.as_mut().expect("a record").steps[0];
+        for judgment in &mut step.criteria {
+            if judgment.criterion == "server-http-p99" {
+                judgment.outcome = Some(Outcome::Unsettled);
+            }
+        }
+        let report = read(&saved.runs).expect("evidence");
+        assert!(
+            report.contains("typescript missed invocation-p99, its limit is unknown\n"),
+            "{report}"
+        );
+
+        saved.misses("rust", 4_000, &["server-http-p99"]);
+        let report = read(&saved.runs).expect("evidence");
+        assert!(!report.contains("Server ceiling"), "{report}");
+        saved.saturates("python", 4_000);
+        let report = read(&saved.runs).expect("evidence");
+        assert!(
+            report.contains("rust missed server-http-p99, limited by the server"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Server ceiling: unknown: the driver saturated first, at 4000/s\n"),
+            "{report}"
+        );
     }
 
     /// The rate confirmed on every SDK is bracketed by the next tested
@@ -496,7 +613,7 @@ mod tests {
         for line in [
             "Highest confirmed on all three SDKs: 2000/s\n",
             "Not confirmed at 3000/s: python passed fewer than 2 times, typescript passed fewer than 2 times\n",
-            "Next tested failure: 4000/s: rust missed invocation-p99, limited by the server; python missed arrival-p99, limited by its SDK\n",
+            "Next tested failure: 4000/s: rust missed invocation-p99, limited by the server; python missed arrival-p99, delayed before the call started, by neither its SDK nor the server\n",
             "| 4000/s | python | missed arrival-p99 | server 0.50 of ",
         ] {
             assert!(report.contains(line), "{line} in {report}");
@@ -530,7 +647,7 @@ mod tests {
         let report = read(&saved.runs).expect("evidence");
         assert!(
             report.contains(
-                "SDKs: 2000/s\nNext tested failure: 3000/s: typescript missed invocation-p99"
+                "SDKs: 2000/s\nNext tested failure: 3000/s: typescript missed invocation-p99, limited by its SDK\nServer ceiling: unknown: no miss at 3000/s was the server's\n"
             ),
             "{report}"
         );
@@ -565,15 +682,7 @@ mod tests {
             "{report}"
         );
 
-        let saturated = saved.run("python", 4_000);
-        saturated.verdict = Verdict::Invalid;
-        saturated.reasons = vec!["the driver used 7 cores".to_owned()];
-        saturated
-            .record
-            .as_mut()
-            .expect("a record")
-            .reasons
-            .push(Reason::new("driver.saturated", "the driver used 7 cores"));
+        saved.saturates("python", 4_000);
         saved.misses("rust", 5_000, &["server-http-p99"]);
         let report = read(&saved.runs).expect("evidence");
         assert!(report.contains("SDKs: 3000/s\n"), "{report}");

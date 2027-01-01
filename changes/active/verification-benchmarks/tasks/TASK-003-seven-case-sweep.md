@@ -121,13 +121,49 @@ task: official benchmarks run later on Linux. Under that explicit exception:
 
 | Entry | Result | Evidence |
 |---|---|---|
-| 1 | New opt-in binary `verification-engine` in `vala-verify-bench` runs the real `VerificationEngine::execute` on 16 workers over bounded in-memory hosts. The driver runs it with no server, PostgreSQL, Docker or SDK. | `windows_account_for_every_execution` (1 and 64 tasks), `a_full_host_refuses_and_records_nothing`, `windows_read_the_engine_process_answer`, `engine_cases_run_without_postgres` |
-| 2 | `mixed-verify-assert-r3000`: direct and paced queued streams on one server, with separate readings, reconciliation and goals. | `the_mixed_step_judges_both_streams`, `the_mixed_case_separates_missed_goals_from_invalid_runs`, `a_queued_stream_accounts_for_every_due_submission` |
+| 1 | New opt-in binary `verification-engine` in `vala-verify-bench` runs the real `VerificationEngine::execute` on 16 workers over bounded in-memory hosts. The driver runs it with no server, PostgreSQL, Docker or SDK. | `windows_account_for_every_execution` (1 and 64 tasks), `late_tasks_share_the_one_interval`, `a_task_scheduled_after_the_end_starts_nothing`, `a_full_host_refuses_and_records_nothing`, `windows_read_the_engine_process_answer`, `engine_cases_run_without_postgres` |
+| 2 | `mixed-verify-assert-r3000`: direct and paced queued streams on one server, with separate readings, reconciliation and goals. | `the_mixed_step_judges_both_streams`, `the_mixed_case_separates_missed_goals_from_invalid_runs`, `a_queued_stream_accounts_for_every_due_submission`, `a_queued_submission_is_timed_where_it_starts` |
 | 3 | Saved queue reference per host, build profile, clock and workload. Two later runs fix the tolerance; the next within it confirms. Without a reference Mixed is `UNMEASURED` and not started. | `half_the_pooled_solo_rate_is_offered`, `only_an_independent_repeat_confirms_the_rate`, `one_run_counts_once`, `ineligible_and_mismatched_runs_set_no_rate` |
 | 4 | Seven routine cases on the fast clock; `--soak` adds six on the full one. Each SDK and the engine are built once and only when selected. | `soak_changes_only_the_clock_of_a_selection`, `category_listing_scripts_build_nothing` (call log per selection, with `--profile`), `a_run_uses_only_its_steps_languages` |
-| 5 | Verification history needs the designated Linux host and a confirmed clean reference. Gateway and Bifrost rules are unchanged. Comparison leaves provisional Mixed out. | `verification_history_needs_the_designated_host_and_a_confirmed_reference` (publishes all 13 Full cases with wide histograms under the 1 MiB limit and renders them), `eligible_sweeps_publish_compact_records_to_history` |
-| 6 | `capacity report` over several records brackets the highest rate all three SDKs share. | `a_confirmed_rate_is_bracketed_by_the_next_failure`, `a_pass_never_outranks_a_miss`, `unmatched_or_saturated_runs_leave_the_ceiling_unknown` |
-| 7 | Profiled cases start and capture only the processes they use, the `engine` role included. | `a_run_uses_only_its_steps_languages`, `client_captures_name_their_gaps`, the profiled rows of the launcher call log |
+| 5 | Verification history needs the Linux host the measured commit designates and a reference the record itself proves. Gateway and Bifrost rules are unchanged. Comparison leaves provisional Mixed out. | `verification_history_needs_the_designated_host_and_a_confirmed_reference` (publishes all 13 Full cases with wide histograms under the 1 MiB limit and renders them), `eligible_sweeps_publish_compact_records_to_history` |
+| 6 | `capacity report` over several records brackets the highest rate all three SDKs share. | `a_confirmed_rate_is_bracketed_by_the_next_failure`, `a_miss_is_blamed_only_on_what_the_run_shows`, `a_pass_never_outranks_a_miss`, `unmatched_or_saturated_runs_leave_the_ceiling_unknown` |
+| 7 | Profiled cases start and capture only the processes they use, the `engine` role included. | `a_run_uses_only_its_steps_languages`, `client_captures_name_their_gaps`, `a_profiled_case_profiles_the_engine_process`, `a_profiled_case_profiles_its_server_and_sdk`, `cpu_targets_keep_driver_and_server_roles_separate`, the profiled rows of the launcher call log |
+
+### Round 1 repairs
+
+The review of `1de47a4fe..66867b167` returned seven findings. All are fixed in
+`vala-verify-bench` and `wyrd-capacity`; no production crate changed.
+
+1. **Engine interval.** All tasks share one start and one end, and yield after
+   every 64 executions. The engine process reports that interval and its own
+   CPU over it. A task that started nothing makes the window INVALID
+   (`idle_tasks`). The test runs 64 tasks on one worker.
+2. **Queued validity.** `queued-sent` is now a validity rule, and
+   `queued-lateness` holds the queued p99 to the direct stream's 5 ms.
+   Lateness is read in the submission's own task, immediately before the SDK
+   call. Nothing starts at or after the window's end. Tests cover a miss,
+   5 ms and 5.001 ms on both streams, and a delayed task.
+3. **Backlog growth.** Growth established at three standard errors misses at
+   any size; the test uses 0.4% a second. Reads that cannot rule out 0.2%
+   leave the rate unproven. `queued_outstanding` leaves out admissions that
+   returned in the drain, and `queued_opening` is recorded. The summary
+   divides by `queued_seconds`, the interval the completions were counted in.
+4. **Profiles.** A case forwards `--profile` to its plan. An engine run is
+   complete with the engine process and no server. Tests cover `cpu`, `heap`,
+   `both`, bare and none for the engine and all three SDKs, and a collector
+   that is not installed.
+5. **History.** The designated host is read from the measured commit with
+   `git show`. Each Mixed record carries its whole reference. History checks
+   its key, sources and rates, and replays its runs to confirm it again. The
+   test uses a real repository and changes 25 fields one at a time.
+6. **Shared rate.** An arrival-only miss blames neither the SDK nor the
+   server. A driver that saturated at the failing rate itself, or no server
+   miss there, leaves the server's ceiling unknown.
+7. **Panics and docs.** A panicking engine task is an `Err`, `set_stream`
+   documents its errors, and the rustdoc of changed items was audited.
+
+Engine, Mixed and profiled cases have still not run live with these repairs;
+the Linux sweep covers them.
 
 ### Functional runs on debug binaries
 
@@ -153,17 +189,18 @@ A record test also found that the Mixed queued-rate line always read
 - No Linux host is designated yet. Until a maintainer commits its record
   fingerprint as `benchmarks/verification-host`, no Verification sweep enters
   history.
-- A backlog that grows by 1% or more of the offered rate fails the Mixed rate;
-  a noisy trend leaves it unproven.
+- Any established backlog growth fails the Mixed rate. Ruling growth out needs
+  reads precise to 0.2% of the offered rate; a noisier trend leaves it
+  unproven.
 - Confirming a queue reference takes at least four solo runs of one build.
 
 ### Checks
 
 | Command | Result |
 |---|---|
-| `cargo nextest run --locked -p vala-verify-bench -p wyrd-capacity -E 'not test(pg_)'` | 276 passed, 9 skipped |
+| `cargo nextest run --locked -p vala-verify-bench -p wyrd-capacity -E 'not test(pg_)'` | 282 passed, 9 skipped, after the Round 1 repairs |
 | `cargo clippy --locked -p vala-verify-bench -p wyrd-capacity --all-targets -- -D warnings` | clean |
-| `cargo check --locked -p wyrd-server -p wyrd-server-verification` | clean, without `bench` |
+| `cargo check --locked -p wyrd-server -p wyrd-server-verification` | clean, without `bench`, in Round 0; those crates are unchanged since |
 | `cargo tree` of `wyrd-capacity` (normal, build) | no `vala-*` crate |
 | `cargo tree` of `wyrd-server --features bench` (features) | no `test-support` or `test-utils` feature |
 | `scripts/checks/deps.sh`, `mise run check:workspace-hack` | pass |

@@ -214,8 +214,17 @@ impl Reference {
         self.source.rate() * SHARE
     }
 
+    /// The runs it rests on: source, variation, then the confirming repeat.
+    fn runs(&self) -> impl Iterator<Item = &Solo> {
+        std::iter::once(&self.source)
+            .chain(&self.variation)
+            .chain(self.confirmed.iter().map(|confirmed| &confirmed.repeat))
+    }
+
     /// The `queue_reference` control a mixed record carries: the source run
-    /// with its counted work, the rate it fixed, and whether it is confirmed.
+    /// with its counted work, the rate it fixed, whether it is confirmed, and
+    /// the whole `reference`, so the record proves its rate by itself
+    /// ([`qualifies`]).
     #[must_use]
     pub fn control(&self) -> Value {
         json!({
@@ -227,14 +236,8 @@ impl Reference {
             "source": self.source.record,
             "source_started_at": self.source.started_at,
             "source_commit": self.source.commit,
-            "dirty": self.source.dirty
-                || self.confirmed.as_ref().is_some_and(|confirmed| confirmed.repeat.dirty),
-            "key": self.key,
-            "confirmed_by": self.confirmed.as_ref().map(|confirmed| json!({
-                "repeat": confirmed.repeat.record,
-                "repeat_rate": confirmed.repeat.rate(),
-                "tolerance": confirmed.tolerance,
-            })),
+            "dirty": self.runs().any(|run| run.dirty),
+            "reference": self,
         })
     }
 
@@ -277,6 +280,83 @@ impl Reference {
         });
         format!("confirmed by {rate:.1} completions/s")
     }
+}
+
+/// Whether two rates are the same: equal but for the last digits a saved
+/// record's JSON may round.
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+}
+
+/// Checks that the mixed `record`, measured on `clock`, proves the queued
+/// rate it offered: it carries the whole reference, of its own host, build
+/// profile, clock and workload; each run of it names its record, a clean
+/// commit, its build profile and its counted work; replaying those runs
+/// confirms it again, by the same repeat within the same variation; and its
+/// step submitted at half the source's rate, as its control says.
+///
+/// # Errors
+///
+/// Returns the first of these it does not prove.
+pub fn qualifies(record: &Record, clock: Clock) -> Result<(), String> {
+    let control = record
+        .controls
+        .values
+        .get("queue_reference")
+        .ok_or("names no queue reference")?;
+    let reference: Reference = serde_json::from_value(control["reference"].clone())
+        .map_err(|error| format!("carries no complete queue reference: {error}"))?;
+    let Some(confirmed) = &reference.confirmed else {
+        return Err("offered a queued rate no independent repeat confirmed".to_owned());
+    };
+    if reference.key != Key::recorded(record, clock) {
+        return Err(
+            "offered a queued rate of another host, build profile, clock or workload".to_owned(),
+        );
+    }
+    for run in reference.runs() {
+        let named = !run.record.is_empty()
+            && !run.commit.is_empty()
+            && run.build["profile"].as_str() == reference.key.profile.as_deref();
+        if !named {
+            return Err("offered a queued rate whose runs name no source and build".to_owned());
+        }
+        if run.dirty {
+            return Err("offered a queued rate measured from a dirty tree".to_owned());
+        }
+        if !(run.rate().is_finite() && run.completions > 0.0 && run.seconds > 0.0) {
+            return Err("offered a queued rate whose runs counted no work".to_owned());
+        }
+    }
+    let mut replayed = Reference::new(reference.key.clone(), reference.source.clone());
+    for run in reference.runs().skip(1) {
+        replayed.observe(run.clone());
+    }
+    let again = replayed.variation == reference.variation
+        && replayed.confirmed.is_some_and(|again| {
+            again.repeat == confirmed.repeat && same(again.tolerance, confirmed.tolerance)
+        });
+    if !again {
+        return Err("offered a queued rate its own runs do not confirm".to_owned());
+    }
+    let offered = record
+        .steps
+        .iter()
+        .find(|step| step.id == super::MIXED)
+        .and_then(|step| step.params.get("submit_rate"));
+    let rates = [
+        (offered, reference.submit_rate()),
+        (control.get("submit_rate"), reference.submit_rate()),
+        (control.get("solo_rate"), reference.source.rate()),
+    ];
+    let matched = rates.into_iter().all(|(said, rate)| {
+        said.and_then(Value::as_f64)
+            .is_some_and(|said| same(said, rate))
+    });
+    if !matched || control["status"] != "confirmed" || control["dirty"] != false {
+        return Err("did not offer half the rate of the reference it names".to_owned());
+    }
+    Ok(())
 }
 
 /// Where one sweep's key keeps its reference.
@@ -441,6 +521,27 @@ pub mod tests {
     pub fn store(root: &std::path::Path, case: &CaseRecord) -> Store {
         let record = case.record.as_ref().expect("a record");
         Store::new(root, Key::recorded(record, Clock::Full))
+    }
+
+    /// The confirmed reference the solo `case` sources at 1,000 completions
+    /// a second, repeated three times within 2%, as a store saves and loads
+    /// it.
+    pub fn confirmed(case: &CaseRecord) -> Reference {
+        let root = tempfile::tempdir().expect("root");
+        let store = store(root.path(), case);
+        for (hours, rate) in (0..).zip([1_000.0, 1_000.0, 980.0, 985.0]) {
+            let mut run = case.clone();
+            run.started_at += Duration::hours(hours);
+            let step = &mut run.record.as_mut().expect("a record").steps[0];
+            for window in &mut step.repetitions {
+                let work = wyrd_capacity::experiment::Reading::exact(rate * window.seconds);
+                window.set("verifications", work);
+            }
+            store
+                .observe(&run, &format!("solo-{hours}.json"))
+                .expect("eligible");
+        }
+        store.load().expect("saved")
     }
 
     /// Solo runs of one build against one store.

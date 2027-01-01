@@ -2,6 +2,8 @@
 //!
 //! Pure Rust. No IO. No async. No PyO3. No HTTP clients.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 pub mod adapter;
 pub mod authoring;
 pub mod context;

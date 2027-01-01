@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{SkaldError, SkaldResult};
+
 /// Largest media payload, in decoded bytes, a Prompt accepts: the budget
 /// local path helpers read under and inline base64 bindings decode under.
 pub const MAX_MEDIA_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -381,6 +383,27 @@ impl schemars::JsonSchema for MediaFormat {
         let formats: Vec<&str> = Self::ALL.into_iter().map(Self::as_str).collect();
         schemars::json_schema!({ "type": "string", "enum": formats })
     }
+}
+
+/// Bytes the base64 `data` of media `name` decodes to. Text longer than any
+/// encoding within [`MAX_MEDIA_FILE_BYTES`] is measured without decoding it.
+///
+/// # Errors
+///
+/// Returns [`SkaldError::InvalidMediaType`] for undecodable base64.
+pub(crate) fn decoded_size(name: &str, data: &str) -> SkaldResult<u64> {
+    use base64::Engine;
+
+    let encoded = data.len() as u64;
+    if encoded > MAX_MEDIA_FILE_BYTES.div_ceil(3) * 4 {
+        return Ok(encoded / 4 * 3);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|_| {
+            SkaldError::InvalidMediaType(format!("media `{name}` data is not valid base64"))
+        })
 }
 
 #[cfg(test)]

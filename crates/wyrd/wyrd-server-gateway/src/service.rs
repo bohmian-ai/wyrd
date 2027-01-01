@@ -110,10 +110,14 @@ impl<'a> GatewayAdministration<'a> {
     ///
     /// # Retry
     /// Repeating the same document is safe and ends with the same source and
-    /// secret, whether or not the first call committed. Each repeat seals the
-    /// secret afresh, moves `rotated_at`, and audits another decision. It also
-    /// replaces a value another administrator wrote in between, so read the
-    /// credential back first when that matters.
+    /// secret, whether or not the first call committed. Each repeat audits
+    /// another decision and seals a `ManagedSecret` value afresh; an
+    /// environment or Vault source has nothing to seal. When the name is not
+    /// stored yet, as after a creation that never committed, the repeat creates
+    /// it with `rotated_at` unset. When it is stored, including by a first call
+    /// that did commit, the repeat counts as a rotation and sets `rotated_at`.
+    /// It also replaces a value another administrator wrote in between, so read
+    /// the credential back first when that matters.
     ///
     /// # Errors
     /// Returns a permission error when the caller lacks `gateway:write`,
@@ -985,8 +989,9 @@ impl<'a> GatewayAdministration<'a> {
     /// served, and recorded, the request.
     ///
     /// # Retry
-    /// Safe to repeat. Each call returns a new envelope for the same secret,
-    /// and only the one later written is ever used.
+    /// Safe to repeat. For a managed secret each call returns a new envelope of
+    /// the same value, and only the one later written is ever used. An
+    /// operator-owned source is only validated and always returns `None`.
     ///
     /// # Errors
     /// Returns the document, source and sealing errors of

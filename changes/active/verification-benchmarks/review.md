@@ -185,3 +185,9 @@ Open blocking findings returned to the writer:
   6. **REQ-018, 019 (Entries 3, 5):** Pilot/record qualification accepts arbitrary rates/clocks and inherits prior pilot decisions without checking method version; reversed-order confirmation checks opposite `reversed` flags without verifying distinct passes, actual opposite path order, matching deployments, or matching hardware.
   7. **REQ-015, 019 (Entries 1, 5):** Completed calls omit scheduled index and question index, and provider receipts record only a boolean recognition, preventing exact scheduled-sequence reconstruction and mismatch detection.
   8. **AGENTS.md Rustdoc & cleanup (`agent.rs`, `stack.rs`, `mod.rs`, `client.rs`, `corpus.rs`):** Interrupted `Remove` in `agent.rs` drops the stack before awaiting `down()` (breaking interrupted-cleanup guarantee), four missing rustdoc invariants/preconditions, and `TASK-005-gateway-leaderboard.md` elapsed time mismatch (276 s vs 230.44 s in clean smoke record).
+
+### TASK-005 Round 2 — `FIX_REQUIRED` (`9947d11e8..7fcb5250a`, repair `06e86a0aa..7fcb5250a`)
+
+- **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
+- **Verdict:** `FIX_REQUIRED` — Closed 7 of 8 Round 1 findings (#1, #2, #4, #5, #6, #7, #8) and confirmed `lint:workspace:governance` exits 0; 1 remaining blocking finding:
+  1. **R2-1 (REQ-016, REQ-018):** `leaderboard/main.rs:696-701` and `agent.rs:366-379` split the 60 s persistence deadline across `stopped.elapsed()` before sending `AwaitLogs` plus a second clock started after the agent receives the command, dropping command serialization/transport/scheduling delay from the 60 s boundary check.

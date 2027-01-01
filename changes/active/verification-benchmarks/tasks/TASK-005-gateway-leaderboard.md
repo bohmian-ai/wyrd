@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-015, REQ-016, REQ-017, REQ-018, REQ-019]
@@ -112,3 +112,79 @@ traffic. Keep it opt-in and independent of L2. Follow the [shared checks](README
    history or support performance claims. Keep competitors out of everyday
    builds, L1 and CI performance gates. Defer the actual Linux pilot,
    official measurements and publication.
+
+## Execution record
+
+**The macOS smoke passes. The Linux pilot, official runs and live memory
+collection are deferred to their separately authorized run.** No `dist`
+build, 200/s load or L1 sweep ran on the Mac. Wyrd was the shipped
+`scripts/build.sh` bundle with the `release-fast` profile and only the
+`cloud` feature. No production crate, L1 rule or `Cargo` file changed.
+
+**Entry 1 · comparison.** `leaderboard/corpus.rs` generates 20 questions
+whose messages and answer have known `o200k_base` counts (500, 1,500, 5,500
+and 500 in, 300 out); `check_tokens.py` counted the saved documents with the
+real tokenizer and agreed on all 20. The corpus digest is pinned in code.
+`a_load_is_timed_from_its_schedule` runs the real driver and provider on
+loopback, stalls the driver as the window opens and requires the delay to appear in its
+latency. `partial_frames_are_read_whole` and `an_unusable_answer_is_refused`
+cover split frames and wrong text, finish and usage. Timing reuses
+`gateway/schedule.rs`; L1's upstream is untouched.
+
+**Entry 2 · parity.** The smoke deployed all four real products. Each refused
+a wrong key with 401 and a working key without the model with 403, with no
+provider receipt. Each answered call joined one provider receipt carrying the
+provider credential and no caller key, and one persisted record with the right
+caller, model, outcome, duration and tokens and no body. Wyrd's records came
+through an authorized `bifrost.gateway.calls` query.
+
+Choices a reviewer should weigh:
+
+| Choice | Reason |
+|---|---|
+| Kong Gateway Enterprise 3.17, unlicensed | Open-source 3.9 estimates a stream's tokens (12,960 in and 0 out for 8,000 and 300), so its records cannot be reconciled |
+| nginx TCP proxy in front of Wyrd | The server refuses a plaintext bind beyond loopback; the proxy is counted in Wyrd's stack |
+| Wyrd native, others in containers | All use the host network, so none crosses a Docker bridge |
+| Request ids are UUIDv7 | Wyrd replaces any other id |
+
+**Entry 3 · pilot support.** Controlled records check each decision:
+`a_pilot_decides_one_common_rate` (missed arrivals, the 99% within 5 ms
+boundary, exhausted driver or provider, unstable warmup, logging backlog, one
+common half-rate retry for capacity only), `no_product_is_retuned_after_the_pilot`
+and `a_pilot_hides_its_times`. Driving agents over `ssh` on separate hosts,
+and the 10 min estimate, are untested.
+
+**Entry 4 · memory.** **Linux collection is unverified.** With a synthetic
+`/proc`, `a_sample_covers_every_process_of_the_stack_or_is_refused` and
+`the_peak_is_one_instants_complete_sum` check coverage and process peaks at
+different times. The collector check (shared mapping counted once, private
+allocation added, incomplete coverage refused) runs on the gateway host
+once at the start of every run; `unproven_memory_is_withheld` proves that a
+figure without it is withheld. The Mac reports memory unavailable.
+
+**Entry 5 · saved results.** `gateways_rank_by_mean_added_time` uses known
+timings. `one_fault_unranks_its_gateway_and_says_why` and
+`a_fault_of_the_control_or_run_unranks_everything` reload a record with one
+fault at a time. Separate boards, reversed-order agreement and refusal by
+`capacity report` and `compare` each have a test. `-- --report` on the smoke's
+record reproduced its saved tables.
+
+**Entry 6 · macOS smoke.** `mise run benchmark:gateway:leaderboard -- --smoke`
+exited 0: ten runs at 5/s, each 10 warmup and 25 measured calls, none missed;
+every gateway 100% logged in both modes; both tables unranked. Elapsed was
+276 s against 70 s of scheduled traffic. No container or volume of the
+run was left. The handoff names the run made on the final commit.
+
+Earlier smokes failed and exited 2, each unranking only the product at fault.
+The causes, all fixed in configuration or the driver, were Wyrd's plaintext
+bind, missing wrapping key, role name, log query and request id version, a
+malformed rather than wrong test key, and Kong's body limits and streamed
+token counts.
+
+**Open: one workspace governance failure.** `lint:workspace:governance` is not
+a required check of this task, but fails on `capacity/main.rs`: a changed
+crate root must opt in to the two Clippy complexity lints, and this task adds
+a module and a dispatch arm there. Opting in would lint the whole driver and
+fail functions across the L1, ClickBench and experiment code this task must
+not touch. Every other file changed here opts in and passes. The maintainer
+decides whether to ratchet the driver separately.

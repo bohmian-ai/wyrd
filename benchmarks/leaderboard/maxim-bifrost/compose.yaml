@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:16@sha256:33f923b05f64ca54ac4401c01126a6b92afe839a0aa0a52bc5aeb5cc958e5f20
+    network_mode: host
+    command: [postgres, -p, "15432", -c, listen_addresses=127.0.0.1, -c, max_connections=400]
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+    volumes: [data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -p, "15432", -U, gateway, -d, gateway]
+      interval: 1s
+      retries: 60
+  gateway:
+    image: maximhq/bifrost:v2.10.0@sha256:b10c0e416b5f893f12e9349bd6468cb9e98fd9c2ca24fdeaa1799c6c117b47fc
+    network_mode: host
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "18080"
+      BIFROST_ENCRYPTION_KEY: ${ADMIN_KEY}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+      PROVIDER_KEY: ${PROVIDER_KEY}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["${CONFIG_DIR}/config.json:/app/data/config.json:ro"]
+    depends_on: {postgres: {condition: service_healthy}}
+volumes:
+  data:

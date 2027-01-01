@@ -13,27 +13,26 @@
 //! - `profile <cpu-capture.json.gz> [thread-name]`: lists the functions each
 //!   sampled thread group of a CPU capture spends its samples in, from its
 //!   Samply symbol sidecar.
-//! - `results`: writes every recorded run of `benchmarks/history/` into one HTML
-//!   page at `target/benchmarks/results.html`, through
-//!   `mise run bench:results`.
+//! - `leaderboard ...`: `mise run benchmark:gateway:leaderboard` ([`leaderboard`]).
+//! - `results`: writes every recorded run of `benchmarks/history/` into one HTML page at
+//!   `target/benchmarks/results.html`, through `mise run bench:results`.
 //!
-//! Every case shares one runner (`wyrd_capacity::experiment`): a sealed
-//! declaration, quiet-host checks, warmup and three windows, judgment, a
-//! record, and exit 0 (VALID) or 2 (INVALID); a missed performance target is
-//! reported and never changes the exit. An L1 case runs on the case clock
-//! with its phase allowances and keeps its case record under
-//! `target/benchmarks/l1/<category>/<sweep>/`. `--profile [cpu|heap|both]`
-//! adds optional CPU captures and heap profiles of both the server and this
-//! driver (bare `--profile` is `both`), and `--allow-dirty` records a dirty
-//! source. Schema-3 experiment records of earlier L1 and L2 runs under
-//! `benchmarks/history/<engine>/<experiment>/` stay readable by `report`,
-//! `compare` and `results`; nothing here runs L2.
+//! Every case shares one runner (`wyrd_capacity::experiment`): a sealed declaration, quiet-host
+//! checks, warmup and three windows, judgment, a record, and exit 0 (VALID) or 2 (INVALID); a
+//! missed performance target is reported and never changes the exit. An L1 case runs on the
+//! case clock with its phase allowances and keeps its case record under
+//! `target/benchmarks/l1/<category>/<sweep>/`. `--profile [cpu|heap|both]` adds optional CPU
+//! captures and heap profiles of both the server and this driver (bare `--profile` is `both`),
+//! and `--allow-dirty` records a dirty source. Schema-3 experiment records of earlier L1 and L2
+//! runs under `benchmarks/history/<engine>/<experiment>/` stay readable by `report`, `compare`
+//! and `results`; nothing here runs L2.
 
 mod cases;
 mod clickbench;
 mod clickbench_compare;
 mod flags;
 mod gateway;
+mod leaderboard;
 mod levels;
 mod query;
 mod readback;
@@ -105,6 +104,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
             Some(category) => Box::pin(sweep::command(category, &rest(3), root)).await,
             None => 2,
         },
+        Some("leaderboard") => Box::pin(leaderboard::command(&rest(2), root)).await,
         Some("case") => Box::pin(sweep::case(arguments, root)).await,
         Some("report") if arguments.len() == 3 => match levels::report(Path::new(&arguments[2])) {
             Ok(report) => {

@@ -15,6 +15,7 @@ mise run benchmark:l1:bifrost-reads  # L1: the 12 routine Bifrost read cases
 mise run benchmark:l1:bifrost-reads -- --list-cases
 mise run benchmark:l1:verification -- --cases direct-verify-c64 --profile cpu
 mise run test:benchmark:l1           # one L1 smoke case per category
+mise run benchmark:gateway:leaderboard -- --smoke  # four AI gateways, unranked
 mise run bench:results               # every history record as one HTML page
 ```
 
@@ -257,6 +258,121 @@ without them (a history copy elsewhere, or `target/` removed) every
 measurement still renders and stays valid. Keeping a case record is timed once it is written,
 so that persistence time is saved in its sweep entry and the case report
 reads it from the sweep record beside it.
+
+## Gateway leaderboard
+
+The leaderboard sends one synthetic document workload through Wyrd, LiteLLM
+Proxy, Maxim Bifrost and Kong AI Gateway, and straight to the simulated
+provider as a control. It is separate from L1: its records never enter
+[history](#history), and `capacity report` and `capacity compare` refuse them.
+
+```bash
+# On this machine, with Docker: the whole workflow, never ranked.
+mise run benchmark:gateway:leaderboard -- --smoke
+
+# On Linux: find the common rate with rankings hidden, then measure at it.
+mise run benchmark:gateway:leaderboard -- --pilot \
+  --gateway-host <ssh> --provider-host <ssh> --zone <zone>
+mise run benchmark:gateway:leaderboard -- --official <pilot record.json> \
+  --gateway-host <ssh> --provider-host <ssh> --zone <zone> [--reversed]
+
+# The tables again, from one saved record or from both orders.
+mise run benchmark:gateway:leaderboard -- --report <record.json>... [--sort memory]
+```
+
+Each run saves `record.json`, `documents.json` (every message and answer) and
+`tables.md` under `target/benchmarks/leaderboard/<start>/`. It exits 0 when
+every path did all its work and 2 otherwise. There is no option to change the
+rate or workload, or to run or tune one product.
+
+### What each call does
+
+A call asks one of 20 fixed questions: 8,000 `o200k_base` tokens of system
+instructions (500), history (1,500), passages (5,500) and question (500).
+Every answer is 300 tokens. The counts cover message content, not a
+provider's framing tokens; `benchmarks/leaderboard/check_tokens.py` confirms
+them from a saved `documents.json`.
+
+| Mode | The simulated provider |
+|---|---|
+| Buffered | One JSON response at 1.18 s |
+| Streaming | First content at 200 ms, 49 more chunks 20 ms apart, then usage and `[DONE]` |
+
+Calls leave on a fixed schedule over kept-alive connections, whatever the
+answers do, and every time runs from the scheduled send.
+
+| Run | Rate | Warmup + measured | Hosts |
+|---|---|---|---|
+| `--smoke` | 5/s | 2 s + 5 s | One machine |
+| `--pilot`, `--official` | 200/s, or 100/s after one capacity retry | 10 s + 30 s | Three, Linux, one zone |
+
+### What each path must prove
+
+A path is deployed once from `benchmarks/leaderboard/<path>/`, with every
+secret generated for the run. A wrong key must get a 401 and a working key
+without access to the model a 403, both before the provider receives
+anything. Then buffered runs, its logs drain, streaming runs, its logs
+drain, and the stack is removed before the next starts.
+
+Each call's request id joins four accounts of it: the schedule, the
+provider's receipt, the checked answer and the gateway's persisted record. A
+gateway must send the provider its own credential and never a caller's key,
+and within 60 s of the load ending must hold exactly one record per call with
+the right caller, model, outcome, duration and tokens and no message body.
+Records are read from where an operator reads them: Wyrd's through an
+authorized `bifrost.gateway.calls` query, the others' from PostgreSQL or the
+collector's file, never from a counter.
+
+| Gateway | Runs as | Persists calls in |
+|---|---|---|
+| Wyrd | The shipped `wyrd-server`, without `bench`, beside PostgreSQL and a same-host nginx TCP proxy | Bifrost |
+| LiteLLM Proxy | Containers: proxy, PostgreSQL | PostgreSQL |
+| Maxim Bifrost | Containers: gateway, PostgreSQL | PostgreSQL |
+| Kong AI Gateway | Containers: gateway, Vector | Vector's file |
+
+Every image is pinned by digest. Caching, retries, fallback, sampling and
+optional tracing are off. All four write their records asynchronously, so a
+crash can lose the newest; the record lists each product's disclosures.
+
+### How the tables rank
+
+The buffered table ranks by mean added time to the complete answer, the
+streaming table by mean added time to first content. Added time is the
+gateway's mean less the control's mean in the same run. Client p50 and p99
+stand beside the control's and are never subtracted.
+
+Records that differ in method version, workload, rate or clock get separate
+boards. A gateway with any fault, or whose control has one, is listed
+unranked with each reason. Smoke and pilot records never rank, and a pilot's
+times are hidden. Two gateways whose means differ by less than 0.25 ms or
+three standard errors are `inconclusive` until passes in both orders agree;
+run the second with `--reversed` and give `--report` both records.
+
+Memory is the peak sampled PSS of the whole stack: every 500 ms the collector
+sums `/proc/<pid>/smaps_rollup` over the gateway, its workers, databases and
+log services, and keeps the highest complete sum. A shorter peak can go
+unseen. One unreadable process, or a collector that fails its own check on
+that host, withholds the figure. It is unavailable on macOS.
+
+### Linux hosts
+
+The driver runs where the command does and starts agents over `ssh` on the
+other two. Each host needs this checkout and its built binaries at the same
+path; build once with `mise run bench:build:leaderboard` and copy. The gateway
+host has 16 vCPUs and 32 GiB, Docker and `python3`, and its agent needs
+root to read other users' `smaps_rollup`.
+
+A pilot prints its decision, recomputed whenever its record is read:
+
+| Decision | Meaning |
+|---|---|
+| `freeze` | Every path held the rate: run `--official` with this record |
+| `retry` | Only capacity fell short: repeat with `--pilot --after <record>` at half the rate for every path |
+| `repair` | A host, driver, provider, control or configuration was at fault: fix it and pilot again |
+| `stop` | Half the rate also exceeded capacity |
+
+An official run, and a halved pilot, refuse a product whose version, images
+or configuration differ from the pilot's.
 
 ## Prerequisites
 

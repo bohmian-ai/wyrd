@@ -956,6 +956,19 @@ export RUSTFLAGS="-C force-frame-pointers=yes"
 cargo build --locked -p vala-verify-bench --bin verification-engine
 """
 
+[tasks."bench:build:leaderboard"]
+hide = true
+description = "Builds what the Gateway leaderboard runs: the shipped wyrd-server through scripts/build.sh (`cloud` features, embedded SPA, never `bench`) staged at target/leaderboard/release, then the capacity driver in its own cargo build so its `bench` recorder never unifies into that server. WYRD_LEADERBOARD_BUILD_PROFILE names the Cargo profile of both: `dist`, the published one, by default; `release-fast`, without LTO, is what a local smoke uses."
+run = """
+profile="${WYRD_LEADERBOARD_BUILD_PROFILE:-dist}"
+WYRD_PROFILE="$profile" WYRD_BUILD_STAGE_DIR=target/leaderboard scripts/build.sh bundle
+cargo build --locked --profile "$profile" -p wyrd-capacity --bin capacity
+"""
+
+[tasks."benchmark:gateway:leaderboard"]
+description = "Compares Wyrd, LiteLLM Proxy, Maxim Bifrost, Kong AI Gateway and a provider-only control on one synthetic document workload, buffered and streaming, and writes two tables from the saved record under target/benchmarks/leaderboard/. `-- --smoke` proves the whole workflow on this machine with Docker, unranked; `-- --report <record>...` regenerates the tables; `-- --pilot` and `-- --official <pilot record>` run on separate Linux hosts and are never part of a gate."
+run = "scripts/benchmarks/leaderboard.sh"
+
 [tasks."bench:build:sdks"]
 hide = true
 description = "Builds both local diagnostic SDK modules, one after the other."

@@ -18,6 +18,8 @@
 //! the pools run at the server's defaults. Every other setting is the server's
 //! default.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod os;
 
-pub use os::{HostLoad, MemoryReadings, PEAK_SAMPLE_INTERVAL_MS, PeakSampler};
+pub use os::{HostLoad, MemoryReadings, PEAK_SAMPLE_INTERVAL_MS, PeakSampler, self_cpu_seconds};
 pub use wyrd_dev_fixtures::metrics::{Histogram, Metrics};
 
 use futures_util::{StreamExt as _, TryStreamExt as _};

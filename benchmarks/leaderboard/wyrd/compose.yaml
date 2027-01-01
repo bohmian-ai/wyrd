@@ -1,0 +1,27 @@
+# PostgreSQL and the same-host proxy for the shipped `wyrd-server`, which runs
+# as a native process and serves plaintext on loopback only.
+# Roles and grants are the two-login setup every Wyrd deployment performs.
+services:
+  postgres:
+    image: postgres:16@sha256:33f923b05f64ca54ac4401c01126a6b92afe839a0aa0a52bc5aeb5cc958e5f20
+    network_mode: host
+    command: [postgres, -p, "15432", -c, listen_addresses=127.0.0.1, -c, max_connections=400]
+    environment:
+      POSTGRES_DB: wyrd
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ${CONFIG_DIR}/roles.sql:/docker-entrypoint-initdb.d/1-roles.sql:ro
+      - ${REPOSITORY}/scripts/postgres/test-database-setup.sql:/docker-entrypoint-initdb.d/2-setup.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -p, "15432", -U, admin, -d, wyrd]
+      interval: 1s
+      retries: 60
+  proxy:
+    image: nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    network_mode: host
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["${CONFIG_DIR}/proxy.conf:/etc/nginx/nginx.conf:ro"]
+volumes:
+  data:

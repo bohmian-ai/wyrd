@@ -1,0 +1,44 @@
+_format_version: "3.0"
+services:
+  - name: documents
+    url: ${PROVIDER_URL}
+    retries: 0
+    routes:
+      - name: doc-model
+        paths: ["/v1/chat/completions"]
+        protocols: [http]
+        strip_path: false
+        # Nginx passes streamed content on as it arrives.
+        response_buffering: false
+    plugins:
+      - name: key-auth
+        config: {key_names: [x-api-key], hide_credentials: true}
+      - name: acl
+        config: {allow: [doc-model], hide_groups_header: true}
+      - name: ai-proxy
+        config:
+          route_type: llm/v1/chat
+          auth: {header_name: Authorization, header_value: "Bearer ${PROVIDER_KEY}"}
+          logging: {log_statistics: true, log_payloads: false}
+          model:
+            provider: openai
+            name: doc-model
+            options: {upstream_url: "${PROVIDER_URL}/v1/chat/completions"}
+      - name: http-log
+        config: {http_endpoint: "http://127.0.0.1:19880/", method: POST, content_type: application/json}
+consumers:
+  - username: caller-0
+    keyauth_credentials: [{key: "${CALLER_0}"}]
+    acls: [{group: doc-model}]
+  - username: caller-1
+    keyauth_credentials: [{key: "${CALLER_1}"}]
+    acls: [{group: doc-model}]
+  - username: caller-2
+    keyauth_credentials: [{key: "${CALLER_2}"}]
+    acls: [{group: doc-model}]
+  - username: caller-3
+    keyauth_credentials: [{key: "${CALLER_3}"}]
+    acls: [{group: doc-model}]
+  - username: outsider
+    keyauth_credentials: [{key: "${OUTSIDER}"}]
+    acls: [{group: other-model}]

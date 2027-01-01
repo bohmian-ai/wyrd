@@ -1,0 +1,13 @@
+data_dir: /var/lib/vector
+sources:
+  kong:
+    type: http_server
+    address: 127.0.0.1:19880
+    decoding: {codec: json}
+sinks:
+  calls:
+    type: file
+    inputs: [kong]
+    path: /var/lib/vector/calls.ndjson
+    encoding: {codec: json}
+    buffer: {type: disk, max_size: 268435488, when_full: block}

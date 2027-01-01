@@ -1,0 +1,151 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "encryption_key": "env.BIFROST_ENCRYPTION_KEY",
+  "client": {
+    "drop_excess_requests": false,
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "enforce_auth_on_inference": true,
+    "allow_direct_keys": false,
+    "logging_headers": []
+  },
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "name": "provider",
+          "value": "env.PROVIDER_KEY",
+          "models": [
+            "doc-model",
+            "other-model"
+          ],
+          "weight": 1.0
+        }
+      ],
+      "network_config": {
+        "base_url": "${PROVIDER_URL}",
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 30,
+        "allow_private_network": true
+      }
+    }
+  },
+  "governance": {
+    "virtual_keys": [
+      {
+        "id": "caller-0",
+        "name": "caller-0",
+        "value": "${CALLER_0}",
+        "is_active": true,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1.0,
+            "allowed_models": [
+              "doc-model"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "caller-1",
+        "name": "caller-1",
+        "value": "${CALLER_1}",
+        "is_active": true,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1.0,
+            "allowed_models": [
+              "doc-model"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "caller-2",
+        "name": "caller-2",
+        "value": "${CALLER_2}",
+        "is_active": true,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1.0,
+            "allowed_models": [
+              "doc-model"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "caller-3",
+        "name": "caller-3",
+        "value": "${CALLER_3}",
+        "is_active": true,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1.0,
+            "allowed_models": [
+              "doc-model"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "outsider",
+        "name": "outsider",
+        "value": "${OUTSIDER}",
+        "is_active": true,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1.0,
+            "allowed_models": [
+              "other-model"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "config_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "127.0.0.1",
+      "port": "15432",
+      "user": "gateway",
+      "password": "env.DATABASE_PASSWORD",
+      "db_name": "gateway",
+      "ssl_mode": "disable"
+    }
+  },
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "127.0.0.1",
+      "port": "15432",
+      "user": "gateway",
+      "password": "env.DATABASE_PASSWORD",
+      "db_name": "gateway",
+      "ssl_mode": "disable"
+    }
+  }
+}

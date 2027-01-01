@@ -14,6 +14,12 @@ whoever runs it.
   Verification, and Gateway's `--pace`.
   Run ClickBench through `mise run benchmark:bifrost:clickbench -- <flags>`
   (which owns `bench:build` and the `16 vCPU / 32 GiB` pod limits).
+- Run the [Gateway leaderboard](README.md#gateway-leaderboard) through
+  `mise run benchmark:gateway:leaderboard`. On macOS run only `-- --smoke`;
+  a pilot or official run needs the maintainer's authorization and its Linux
+  hosts. Paste its tables verbatim from `tables.md` or `-- --report`. Never
+  rank, quote or compare a smoke's times, tune one product, or copy its
+  records into history.
 - Use the L1 vocabulary: a **case** is one declared workload, fixture and
   load; a **sweep** is one category invocation over selected cases; a
   **phase** is part of a case's lifecycle; a **window** is one measured

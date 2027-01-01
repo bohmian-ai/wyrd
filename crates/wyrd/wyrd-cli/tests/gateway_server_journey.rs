@@ -893,7 +893,7 @@ async fn built_in_deployment_is_put_without_a_document() {
 
 /// Mistral and Meta are each configured by one command, beside a tenant
 /// provider of the same name and then beside each other. A missing key and a
-/// credential of the custom or the other built-in provider are refused without
+/// credential the custom or the other built-in deployment uses are refused without
 /// changing anything, and success adds only the redacted pair.
 ///
 /// # Panics
@@ -912,17 +912,17 @@ async fn mistral_and_meta_are_put_without_a_document() {
     let token = admin.jwt().expect("admin jwt").to_owned();
     let endpoint = server.base_url().expect("server is bound");
     let dir = tempfile::tempdir().expect("tempdir");
-    let own = |name: &str| {
-        json!({"name": format!("own-{name}"), "provider": name,
-            "source": {"managed_secret": {"secret": "sk-own"}}})
-    };
     for name in ["mistral", "meta"] {
-        let file = document(dir.path(), "own.json", &own(name));
-        ok_json(&gateway(
-            endpoint,
-            &token,
-            &["credential", "put", "--file", &file],
-        ));
+        let own = json!({
+            "credentials": [{"name": format!("own-{name}"), "provider": name,
+                "source": {"managed_secret": {"secret": "sk-own"}}}],
+            "deployments": [{"name": format!("{name}-own"),
+                "adapter": {"openai_compatible": {"base_url": "https://models.acme.example/v1"}},
+                "auth": {"bearer": {"credential": format!("own-{name}")}}}],
+        });
+        let file = document(dir.path(), "own.json", &own);
+        let args = ["deployment", "put", "--file", &file];
+        ok_json(&gateway(endpoint, &token, &args));
     }
 
     let mut foreign = vec!["own-mistral", "own-meta"];

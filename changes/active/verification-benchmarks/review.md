@@ -93,26 +93,15 @@ Advisory notes preserved for Linux baseline work: official Linux runs remain
 outstanding; actual held queue depth stayed below 64 and throughput declined
 across windows.
 
-## TASK-002 · Gateway L1 (Round 1)
+## TASK-002 · Gateway L1 (Round 2)
 
-**FIX_REQUIRED** on `aa3a52366..6194d3346cfbcd6326e15b946e5d95056168ce60`
-(`vb/task-002`). Reviewed read-only by Astra 6.3 medium (`wyrd-task-review`)
-under the maintainer's explicit macOS implementation-only exception.
+**FIX_REQUIRED** on `aa3a52366..bd02f91aa4a75b29dbae34c007c355dacba1ab7b`
+(`vb/task-002`). Reviewed read-only by Astra 6.3 medium (`wyrd-task-review`).
+Findings 1, 2, 4, 5, and the Entry 5 heap-inspection exception are closed;
+one defect remains:
 
-Open blocking findings returned to the writer:
-1. **REQ-007, REQ-014 (Entries 3, 5):** Paced start lateness is recorded before
-   spawning the request task instead of at the actual request-start boundary.
-2. **REQ-007, REQ-008, REQ-014 (Entries 4, 5):** `Samples::arrivals` merges
-   missed and capped counts and drops the sent-arrival lateness distribution.
-3. **REQ-013, REQ-014 (Entries 1, 3):** Buffered and streaming validators can
-   accept corrupted content or out-of-order stream frames when marker, length,
-   and frame counts still match.
-4. **REQ-007, REQ-013, REQ-014 (Entries 1, 3, 4):** Gateway drain timer starts
-   after in-flight requests finish (excluding client drain time from the 60 s
-   limit), and a zero-outstanding scrape arriving after expiry passes.
-5. **REQ-007, REQ-008 (Entry 4):** A case invalidated during persistence stays
-   VALID in its standalone case JSON and remains accepted by direct
-   `capacity compare`.
-6. **Evidence gap (Entry 5):** Readable live and cumulative allocation bytes and
-   objects for server and driver heap captures in `20270101t133111880z` were not
-   inspected via `pprof` / `go tool pprof`.
+- **REQ-014 (Finding 3 remaining):** `gateway/workload.rs:655-726` splits SSE
+  events at blank lines but interprets each `data:` line within an event as an
+  independent JSON frame, so a missing event separator (`\n\ndata: ` → `\ndata: `)
+  still passes as `Outcome::Answered`. Validate each complete SSE event as a
+  single payload and add a real-fixture negative test for a missing separator.

@@ -93,15 +93,31 @@ Advisory notes preserved for Linux baseline work: official Linux runs remain
 outstanding; actual held queue depth stayed below 64 and throughput declined
 across windows.
 
-## TASK-002 · Gateway L1 (Round 2)
+## TASK-002 · Gateway L1
 
-**FIX_REQUIRED** on `aa3a52366..bd02f91aa4a75b29dbae34c007c355dacba1ab7b`
-(`vb/task-002`). Reviewed read-only by Astra 6.3 medium (`wyrd-task-review`).
-Findings 1, 2, 4, 5, and the Entry 5 heap-inspection exception are closed;
-one defect remains:
+**PASS** on `aa3a52366..327985ea285f00ae0e9e412210419c0e80456af5` (`vb/task-002`,
+Round 3 repair review). Reviewed read-only by Astra 6.3 medium
+(`wyrd-task-review`) under the maintainer's explicit exception that macOS is
+used for implementation and functional verification while official benchmark
+sweeps, `samply`, and `pprof` inspection run later on Linux.
 
-- **REQ-014 (Finding 3 remaining):** `gateway/workload.rs:655-726` splits SSE
-  events at blank lines but interprets each `data:` line within an event as an
-  independent JSON frame, so a missing event separator (`\n\ndata: ` → `\ndata: `)
-  still passes as `Outcome::Answered`. Validate each complete SSE event as a
-  single payload and add a real-fixture negative test for a missing separator.
+All five Round 1 blocking findings (`aa3a52366..6194d3346`) and the Round 2
+SSE-framing defect (`bd02f91aa`) are closed with zero production server changes:
+1. **Closed (REQ-007, REQ-014):** Paced start lateness measures from scheduled
+   arrival to actual request start; unstarted arrivals count as missed; 5 ms
+   passes and 6 ms invalidates.
+2. **Closed (REQ-007, REQ-008, REQ-014):** Separate `missed` and `capped` counts
+   and each window's lateness histogram survive serialization and `capacity report`.
+3. **Closed (REQ-013, REQ-014):** Buffered content matches byte-for-byte, stream
+   events validate as single SSE payloads (rejecting missing separators and
+   garbage lines), and chunks/stop/usage/`[DONE]` enforce strict ordering.
+4. **Closed (REQ-007, REQ-013, REQ-014):** Gateway drain timer and 60 s limit
+   anchor to admission stop (`drained-in-time`), failing on delayed client
+   completion, delayed settlement, or post-expiry scrapes.
+5. **Closed (REQ-007, REQ-008):** Direct `capacity report` and `capacity compare`
+   on individual case files apply the adjacent sweep's final persistence
+   disposition.
+6. **Closed under maintainer exception (Entry 5):** Both heap `.pb.gz` captures
+   exist and pass gzip integrity checks; `pprof` semantic inspection, `samply`
+   CPU profiling, five-case `dist` Fast/Full sweeps, and unpaced Full readback
+   remain deferred to Linux.

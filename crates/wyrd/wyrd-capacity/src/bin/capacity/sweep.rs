@@ -2,7 +2,8 @@
 //!
 //! A sweep runs its resolved cases one at a time. Each case is a fresh
 //! process of this binary (`capacity case ...`) under the repository
-//! PostgreSQL wrapper, with its own named Compose project and its own
+//! PostgreSQL wrapper (an engine case, which runs no server, without one),
+//! with its own named Compose project and its own
 //! temporary root for server storage and WAL, so no server, database,
 //! storage, client, SDK or provider state outlives it. The case process runs
 //! the engine plan of exactly that case through the shared runner on the
@@ -43,6 +44,8 @@ use crate::summary::{
     self, CASE_PROTOCOL, CaseRecord, CaseStatus, Cleanup, PROTOCOL_VERSION, SUMMARY_FILE,
     SWEEP_FILE, SWEEP_PROTOCOL, SweepEntry, SweepMode, SweepRecord,
 };
+use crate::verification::reference::{self, SOLO, Store};
+use crate::verification::{MIXED, REFERENCE_FLAG};
 
 /// Where sweeps keep their records, under the repository root.
 const SWEEPS: &str = "target/benchmarks/l1";
@@ -53,6 +56,10 @@ const SMOKE_SWEEPS: &str = "target/benchmarks/smoke/l1";
 /// The largest file history accepts: the pre-commit `check:file-size`
 /// limit, 1 MiB.
 const HISTORY_FILE_LIMIT: u64 = 1 << 20;
+
+/// The committed file that holds the host fingerprint of the one Linux host
+/// whose Verification sweeps enter history.
+const HOST_FILE: &str = "benchmarks/verification-host";
 
 /// The wrapper that owns each case's PostgreSQL.
 const POSTGRES: &str = "scripts/postgres/with-test-postgres.sh";
@@ -93,6 +100,9 @@ pub struct Sweep {
     /// The Docker client that lists and removes each case's Compose
     /// resources.
     pub docker: PathBuf,
+    /// Where the queue reference of this host, build and clock is kept, for
+    /// a Verification sweep that measures or uses it.
+    pub reference: Option<Store>,
 }
 
 impl Sweep {
@@ -125,6 +135,32 @@ impl Sweep {
             stamp,
             program: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("capacity")),
             docker: PathBuf::from("docker"),
+            reference: None,
+        }
+    }
+
+    /// Why `unit` cannot be offered its load: a mixed case without a saved
+    /// queue reference. `None` for every other unit.
+    fn unmeasured(&self, unit: &[Case]) -> Option<String> {
+        if unit.iter().all(|case| case.id != MIXED) {
+            return None;
+        }
+        match &self.reference {
+            Some(store) => store.load().err(),
+            None => Some("no queue reference is known to this sweep".to_owned()),
+        }
+    }
+
+    /// Takes `record`, a VALID solo queued case kept as `name`, into the
+    /// queue reference and prints what it changed. A run that may not
+    /// calibrate changes nothing and stays VALID.
+    fn calibrate(&self, record: &CaseRecord, name: &str) {
+        if let Some(store) = &self.reference {
+            let path = self.directory.join(name).display().to_string();
+            match store.observe(record, &path) {
+                Ok(changed) => eprintln!("queue reference: {changed}"),
+                Err(refused) => eprintln!("queue reference: unchanged: {refused}"),
+            }
         }
     }
 
@@ -156,7 +192,9 @@ impl Sweep {
     /// keeping each case record and the sweep record after every case, and
     /// returns the sweep record. `launch` returns one case record per case
     /// of its unit, in order. A shared case its process never started is
-    /// NOT RUN with its record's reasons. A case whose cleanup is not
+    /// NOT RUN with its record's reasons. A VALID solo queued case updates
+    /// the queue reference before the next case starts; a mixed case without
+    /// one is UNMEASURED and never launched. A case whose cleanup is not
     /// confirmed stops admission: every later case is NOT RUN with the
     /// reason. An interrupt does the same.
     pub async fn supervise<F, Fut>(
@@ -184,6 +222,19 @@ impl Sweep {
                     family: case.family.to_owned(),
                     case: case.id.to_owned(),
                     status: CaseStatus::NotRun,
+                    record: None,
+                    reasons: vec![reason.clone()],
+                    persist_seconds: None,
+                }));
+                continue;
+            }
+            if let Some(reason) = self.unmeasured(&unit) {
+                eprintln!("l1 {}: UNMEASURED: {reason}", self.category.name());
+                entries.extend(unit.iter().map(|case| SweepEntry {
+                    selector: case.selector(),
+                    family: case.family.to_owned(),
+                    case: case.id.to_owned(),
+                    status: CaseStatus::Unmeasured,
                     record: None,
                     reasons: vec![reason.clone()],
                     persist_seconds: None,
@@ -223,6 +274,12 @@ impl Sweep {
                     case.selector(),
                     entry.status.label()
                 );
+                if case.id == SOLO
+                    && entry.status == CaseStatus::Valid
+                    && let Some(name) = &entry.record
+                {
+                    self.calibrate(&record, name);
+                }
                 if !record.cleanup.confirmed {
                     stopped = Some(format!(
                         "not started: cleanup of `{}` could not be confirmed within its teardown allowance",
@@ -281,7 +338,9 @@ impl Sweep {
     /// The commit of a sweep that may enter history, or why it may not:
     /// a standard routine sweep (no `--cases`, `--profile` or `--pace`)
     /// on the full clock, whose every case is VALID and was measured from
-    /// the same clean commit in a `dist` build.
+    /// the same clean commit in a `dist` build. A Verification sweep must
+    /// also have run on the designated host and submitted its mixed load by
+    /// a confirmed queue reference ([`Sweep::qualified`]).
     ///
     /// # Errors
     ///
@@ -326,6 +385,10 @@ impl Sweep {
                     engine.build["profile"].as_str().unwrap_or("unnamed")
                 ));
             }
+            if self.category == Category::Verification {
+                self.qualified(&engine)
+                    .map_err(|reason| format!("{name} {reason}"))?;
+            }
             commits.insert(engine.commit);
         }
         match commits.into_iter().collect::<Vec<_>>().as_slice() {
@@ -335,6 +398,38 @@ impl Sweep {
                 "its cases were measured from several commits: {several:?}"
             )),
         }
+    }
+
+    /// Checks what only a Verification record must prove to enter history:
+    /// it was measured on the Linux host [`HOST_FILE`] designates, and a
+    /// mixed one was offered a confirmed queue reference's rate, measured
+    /// and repeated from a clean tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns which of them it does not prove.
+    fn qualified(&self, engine: &Record) -> Result<(), String> {
+        let designated = std::fs::read_to_string(self.root.join(HOST_FILE))
+            .map_err(|_| format!("names no designated host: {HOST_FILE} does not hold one yet"))?;
+        if engine.host.os != "linux" || engine.host.fingerprint != designated.trim() {
+            return Err(format!(
+                "was measured on `{}`, not the designated Linux host `{}`",
+                engine.host.fingerprint,
+                designated.trim()
+            ));
+        }
+        if engine.steps.iter().all(|step| step.id != MIXED) {
+            return Ok(());
+        }
+        let reference = engine.controls.values.get("queue_reference");
+        let control = |name: &str| reference.and_then(|reference| reference.get(name));
+        if control("status").is_none_or(|status| status != "confirmed") {
+            return Err("offered a queued rate no independent repeat confirmed".to_owned());
+        }
+        if control("dirty").is_none_or(|dirty| dirty != false) {
+            return Err("offered a queued rate measured from a dirty tree".to_owned());
+        }
+        Ok(())
     }
 
     /// Copies the sweep record, its case records and its [`SUMMARY_FILE`],
@@ -400,8 +495,8 @@ impl Sweep {
     }
 
     /// Runs `unit`, one case or the shared cases ([`Case::units`]) whose
-    /// first is the `n`th, as one process under the PostgreSQL wrapper and
-    /// returns one case record per case: started only when its Compose
+    /// first is the `n`th, as one process, under the PostgreSQL wrapper
+    /// unless the case runs no server ([`Case::hosted`]), and returns one case record per case: started only when its Compose
     /// project does not yet exist, stopped when it has not begun teardown
     /// by its envelope's cutoff (setup through drain: 510 s, 900 s for
     /// writes; a unit's setup once plus each case's warmup, measurement
@@ -433,7 +528,11 @@ impl Sweep {
         let artifacts = self.directory.join(&name);
         let storage = artifacts.join("tmp");
         let record_path = artifacts.join("engine-record.json");
-        let project = format!("wyrd-l1-{}-{n}", self.stamp);
+        let project = if case.hosted() {
+            format!("wyrd-l1-{}-{n}", self.stamp)
+        } else {
+            String::new()
+        };
         let started_at = Utc::now();
         let clock = Instant::now();
         let mut reasons: Vec<String> = Vec::new();
@@ -473,11 +572,15 @@ impl Sweep {
             .iter()
             .map(|case| format!("{}/{}", case.family, case.id))
             .collect();
-        let mut command = tokio::process::Command::new(self.root.join(POSTGRES));
+        let mut command = if case.hosted() {
+            let mut wrapped = tokio::process::Command::new(self.root.join(POSTGRES));
+            wrapped.arg("--").arg(&self.program).env(PROJECT, &project);
+            wrapped
+        } else {
+            tokio::process::Command::new(&self.program)
+        };
         command
             .current_dir(&self.root)
-            .arg("--")
-            .arg(&self.program)
             .args(["case", self.category.name(), &selectors.join(",")])
             .arg("--record")
             .arg(&record_path)
@@ -486,7 +589,6 @@ impl Sweep {
             .args(["--started", &started_at.timestamp_millis().to_string()])
             .args(["--clock", self.clock.name()])
             .args(&self.forwarded)
-            .env(PROJECT, &project)
             .env("TMPDIR", &storage)
             .process_group(0)
             .kill_on_drop(true);
@@ -495,6 +597,11 @@ impl Sweep {
         }
         if self.mode == SweepMode::Smoke {
             command.arg("--smoke");
+        }
+        if case.id == MIXED
+            && let Some(store) = &self.reference
+        {
+            command.arg(REFERENCE_FLAG).arg(store.path());
         }
         let cutoff = clock
             + Duration::from_secs(
@@ -735,7 +842,7 @@ fn record_has(reasons: &[String], message: &str) -> bool {
 /// # Errors
 ///
 /// Returns why the directory, write or sync failed.
-fn keep(directory: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+pub(crate) fn keep(directory: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let fail = |error: std::io::Error| format!("{}: {error}", directory.display());
     std::fs::create_dir_all(directory).map_err(fail)?;
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(fail)?;
@@ -774,7 +881,8 @@ async fn stop(
 }
 
 /// The containers, volumes and networks Compose project `project` still
-/// has, asked of `docker` by `deadline`.
+/// has, asked of `docker` by `deadline`. An empty `project` has none and
+/// asks nothing.
 ///
 /// # Errors
 ///
@@ -785,8 +893,11 @@ async fn compose_resources(
     project: &str,
     deadline: Instant,
 ) -> Result<Vec<String>, String> {
-    let label = format!("label=com.docker.compose.project={project}");
     let mut found = Vec::new();
+    if project.is_empty() {
+        return Ok(found);
+    }
+    let label = format!("label=com.docker.compose.project={project}");
     for (what, args) in [
         (
             "container",
@@ -959,19 +1070,21 @@ pub fn narrow(
 const CASE_SWITCHES: [&str; 2] = ["--smoke", "--allow-dirty"];
 
 /// Valued flags `capacity case` accepts; a category forwards only its own
-/// ([`Category::valued`]).
-const CASE_VALUED: [&str; 6] = [
+/// ([`Category::valued`]), and the supervisor names the queue reference.
+const CASE_VALUED: [&str; 7] = [
     "--clock",
     "--record",
     "--artifacts",
     "--started",
     "--pace",
     "--tenants",
+    REFERENCE_FLAG,
 ];
 
 /// `capacity case <category> <family/id[,family/id...]> --record <path>
 /// --artifacts <dir> --started <unix-ms> --clock <fast|full> [--profile <mode>] [--smoke]
-/// [--allow-dirty] [--pace <rate>] [--tenants <n>]`: runs exactly one
+/// [--allow-dirty] [--pace <rate>] [--tenants <n>]
+/// [--queue-reference <path>]`: runs exactly one
 /// case's engine plan, or one plan over several shared cases of one family,
 /// on the case clock, keeps its engine record at `--record`, and exits with
 /// its verdict. Only the supervisor starts it, under the PostgreSQL
@@ -1040,7 +1153,7 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
             forwarded.push(switch.to_owned());
         }
     }
-    for flag in category.valued() {
+    for flag in category.valued().iter().chain([&REFERENCE_FLAG]) {
         if let Some(value) = flags::value(&rest, flag)? {
             forwarded.extend([(*flag).to_owned(), value.to_owned()]);
         }
@@ -1116,7 +1229,20 @@ pub async fn command(category: Category, arguments: &[String], root: &Path) -> u
     }
     let mut invocation = vec!["l1".to_owned(), category.name().to_owned()];
     invocation.extend(arguments.iter().skip(1).cloned());
-    let sweep = Sweep::new(selection, &invocation, root, false);
+    let calibrated = selection
+        .cases
+        .iter()
+        .any(|case| [SOLO, MIXED].contains(&case.id));
+    let mut sweep = Sweep::new(selection, &invocation, root, false);
+    if calibrated {
+        match reference::store(root, sweep.clock) {
+            Ok(store) => sweep.reference = Some(store),
+            Err(message) => {
+                eprintln!("capacity l1 {}: {message}", category.name());
+                return 2;
+            }
+        }
+    }
     let interrupt = interrupt_on_stop(Some(
         "interrupted: stopping the current case and starting no other",
     ));
@@ -1325,6 +1451,262 @@ mod tests {
             .expect("a protocol record");
         assert!(table.contains("| native-write-c1 | NOT RUN: not started: cleanup of `otlp-logs-c64` could not be confirmed within its teardown allowance | — | — | — | — | — | unavailable |"), "{table}");
         assert!(table.contains("| otlp-logs-c1 | INVALID: setup failed | — | — | — | — | — | 01-writes-parquet-otlp-logs-c1.json |"), "{table}");
+    }
+
+    /// An engine case runs its process without the PostgreSQL wrapper and
+    /// never asks Docker for anything; a mixed case runs under the wrapper
+    /// and is given its sweep's queue reference.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an engine case starts or checks for a PostgreSQL project,
+    /// or the mixed case is not told its reference.
+    #[test]
+    fn engine_cases_run_without_postgres() {
+        let root = tempfile::tempdir().expect("root");
+        let solo = paused(crate::tests::case_record(
+            Category::Verification,
+            super::SOLO,
+            None,
+            crate::tests::case_script("verifications", 30_000.0, 0.0, 300_000),
+        ));
+        let store = crate::verification::reference::tests::store(root.path(), &solo);
+        store.observe(&solo, "solo.json").expect("eligible");
+        let mut sweep = sweep(
+            Category::Verification,
+            &["--cases", "engine-verify-c1,mixed-verify-assert-r3000"],
+            root.path(),
+        );
+        let logged = |name: &str| format!("echo \"$@\" >> '{}'", root.path().join(name).display());
+        sweep.program = root.path().join("program");
+        script(&sweep.program, &logged("ran"));
+        script(&root.path().join(super::POSTGRES), &logged("wrapped"));
+        sweep.docker = root.path().join("docker-stub");
+        script(&sweep.docker, &logged("docker"));
+        let reference = format!("{} {}", super::REFERENCE_FLAG, store.path().display());
+        sweep.reference = Some(store);
+        let cases = sweep.cases.clone();
+        let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap_or_default();
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let attempt =
+            |unit: &[Case], n| runtime.block_on(sweep.attempt(unit, n, &CancellationToken::new()));
+
+        let engine = attempt(&cases[..1], 1);
+        assert!(read("ran").starts_with("case verification engine-verify/engine-verify-c1 "));
+        assert_eq!((read("wrapped"), read("docker")), Default::default());
+        assert!(engine[0].cleanup.confirmed, "{:?}", engine[0].cleanup);
+        assert!(summary::render_case(&engine[0]).contains("Ownership: no PostgreSQL,"));
+
+        attempt(&cases[1..], 2);
+        assert_eq!(read("ran").lines().count(), 1);
+        assert!(read("wrapped").contains(&reference), "{}", read("wrapped"));
+        assert!(read("docker").contains("wyrd-l1-"), "{}", read("docker"));
+    }
+
+    /// Full records of every `--soak` Verification case, each measured
+    /// clean from one `dist` build on the designated host, with latencies
+    /// spread over as many histogram buckets as 90,000 calls fill.
+    async fn soak_records(host: &str) -> Vec<CaseRecord> {
+        let nanos: Vec<u64> = (0..90_000).map(|call| 200_000 + call * 220).collect();
+        let latencies = wyrd_benchmark::Distribution::of_durations(&nanos).expect("durations");
+        let mut records = Vec::new();
+        for case in Category::Verification.sweep(true) {
+            let latencies = latencies.clone();
+            let mut record = crate::tests::case_record(
+                Category::Verification,
+                case.id,
+                None,
+                Box::new(move |_, _, repetition| {
+                    for (work, count) in [
+                        ("executions", 96_000.0),
+                        ("verifications", 90_000.0),
+                        ("queued_verifications", 15_000.0),
+                    ] {
+                        if repetition.metrics.contains_key(work) {
+                            let count = wyrd_capacity::experiment::Reading::exact(count);
+                            repetition.set(work, count);
+                        }
+                    }
+                    let ids: Vec<String> = repetition.metrics.keys().cloned().collect();
+                    for (q, suffix) in [
+                        (0.99, "_p99_ms"),
+                        (0.99, "_p99_us"),
+                        (0.95, "_p95_ms"),
+                        (0.5, "_p50_ms"),
+                    ] {
+                        for id in ids.iter().filter(|id| id.ends_with(suffix)) {
+                            repetition.set(
+                                id,
+                                wyrd_capacity::experiment::Reading::quantile(&latencies, q, 1e6),
+                            );
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                record.verdict,
+                Verdict::Valid,
+                "{}: {:?}",
+                case.id,
+                record.reasons
+            );
+            let engine = record.record.as_mut().expect("a record");
+            engine.dirty = false;
+            engine.commit = "0123456789abcdef".to_owned();
+            engine.build["profile"] = "dist".into();
+            engine.host.os = "linux".to_owned();
+            engine.host.fingerprint = host.to_owned();
+            if case.id == super::MIXED {
+                engine.controls.values.insert(
+                    "queue_reference".to_owned(),
+                    serde_json::json!({
+                        "status": "confirmed", "dirty": false, "solo_rate": 1_000.0,
+                        "submit_rate": 500.0,
+                    }),
+                );
+            }
+            records.push(record);
+        }
+        records
+    }
+
+    /// Verification history takes only a sweep measured on the designated
+    /// Linux host whose mixed case was offered a confirmed, clean reference;
+    /// every file of a full one fits the history limit and renders the same
+    /// table from there, and a comparison leaves a provisional mixed case out. A mixed case without any reference is UNMEASURED,
+    /// never launched, and keeps its sweep local.
+    ///
+    /// # Panics
+    ///
+    /// Panics when unqualified evidence enters history, a record outgrows
+    /// it, or an unreferenced mixed case is launched.
+    #[tokio::test(start_paused = true)]
+    async fn verification_history_needs_the_designated_host_and_a_confirmed_reference() {
+        const DESIGNATED: &str = "designated host, 16 CPU / 64 GiB, linux";
+        let root = tempfile::tempdir().expect("root");
+        let records = soak_records(DESIGNATED).await;
+        let solo = records
+            .iter()
+            .find(|record| record.case == super::SOLO)
+            .expect("the solo case");
+        let mut sweep = sweep(Category::Verification, &["--soak"], root.path());
+        sweep.mode = summary::SweepMode::Standard;
+        let launch = |unit: Vec<Case>, _| {
+            let record = records.iter().find(|record| record.case == unit[0].id);
+            std::future::ready(vec![record.expect("measured").clone()])
+        };
+
+        let unreferenced = sweep.supervise(&CancellationToken::new(), launch).await;
+        let mixed = unreferenced
+            .cases
+            .iter()
+            .find(|entry| entry.case == super::MIXED)
+            .expect("an entry");
+        assert_eq!(
+            (mixed.status, &mixed.record),
+            (CaseStatus::Unmeasured, &None)
+        );
+        assert!(sweep.historical(&unreferenced).is_err());
+        let table = summary::report(&sweep.directory.join(summary::SWEEP_FILE))
+            .expect("reads")
+            .expect("a sweep");
+        assert!(
+            table.contains("| mixed-verify-assert-r3000 | UNMEASURED"),
+            "{table}"
+        );
+
+        // The solo case of this very sweep makes its mixed load known.
+        let mut sweep = Sweep {
+            stamp: "second".to_owned(),
+            directory: root.path().join("second"),
+            ..sweep
+        };
+        std::fs::create_dir_all(&sweep.directory).expect("directory");
+        sweep.reference = Some(crate::verification::reference::tests::store(
+            root.path(),
+            solo,
+        ));
+        let swept = sweep.supervise(&CancellationToken::new(), launch).await;
+        assert_eq!(swept.exit_code(), 0);
+        assert_eq!(super::print_summary(&sweep, &swept), 0);
+        let refused = |sweep: &Sweep| sweep.historical(&swept).expect_err("refused");
+        assert!(refused(&sweep).contains("no designated host"));
+        let designate = |host: &str| {
+            let file = root.path().join(super::HOST_FILE);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+            std::fs::write(file, format!("{host}\n")).expect("designated");
+        };
+        designate("another host, 16 CPU / 64 GiB, linux");
+        assert!(refused(&sweep).contains("not the designated Linux host"));
+        designate(DESIGNATED);
+        assert_eq!(sweep.historical(&swept).as_deref(), Ok("012345678"));
+
+        let name = swept
+            .cases
+            .iter()
+            .find(|entry| entry.case == super::MIXED)
+            .and_then(|entry| entry.record.clone())
+            .expect("a mixed record");
+        let file = sweep.directory.join(name);
+        let saved = std::fs::read(&file).expect("saved");
+        for (pointer, value, why) in [
+            ("/record/host/os", "macos".into(), "designated Linux host"),
+            (
+                "/record/controls/values/queue_reference/status",
+                "provisional".into(),
+                "no independent repeat",
+            ),
+            (
+                "/record/controls/values/queue_reference/dirty",
+                true.into(),
+                "dirty tree",
+            ),
+        ] {
+            let mut other: serde_json::Value = serde_json::from_slice(&saved).expect("json");
+            *other.pointer_mut(pointer).expect(pointer) = value;
+            std::fs::write(&file, serde_json::to_vec(&other).expect("json")).expect("changed");
+            let said = refused(&sweep);
+            assert!(said.contains(why), "{pointer}: {said}");
+        }
+        std::fs::write(&file, &saved).expect("restored");
+
+        let published = sweep.publish(&swept, "012345678").expect("every file fits");
+        let rendered = |directory: &std::path::Path| {
+            summary::report(&directory.join(summary::SWEEP_FILE))
+                .expect("reads")
+                .expect("a sweep")
+                .replace(&directory.display().to_string(), "")
+        };
+        assert_eq!(rendered(&published), rendered(&sweep.directory));
+
+        let compared = || {
+            let [before, after] =
+                [&published, &sweep.directory].map(|at| at.join(summary::SWEEP_FILE));
+            summary::compare(&before, &after)
+                .expect("comparable")
+                .expect("two sweeps")
+        };
+        assert!(!compared().contains("Not compared"), "{}", compared());
+        let mut provisional: serde_json::Value = serde_json::from_slice(&saved).expect("json");
+        provisional["record"]["controls"]["values"]["queue_reference"]["status"] =
+            "provisional".into();
+        std::fs::write(&file, serde_json::to_vec(&provisional).expect("json")).expect("changed");
+        assert!(
+            compared().contains("\nNot compared: mixed-verify-assert-r3000: "),
+            "{}",
+            compared()
+        );
+        let table = rendered(&published);
+        for line in [
+            "| engine-verify-c64 | VALID | 3200.0 executions/s | 0.156 ms/execution | n/a: no server |",
+            "| mixed-verify-assert-r3000 | VALID | 3000.0 verifications/s | 0.167 ms/verification (both streams) |",
+            "- engine-scaling: 0.062 (Q64 / (16 × Q1))",
+            "- mixed-verify-assert-r3000: queued stream 500.0 verifications/s of 500.0 verifications/s offered, on a confirmed reference;",
+        ] {
+            assert!(table.contains(line), "{line} in {table}");
+        }
     }
 
     /// The engine record a Bifrost write case process keeps: 240 s of
@@ -2185,7 +2567,7 @@ mod tests {
     /// INVALID for the overrun and refused by a comparison.
     #[test]
     fn persistence_failures_invalidate_the_row() {
-        let case = Category::Gateway.routine()[0];
+        let case = Category::Gateway.sweep(false)[0];
         let valid = attempted(&case, Verdict::Valid, &[], true);
         let unsaved = summary::entry(&case, &valid, Err("disk full".to_owned()), 20);
         assert_eq!(unsaved.status, CaseStatus::Invalid);

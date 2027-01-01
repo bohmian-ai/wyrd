@@ -1,0 +1,34 @@
+[package]
+name = "vala-verify-bench"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "The benchmark process that runs the Verifier engine alone, over bounded in-memory hosts."
+
+# Built on its own by `mise run bench:build:engine*`, so neither its in-memory
+# hosts nor its features reach the measured server or the capacity driver.
+[[bin]]
+name = "verification-engine"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+async-trait = { workspace = true }
+hdrhistogram = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+vala-verify = { workspace = true }
+vala-verify-eval = { workspace = true }
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+wyrd-spec = { workspace = true }
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

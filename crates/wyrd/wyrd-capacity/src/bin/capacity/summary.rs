@@ -26,6 +26,7 @@ use wyrd_capacity::experiment::{
 use wyrd_capacity::profile::ProfileMode;
 
 use crate::cases::{Case, Category, Clock, SHARED_FAMILY};
+use crate::verification::MIXED;
 
 /// The protocol id a case record carries.
 pub const CASE_PROTOCOL: &str = "wyrd-l1-case";
@@ -71,7 +72,8 @@ impl SweepMode {
 /// What a case's teardown proved about the resources it owned.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cleanup {
-    /// The PostgreSQL Compose project the case owned: its ownership id.
+    /// The PostgreSQL Compose project the case owned: its ownership id. Empty
+    /// for a case that runs without PostgreSQL.
     pub project: String,
     /// The case's own temporary root, holding its server storage and WAL.
     pub storage_root: String,
@@ -195,6 +197,8 @@ pub enum CaseStatus {
     Invalid,
     /// Selected, never started.
     NotRun,
+    /// Selected, but the load it would offer is not known.
+    Unmeasured,
 }
 
 impl CaseStatus {
@@ -205,6 +209,7 @@ impl CaseStatus {
             Self::Valid => "VALID",
             Self::Invalid => "INVALID",
             Self::NotRun => "NOT RUN",
+            Self::Unmeasured => "UNMEASURED",
         }
     }
 }
@@ -223,7 +228,7 @@ pub struct SweepEntry {
     /// The case record's file name beside the sweep record, or `None` when
     /// it was never started or could not be kept.
     pub record: Option<String>,
-    /// Why it is INVALID or NOT RUN.
+    /// Why it is INVALID, NOT RUN or UNMEASURED.
     pub reasons: Vec<String>,
     /// Seconds keeping the case record took, measured once it was written
     /// and so kept here rather than in the case record itself; `None` when
@@ -362,6 +367,15 @@ impl Headline {
     /// The readings `case`'s row shows, from the summary design.
     fn of(category: Category, family: &str, case: &str) -> Self {
         match (category, family) {
+            (Category::Verification, "engine-verify") => Self {
+                work: "executions",
+                unit: "executions/s",
+                noun: "execution",
+                cpu: ("ms/execution", 1e3),
+                latency: "elapsed_p99_us",
+                label: "engine execution",
+                input: Input::None,
+            },
             (Category::Verification, _) if case.starts_with("queued-") => Self {
                 work: "verifications",
                 unit: "verifications/s",
@@ -525,16 +539,21 @@ fn exact(reading: &Reading) -> Result<f64, String> {
     }
 }
 
-/// A percentile as its bucket interval in ms with three decimals and its
-/// sample count, or why it is unavailable.
+/// A percentile in ms as [`interval_in`] renders it.
 fn interval(reading: &Reading) -> String {
+    interval_in(reading, "ms")
+}
+
+/// A percentile as its bucket interval in `unit` with three decimals and its
+/// sample count, or why it is unavailable.
+fn interval_in(reading: &Reading, unit: &str) -> String {
     let samples = reading
         .samples
         .map_or_else(String::new, |samples| format!(", n={samples}"));
     match (reading.above, reading.value) {
-        (Some(above), Some(value)) => format!("({above:.3}, {value:.3}] ms{samples}"),
-        (Some(above), None) => format!("> {above:.3} ms{samples}"),
-        (None, Some(value)) => format!("{value:.3} ms{samples}"),
+        (Some(above), Some(value)) => format!("({above:.3}, {value:.3}] {unit}{samples}"),
+        (Some(above), None) => format!("> {above:.3} {unit}{samples}"),
+        (None, Some(value)) => format!("{value:.3} {unit}{samples}"),
         (None, None) => format!(
             "unavailable: {}",
             reading.reason.as_deref().unwrap_or("not measured")
@@ -645,7 +664,19 @@ fn cells(category: Category, case: &CaseRecord) -> Vec<String> {
         fixed(throughput, 1, headline.unit),
         fixed(per_unit, 3, headline.cpu.0),
     ];
-    if category == Category::Verification && headline.latency == "commit_p99_ms" {
+    if case.case == MIXED {
+        row[1].push_str(" (both streams)");
+    }
+    if category == Category::Verification && headline.latency == "elapsed_p99_us" {
+        row.extend([
+            "n/a: no server".to_owned(),
+            format!(
+                "{}: {}",
+                headline.label,
+                interval_in(&aggregate.reading(headline.latency), "µs")
+            ),
+        ]);
+    } else if category == Category::Verification && headline.latency == "commit_p99_ms" {
         row.extend([
             "n/a: queued".to_owned(),
             format!("{}: {latency}", headline.label),
@@ -746,12 +777,14 @@ pub fn render_sweep(
     read: &dyn Fn(&str) -> Result<CaseRecord, String>,
 ) -> String {
     let category = Category::parse(&sweep.category);
-    let routine = category.map_or(0, |category| category.routine().len());
+    let soak = category == Some(Category::Verification) && sweep.clock == Some(Clock::Full);
+    let full = category.map_or(0, |category| category.sweep(soak).len());
     let coverage = if sweep.explicit {
         format!("targeted selection of {} cases", sweep.cases.len())
     } else {
         format!(
-            "routine sweep, {} of {routine} routine cases",
+            "{0} sweep, {1} of {full} {0} cases",
+            if soak { "soak" } else { "routine" },
             sweep.cases.len()
         )
     };
@@ -846,7 +879,7 @@ fn glossary(category: Option<Category>) -> String {
         );
     }
     lines.extend([
-        "- **Status**: `VALID` only when every measured window met the validity rules, every phase fit its allowance and cleanup was confirmed. Do not interpret the numbers of an `INVALID` or `NOT RUN` row.",
+        "- **Status**: `VALID` only when every measured window met the validity rules, every phase fit its allowance and cleanup was confirmed. Do not interpret the numbers of an `INVALID` or `NOT RUN` row. `UNMEASURED`: a mixed case without a saved queue reference, so its load is not known.",
         "- **Throughput**: successful work units, in the unit shown, divided by the summed seconds of the case's three measured windows; warmup and drain are excluded. Higher is better.",
         "- **Server CPU per unit**: CPU time (user and system) of the server process over the measured windows, divided by the same work units, in milliseconds per unit (per 1,000 rows for writes). It includes background work the server did in those windows, so it is the server's whole cost per unit, not one code path. Lower is better.",
         "- **Latency cells**: one percentile of the case's latency, pooled over its three windows. `(a, b] ms` is the histogram bucket that holds it: above a and at most b, so read b as the value; a single value is exact. `n` is the number of samples pooled; a p99 needs at least 1,000 and a p95 at least 200, or the reading is unavailable.",
@@ -855,6 +888,8 @@ fn glossary(category: Option<Category>) -> String {
         Some(Category::Verification) => lines.extend([
             "- **Server overhead p99**: per direct verification, the server's time from the request's HTTP arrival until the execution finished (`verification.direct`), less the time spent inside its Verifier blocks: what Wyrd adds around the Verifier's own work. Network and client time are excluded.",
             "- **Client round trip p99**: per direct verification, the caller's time from immediately before the SDK's public `verify` call until its decoded result returns: SDK serialization, transport, the whole server execution including the Verifier, and decoding. Compare the `rust`, `python` and `typescript` `r3000` cases here: they run at one shared rate, so this is where each SDK's cost shows. A `queued-` case shows its *submission to commit* p99 here instead: the server's time from admitting an execution until its completion committed; its throughput counts only completions committed inside the windows.",
+            "- **`engine-verify-` cases**: the Verifier engine alone in one process, on 16 worker threads, running a Verifier with no requirements: no server, SDK, queue or storage. Its CPU is that process's and its latency is one execution's. An execution is not a hosted verification; never compare the two.",
+            "- **`mixed-verify-` case**: the `direct-verify-assert-r3000` load beside queued submissions on one server. Throughput and latency are the direct calls'; CPU is the server's for both streams. The queued stream is its own derived reading.",
         ]),
         Some(Category::Gateway) => lines.extend([
             "- **Added overhead p99**: per model call, the server's time from handler entry until the answer is handed off (a buffered response, or a stream's first bytes), less the time the call waited on the model provider: what the gateway adds on top of the provider. Network and client time are excluded.",
@@ -881,6 +916,10 @@ fn glossary(category: Option<Category>) -> String {
         "- **Record**: the case record beside the sweep record; `capacity report <record>` shows its full evidence.",
     ]);
     match category {
+        Some(Category::Verification) => lines.extend([
+            "- **`engine-scaling`**: `Q64 / (16 × Q1)`, the engine's rate with 64 executions in progress over 16 times its rate with one: 1.0 means every worker thread adds as much as the first. Shown only when the sweep ran both cases.",
+            "- **Queued stream**: of a mixed case: completions committed inside the windows, the rate it was offered, and whether that rate's reference is confirmed. Only a mixed case on a confirmed reference can be compared or enter history.",
+        ]),
         Some(Category::BifrostWrites) => lines.push(
             "- **`<path>-peak`**: the higher throughput of a write path's `c1` and `c64` cases, shown only when the sweep ran both.",
         ),
@@ -892,7 +931,85 @@ fn glossary(category: Option<Category>) -> String {
     format!("\nDefinitions:\n\n{}\n", lines.join("\n"))
 }
 
-/// The Bifrost readings derived from two cases of the sweep, for each one
+/// The Verification readings of `sweep`: the engine's matched scaling when it
+/// ran both inputs, and each VALID mixed case's queued stream, with its
+/// direct calls beside the same load alone when that ran too. `rate` reads
+/// one case's work per second ([`derived`]).
+fn verified(
+    sweep: &SweepRecord,
+    valid: &[CaseRecord],
+    rate: &dyn Fn(&str, &str, &str) -> Result<f64, String>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let [one, many] = ["engine-verify-c1", "engine-verify-c64"];
+    if [one, many]
+        .iter()
+        .all(|id| sweep.cases.iter().any(|entry| entry.case == *id))
+    {
+        let pair = [one, many].map(|id| rate("engine-verify", id, "executions"));
+        lines.push(match pair {
+            [Ok(q1), Ok(q64)] if q1 > 0.0 => format!(
+                "engine-scaling: {:.3} (Q64 / (16 × Q1)) from `{many}` ({q64:.1} executions/s) and `{one}` ({q1:.1} executions/s)",
+                q64 / (16.0 * q1)
+            ),
+            pair => format!(
+                "engine-scaling: incomplete: {}",
+                pair.into_iter()
+                    .filter_map(Result::err)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        });
+    }
+    let client = |id: &str| {
+        valid
+            .iter()
+            .find(|case| case.case == id)
+            .and_then(|case| aggregate(case.record.as_ref()?))
+            .map_or_else(
+                || "not VALID in this sweep".to_owned(),
+                |aggregate| interval(&aggregate.reading("client_ready_p99_ms")),
+            )
+    };
+    if let Some(record) = valid
+        .iter()
+        .find(|case| case.case == MIXED)
+        .and_then(|case| case.record.as_ref())
+    {
+        let reference = record.controls.values.get("queue_reference");
+        // An aggregate holds only judged or derived work, so sum the windows.
+        let windows = record
+            .steps
+            .first()
+            .map_or(&[][..], |step| step.repetitions.as_slice());
+        let seconds: f64 = windows.iter().map(|window| window.seconds).sum();
+        let queued = windows
+            .iter()
+            .map(|window| exact(&window.reading("queued_verifications")))
+            .sum::<Result<f64, String>>()
+            .map(|completed| completed / seconds);
+        lines.push(format!(
+            "{MIXED}: queued stream {} of {} offered, on a {} reference; direct usable result p99 {}, and {} alone",
+            fixed(queued, 1, "verifications/s"),
+            fixed(
+                reference
+                    .and_then(|reference| reference["submit_rate"].as_f64())
+                    .ok_or_else(|| "no reference was recorded".to_owned()),
+                1,
+                "verifications/s"
+            ),
+            reference
+                .and_then(|reference| reference["status"].as_str())
+                .unwrap_or("missing"),
+            client(MIXED),
+            client("direct-verify-assert-r3000"),
+        ));
+    }
+    lines
+}
+
+/// The readings derived from several cases of the sweep: Verification's
+/// ([`verified`]), and for Bifrost each one
 /// whose two inputs the sweep both selected: each write path's peak
 /// acknowledged rows/s in a writes sweep, and each lookup's 64-client rate
 /// scaling in a reads sweep; other categories derive none. An input
@@ -970,6 +1087,9 @@ fn derived(category: Category, sweep: &SweepRecord, valid: &[CaseRecord]) -> Vec
             ),
         };
         lines.push(line);
+    }
+    if category == Category::Verification {
+        lines.extend(verified(sweep, valid, &rate));
     }
     let scalings: &[(&str, &str, &str, &str)] = if category == Category::BifrostReads {
         &[
@@ -1050,8 +1170,12 @@ pub fn render_case(case: &CaseRecord) -> String {
     let cleanup = &case.cleanup;
     let _ = write!(
         out,
-        "\nOwnership: PostgreSQL project `{}`, storage root `{}`\nCleanup: {} in {:.1}s\n",
-        cleanup.project,
+        "\nOwnership: {}, storage root `{}`\nCleanup: {} in {:.1}s\n",
+        if cleanup.project.is_empty() {
+            "no PostgreSQL".to_owned()
+        } else {
+            format!("PostgreSQL project `{}`", cleanup.project)
+        },
         cleanup.storage_root,
         if cleanup.confirmed {
             "confirmed"
@@ -1186,6 +1310,34 @@ pub fn report(path: &Path) -> Result<Option<String>, String> {
     })
 }
 
+/// Every case record the L1 record at `path` kept, a sweep's own cases or one
+/// case, VALID or not, each with its file's path.
+///
+/// # Errors
+///
+/// Returns a message when a record is unreadable or no L1 protocol record.
+pub fn cases(path: &Path) -> Result<Vec<(String, CaseRecord)>, String> {
+    let fail = |error: String| format!("{}: {error}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|error| fail(error.to_string()))?;
+    let directory = path.parent().unwrap_or(Path::new("."));
+    match parse(&text).map_err(fail)? {
+        None => Err(fail("not an L1 record".to_owned())),
+        Some(Saved::Case(mut case)) => {
+            case.persisted(path);
+            Ok(vec![(path.display().to_string(), *case)])
+        }
+        Some(Saved::Sweep(sweep)) => sweep
+            .cases
+            .iter()
+            .filter_map(|entry| entry.record.as_deref())
+            .map(|name| {
+                let path = directory.join(name);
+                Ok((path.display().to_string(), read_case(&path).map_err(fail)?))
+            })
+            .collect(),
+    }
+}
+
 /// The VALID case records of the L1 record at `path`, a sweep's own cases or
 /// one case, or `None` when it is no L1 protocol record.
 ///
@@ -1222,12 +1374,14 @@ fn comparable(path: &Path) -> Result<Option<Vec<CaseRecord>>, String> {
 
 /// Compares the L1 records at `before` and `after`, sweeps or single cases:
 /// one [`Record::compare`] per case both measured, in `after`'s order, and
-/// the cases only one did. `None` when neither is an L1 protocol record.
+/// the cases only one did. A mixed case offered a provisional queued rate is
+/// left out and named. `None` when neither is an L1 protocol record.
 ///
 /// # Errors
 ///
 /// Returns a message when a record is unreadable, holds a case that is not
-/// VALID, or is no L1 record while the other is; when the two share no case;
+/// VALID, or is no L1 record while the other is; when the two share no case
+/// that can be compared;
 /// or when a shared case's records differ in mode, profilers, host, clock,
 /// workload, fixture, load or build settings.
 pub fn compare(before: &Path, after: &Path) -> Result<Option<String>, String> {
@@ -1242,6 +1396,7 @@ pub fn compare(before: &Path, after: &Path) -> Result<Option<String>, String> {
         (&a.category, &a.family, &a.case) == (&b.category, &b.family, &b.case)
     };
     let mut out = String::new();
+    let mut provisional = Vec::new();
     for case in &now {
         let Some(earlier) = was.iter().find(|earlier| same(earlier, case)) else {
             continue;
@@ -1255,13 +1410,31 @@ pub fn compare(before: &Path, after: &Path) -> Result<Option<String>, String> {
         let (Some(earlier), Some(later)) = (&earlier.record, &case.record) else {
             return Err(refused("a run kept no engine record".to_owned()));
         };
+        if [earlier, later].iter().any(|record| {
+            let reference = record.controls.values.get("queue_reference");
+            reference.is_some_and(|reference| reference["status"] != "confirmed")
+        }) {
+            provisional.push(case.selector.as_str());
+            continue;
+        }
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&earlier.compare(later).map_err(refused)?);
     }
+    let excluded = format!(
+        "{}: a run's queued rate is provisional: no independent repeat confirmed it",
+        provisional.join(", ")
+    );
     if out.is_empty() {
-        return Err("the two records share no case".to_owned());
+        return Err(if provisional.is_empty() {
+            "the two records share no case".to_owned()
+        } else {
+            excluded
+        });
+    }
+    if !provisional.is_empty() {
+        let _ = writeln!(out, "\nNot compared: {excluded}");
     }
     for (label, only, other) in [("before", &was, &now), ("after", &now, &was)] {
         let only: Vec<&str> = only

@@ -18,7 +18,7 @@
 //! per-second recovery curve and the client round trips and remaining
 //! histograms are diagnostic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -228,6 +228,9 @@ pub const FIXTURE_ROOTS: [(&str, bool, &[&str]); 1] = [(FIXTURE_ROOT, false, &["
 
 /// Why an assertion step has no local provider observations.
 const NO_PROVIDER: &str = "an assertion check calls no provider";
+
+/// The readings of a window's work: credited in it, and after it ended.
+const WORK: [&str; 2] = ["verifications", "verifications_after_window"];
 
 /// Why a queued step judges no verdict as it runs.
 const READ_BACK: &str =
@@ -611,6 +614,7 @@ impl Measured {
             execution,
             sequence,
             op,
+            queued: false,
         });
         self.record(sample.returned_us, Ok(op.expected(sequence, outcome)), late);
     }
@@ -731,9 +735,11 @@ pub struct Bench {
     drivers: BTreeMap<Language, ForeignDriver>,
     /// The Verifier the started language drivers call.
     driven: Op,
-    /// The run's `--profile` mode, which starts every language driver in
-    /// `prepare`, profiled, so each step's captures include it.
+    /// The run's `--profile` mode, which starts the drivers of `languages`
+    /// in `prepare`, profiled, so each step's captures include them.
     profile: Option<ProfileMode>,
+    /// The client languages of the steps the run measures.
+    languages: BTreeSet<Language>,
 }
 
 /// Worker threads of the local provider's own runtime: about three times
@@ -798,9 +804,16 @@ impl Drop for Provider {
 impl Bench {
     /// A workload at `level` keeping its files under `logs`, binding the
     /// `bound` Verifiers, its language drivers profiled under `profile`;
-    /// nothing starts until [`Workload::prepare`]. Language drivers call the
+    /// nothing starts until [`Workload::prepare`], which then starts only the
+    /// drivers of the run's `languages`. Language drivers call the
     /// single-Assert Verifier when it is bound, else the canonical one.
-    pub fn new(level: Level, logs: PathBuf, bound: Bound, profile: Option<ProfileMode>) -> Self {
+    pub fn new(
+        level: Level,
+        logs: PathBuf,
+        bound: Bound,
+        profile: Option<ProfileMode>,
+        languages: BTreeSet<Language>,
+    ) -> Self {
         Self {
             level,
             logs,
@@ -818,6 +831,7 @@ impl Bench {
                 Op::Canonical
             },
             profile,
+            languages,
         }
     }
 
@@ -932,12 +946,15 @@ impl Bench {
     /// per-arrival ledger as `unreconciled`. Every acknowledged execution,
     /// warmup included, is kept for the complete readback in
     /// [`Workload::outstanding`]. Work, seconds, and CPU stop at the window's end;
-    /// calls then in flight drain into the cohort and count late.
+    /// calls then in flight drain into the cohort and count late. A mixed
+    /// step's paced submissions ([`Background`]) run beside those calls on
+    /// the same server until the same end, then drain; their readings stay
+    /// their own ([`set_stream`]).
     ///
     /// # Errors
     ///
-    /// Returns a workload error for an undeclared client count or a failed
-    /// scrape.
+    /// Returns a workload error for an undeclared client count, a mixed step
+    /// without its queued depth and rate, or a failed scrape.
     async fn closed(
         &mut self,
         step: &Step,
@@ -946,6 +963,7 @@ impl Bench {
     ) -> Result<Repetition, ExperimentError> {
         let language = Language::of(step)?;
         let op = Op::direct(step);
+        let background = Background::of(step)?;
         self.foreign(language, op).await?;
         let server = self
             .server
@@ -975,6 +993,10 @@ impl Bench {
             .map_or_else(std::process::id, |driver| driver.pid);
         let client_opened = process_cpu_seconds(pid);
         let client_memory = PeakSampler::start(pid);
+        let opening_timings = match background {
+            Some(_) => Some(timings(server).await?),
+            None => None,
+        };
         let opened_at = Instant::now();
         let stop = opened_at + window;
         let states = &self.states[..clients];
@@ -990,7 +1012,7 @@ impl Bench {
                     Some(driver) => {
                         let seconds = stop.saturating_duration_since(Instant::now());
                         let window = driver
-                            .run(clients, seconds.as_secs_f64(), pace.map(|pace| pace.rate))
+                            .run(clients, seconds.as_secs_f64(), step.number("rate"))
                             .await?;
                         let unsequenced = unsequenced(&window.calls);
                         let mut measured = Measured {
@@ -1016,13 +1038,33 @@ impl Bench {
                 tokio::time::sleep_until(stop).await;
                 process_cpu_seconds(pid)
             };
-            tokio::join!(calls, at_stop)
+            let queued = async {
+                match background.as_ref().zip(opening_timings) {
+                    None => Ok(None),
+                    Some((background, opening)) => stream(
+                        server,
+                        &self.states,
+                        (op, phase.label()),
+                        background,
+                        opening,
+                        (opened_at, stop),
+                    )
+                    .await
+                    .map(Some),
+                }
+            };
+            tokio::join!(calls, at_stop, queued)
         };
-        let ((calls, client_stopped), usage, at_stop) = opened
+        let ((calls, client_stopped, streamed), usage, at_stop) = opened
             .measure(server, stop.into_std(), work)
             .await
             .map_err(ExperimentError::workload)?;
         let (measured, unsequenced, timings) = calls?;
+        let streamed = streamed?;
+        let drained = match &streamed {
+            Some(_) => Some(drain(server, stop).await?),
+            None => None,
+        };
         let ledger = self.conversations.take();
         let last = scrape(server).await?;
         let client_cpu = elapsed(client_opened, client_stopped);
@@ -1072,18 +1114,21 @@ impl Bench {
             (op.case(), phase.label())
         };
         let acknowledged = measured.latencies_us.len() as u64;
-        let population = Population::collect(
-            server,
-            &before,
-            &[Expected {
-                boundary: DIRECT_TIMING,
-                outcome: COMPLETED,
-                case: cohort.0,
-                phase: cohort.1,
-                count: acknowledged,
-            }],
-        )
-        .await;
+        let mut settled = vec![Expected {
+            boundary: DIRECT_TIMING,
+            outcome: COMPLETED,
+            case: cohort.0,
+            phase: cohort.1,
+            count: acknowledged,
+        }];
+        settled.extend(streamed.as_ref().map(|streamed| Expected {
+            boundary: COMMITTED,
+            outcome: wyrd_benchmark::SUCCESS,
+            case: wyrd_benchmark::UNLABELLED,
+            phase: wyrd_benchmark::UNLABELLED,
+            count: streamed.measured.executions.len() as u64,
+        }));
+        let population = Population::collect(server, &before, &settled).await;
         population.validate(&mut repetition, "measured");
         let clean = measured.errors.is_empty();
         let answers = acknowledged * op.exchanges();
@@ -1194,8 +1239,17 @@ impl Bench {
             Reading::count(acknowledged - measured.late),
         );
         repetition.set("verifications_after_window", Reading::count(measured.late));
-        repetition.set("drain_seconds", Reading::exact(usage.drain_seconds));
-        repetition.set("errors", Reading::count(measured.unexpected(None)));
+        repetition.set(
+            "drain_seconds",
+            drained.unwrap_or_else(|| Reading::exact(usage.drain_seconds)),
+        );
+        let refused = streamed
+            .as_ref()
+            .map_or(0, |streamed| streamed.measured.unexpected(None));
+        repetition.set(
+            "errors",
+            Reading::count(measured.unexpected(None) + refused),
+        );
         repetition.set("wrong", Reading::count(measured.wrong));
         repetition.set("lost_writes", lost_writes(&first, &last));
         if !observed_components(&population) {
@@ -1211,6 +1265,22 @@ impl Bench {
             repetition
                 .observations
                 .push(format!("refusals by code: {:?}", measured.errors));
+        }
+        if let (Some(streamed), Some(background)) = (streamed, background) {
+            let opened_with = backlog(&first);
+            if opened_with > 0.0 {
+                repetition.invalid.push(format!(
+                    "the window opened with {opened_with} queued items, not a drained queue"
+                ));
+            }
+            set_stream(
+                &mut repetition,
+                &streamed,
+                &population,
+                (Pace::single(opened_at, background.rate), window),
+                pace.map_or(0.0, |pace| pace.rate),
+            )?;
+            self.owed.extend(streamed.measured.executions);
         }
         self.owed.extend(measured.executions);
         Ok(repetition)
@@ -1244,12 +1314,7 @@ impl Bench {
             .await
             .map_err(ExperimentError::workload)?;
         let opening = timings(server).await?;
-        let credited = opening
-            .series
-            .iter()
-            .filter(|series| series.boundary == COMMITTED)
-            .map(|series| series.count)
-            .sum();
+        let credited = credits(&opening);
         let client_opened = process_cpu_seconds(std::process::id());
         let client_memory = PeakSampler::start(std::process::id());
         let stop = Instant::now() + window;
@@ -1265,6 +1330,7 @@ impl Bench {
                 (op, phase.label()),
                 depth,
                 (credited, stop),
+                None,
             );
             tokio::join!(load, closing)
         };
@@ -1272,7 +1338,7 @@ impl Bench {
             .measure(server, stop.into_std(), work)
             .await
             .map_err(ExperimentError::workload)?;
-        let (measured, closing) = (measured?, closing?);
+        let ((measured, _), closing) = (measured?, closing?);
         let drained = drain(server, stop).await?;
         let accepted = measured.executions.len() as u64;
         let population = Population::collect(
@@ -1324,7 +1390,7 @@ impl Bench {
                 "the window opened with {backlog} queued items, not a drained queue"
             ));
         }
-        set_commits(&mut repetition, &within, &population, seconds);
+        set_commits(&mut repetition, WORK, &within, &population, seconds);
         set_client(&mut repetition, &measured);
         repetition.set(
             "driver_headroom",
@@ -1608,7 +1674,7 @@ impl Workload for Bench {
             drain(self.server()?, Instant::now()).await?;
         }
         if self.level == Level::One && self.profile.is_some() {
-            for language in [Language::Python, Language::TypeScript] {
+            for language in self.languages.clone() {
                 self.foreign(language, self.driven).await?;
             }
         }
@@ -1701,29 +1767,11 @@ impl Workload for Bench {
     /// process, which reads the runtime's perf map.
     async fn capture_clients(&mut self, step: &str, directory: &Path) -> ProfileNote {
         let mut note = ProfileNote::default();
-        if !self.profile.is_some_and(ProfileMode::heap) || self.drivers.is_empty() {
-            return note;
-        }
-        if let Err(error) = std::fs::create_dir_all(directory) {
-            note.notes.push(format!(
-                "client captures after {step} failed: cannot create {}: {error}",
-                directory.display()
-            ));
-            return note;
-        }
-        for (language, driver) in &mut self.drivers {
-            let name = format!("heap-{}-{step}", language.name());
-            match driver.capture(&directory.join(&name)).await {
-                Ok(captured) => {
-                    if !captured.paths.iter().any(|path| path.ends_with(".pb.gz")) {
-                        note.notes.push(format!(
-                            "{name} holds the managed heap only: the {} native module is not a `bench` build, so nothing samples its allocations",
-                            language.name()
-                        ));
-                    }
-                    note.captures.extend(captured.paths);
-                }
-                Err(error) => note.notes.push(format!("{name} failed: {error}")),
+        if self.profile.is_some_and(ProfileMode::heap) {
+            for (language, driver) in &mut self.drivers {
+                driver
+                    .keep(language.role(), step, directory, &mut note)
+                    .await;
             }
         }
         note
@@ -1749,7 +1797,7 @@ impl Workload for Bench {
             Level::One if step.text("op") == Some("submit") => {
                 Box::pin(self.queued(step, phase, window)).await?
             }
-            Level::One => self.closed(step, phase, window).await?,
+            Level::One => Box::pin(self.closed(step, phase, window)).await?,
             Level::Two => return Box::pin(self.competing(step, window)).await,
         };
         if phase == Phase::Warmup {
@@ -2091,9 +2139,16 @@ async fn settled(
 ///
 /// Returns a workload error naming everything that was wrong, which makes
 /// the case INVALID before a window is measured.
-fn warmed(warmup: Repetition) -> Result<Repetition, ExperimentError> {
+pub(super) fn warmed(warmup: Repetition) -> Result<Repetition, ExperimentError> {
     let mut problems = warmup.invalid.clone();
-    for metric in ["errors", "wrong", "lost_writes", "unreconciled"] {
+    for metric in [
+        "errors",
+        "wrong",
+        "lost_writes",
+        "unreconciled",
+        "repeated",
+        "unrecorded",
+    ] {
         let reading = warmup.reading(metric);
         if reading.value.is_some_and(|value| value > 0.0) {
             problems.push(format!("{metric} read {}", reading.cell("")));
@@ -2181,7 +2236,7 @@ struct Pace {
     /// The callers sharing the slots.
     clients: u64,
     /// Calls per second the slots offer.
-    rate: u64,
+    rate: f64,
 }
 
 impl Pace {
@@ -2191,20 +2246,32 @@ impl Pace {
         step.number("rate").map(|rate| Self {
             start,
             clients,
-            rate,
+            rate: rate as f64,
         })
+    }
+
+    /// The slots one submitter shares at `rate` per second from `start`.
+    const fn single(start: Instant, rate: f64) -> Self {
+        Self {
+            start,
+            clients: 1,
+            rate,
+        }
     }
 
     /// When client `index`'s `k`-th call is due.
     fn due(self, index: u64, k: u64) -> Instant {
         let slot = index + k * self.clients;
-        self.start + Duration::from_secs_f64(slot as f64 / self.rate as f64)
+        self.start + Duration::from_secs_f64(slot as f64 / self.rate)
     }
 
-    /// The slots due before `window` ends.
+    /// The slots due before `window` ends. A product within a millionth of
+    /// a slot of a whole count is that count, so a rate the clock divides
+    /// evenly never gains a slot to rounding.
     fn scheduled(self, window: Duration) -> u64 {
-        u64::try_from((window.as_nanos() * u128::from(self.rate)).div_ceil(1_000_000_000))
-            .unwrap_or(u64::MAX)
+        let slots = (window.as_secs_f64() * self.rate - 1e-6).ceil().max(0.0);
+        // Whole seconds convert the whole count without a lossy cast.
+        Duration::from_secs_f64(slots).as_secs()
     }
 }
 
@@ -2668,13 +2735,126 @@ fn set_agent_overhead(
     );
 }
 
-/// Submits `op` arrivals through `states` in turn, keeping `depth`
-/// executions outstanding on `server` until `stop`: the first `depth` at
-/// once, then one for each execution whose completion the server credits
-/// past `opening`, the credits it had recorded before any was sent. It
-/// waits on that one count and never asks after an execution. A refused
-/// submission is not replaced, so its slot stays empty. Returns once every
-/// submission sent was answered.
+/// A mixed window's queued stream beside its direct calls.
+struct Background {
+    /// Executions it may hold outstanding.
+    depth: u64,
+    /// Submissions per second its schedule offers.
+    rate: f64,
+}
+
+impl Background {
+    /// The queued stream `step` declares, or `None` for one that makes only
+    /// direct calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a workload error for a mixed step without a depth or a
+    /// positive submission rate.
+    fn of(step: &Step) -> Result<Option<Self>, ExperimentError> {
+        if step.text("op") != Some("mixed") {
+            return Ok(None);
+        }
+        let rate = step
+            .params
+            .get("submit_rate")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|rate| rate.is_finite() && *rate > 0.0);
+        step.number("depth")
+            .zip(rate)
+            .map(|(depth, rate)| Some(Self { depth, rate }))
+            .ok_or_else(|| {
+                ExperimentError::workload(format!(
+                    "step `{}` declares no queued depth and rate",
+                    step.id
+                ))
+            })
+    }
+}
+
+/// How many times a mixed window reads each backlog, evenly spaced.
+const TREND_SAMPLES: u32 = 20;
+
+/// What a mixed window's queued stream did by the time it drained.
+struct Streamed {
+    /// Every submission sent, each timed behind its due slot.
+    measured: Measured,
+    /// Each read of its backlog, as [`refill`] returns it.
+    jobs: Vec<(f64, f64)>,
+    /// Each read of Scribe's pending records, by seconds into the window.
+    scribe: Vec<(f64, f64)>,
+    /// The server's timings just before the window opened and at its end.
+    timings: [BenchmarkSnapshot; 2],
+}
+
+/// Runs `background`'s submissions of `op` through `states` from `opening`'s
+/// snapshot until `stop`, reading Scribe's pending records
+/// [`TREND_SAMPLES`] times meanwhile and the server's timings at `stop`.
+///
+/// # Errors
+///
+/// Returns a workload error for a failed read of the server.
+async fn stream(
+    server: &LocalServer,
+    states: &[WyrdState],
+    labelled: (Op, &'static str),
+    background: &Background,
+    opening: BenchmarkSnapshot,
+    (start, stop): (Instant, Instant),
+) -> Result<Streamed, ExperimentError> {
+    let pace = Pace::single(start, background.rate);
+    let load = refill(
+        server,
+        states,
+        labelled,
+        background.depth,
+        (credits(&opening), stop),
+        Some(pace),
+    );
+    let sampled = async {
+        let mut scribe = Vec::new();
+        for read in 1..TREND_SAMPLES {
+            tokio::time::sleep_until(start + (stop - start) * read / TREND_SAMPLES).await;
+            let pending = scrape(server)
+                .await?
+                .sum("outbox_pending", &["outbox=\"scribe\""]);
+            scribe.push((start.elapsed().as_secs_f64(), pending));
+        }
+        tokio::time::sleep_until(stop).await;
+        Ok::<_, ExperimentError>((scribe, timings(server).await?))
+    };
+    let (load, sampled) = tokio::join!(load, sampled);
+    let ((measured, jobs), (scribe, closing)) = (load?, sampled?);
+    Ok(Streamed {
+        measured,
+        jobs,
+        scribe,
+        timings: [opening, closing],
+    })
+}
+
+/// The queued executions whose commit `snapshot` had observed.
+fn credits(snapshot: &BenchmarkSnapshot) -> u64 {
+    snapshot
+        .series
+        .iter()
+        .filter(|series| series.boundary == COMMITTED)
+        .map(|series| series.count)
+        .sum()
+}
+
+/// Submits `op` arrivals through `states` in turn, never more than `depth`
+/// executions outstanding on `server`, until `stop`. Without `pace` it keeps
+/// the depth full: the first `depth` at once, then one for each execution
+/// whose completion the server credits past `opening`, the credits it had
+/// recorded before any was sent. Under `pace` it also waits for each
+/// submission's due slot; one held because the depth is full keeps that
+/// slot, is sent late once a credit makes room, and is never sent when none
+/// does by `stop`. It waits on that one count and never asks after an
+/// execution. A refused submission is not replaced, so its slot stays empty.
+/// Returns once every submission sent was answered, with each read of the
+/// paced stream's backlog: the submissions due by then less those credited,
+/// held ones included, by seconds into the window.
 ///
 /// # Errors
 ///
@@ -2685,18 +2865,24 @@ async fn refill(
     (op, phase): (Op, &'static str),
     depth: u64,
     (opening, stop): (u64, Instant),
-) -> Result<Measured, ExperimentError> {
+    pace: Option<Pace>,
+) -> Result<(Measured, Vec<(f64, f64)>), ExperimentError> {
     let http = reqwest::Client::new();
     let mut tasks = JoinSet::new();
     let mut measured = Measured::default();
     let mut committed = opening;
     let mut sent = 0;
+    let mut jobs = Vec::new();
+    let start = pace.map_or_else(Instant::now, |pace| pace.start);
+    let every = (stop.saturating_duration_since(start) / TREND_SAMPLES).max(DRAIN_POLL / 10);
+    let mut reads = tokio::time::interval_at(start + every, every);
     let mut answered = |joined: Result<_, tokio::task::JoinError>| match joined {
         Ok((sequence, latency_us, Ok(execution))) => {
             measured.executions.push(Owed {
                 execution,
                 sequence,
                 op,
+                queued: true,
             });
             measured.record(latency_us, Ok(true), false);
         }
@@ -2706,10 +2892,26 @@ async fn refill(
         }
         Err(_) => measured.record(0, Err("panicked"), false),
     };
+    let mut lateness_us = Vec::new();
+    let mut count = Box::pin(server.recorded(&http, COMMITTED, committed));
     loop {
-        while sent < depth + committed.saturating_sub(opening) && Instant::now() < stop {
+        let now = Instant::now();
+        // Every slot due before the window's end is sent if there is room,
+        // even one whose timer fired after it.
+        let due = match pace {
+            Some(pace) => pace.scheduled(now.min(stop).saturating_duration_since(start)),
+            None if now < stop => u64::MAX,
+            None => 0,
+        };
+        let room = depth + committed.saturating_sub(opening);
+        while sent < due.min(room) {
             let sequence = sent;
             sent += 1;
+            if let Some(pace) = pace {
+                let slot = pace.due(0, sequence);
+                let offset = slot.saturating_duration_since(start).as_micros();
+                lateness_us.push((u64::try_from(offset).unwrap_or(u64::MAX), micros(slot)));
+            }
             let state = states[usize::try_from(sequence).unwrap_or(0) % states.len()].clone();
             tasks.spawn(async move {
                 let sending = Instant::now();
@@ -2727,12 +2929,25 @@ async fn refill(
                 (sequence, micros(sending), submitted)
             });
         }
+        if now >= stop {
+            break;
+        }
+        let next = pace
+            .filter(|_| sent < room)
+            .map(|pace| pace.due(0, sent).min(stop));
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(stop) => break,
-            count = server.recorded(&http, COMMITTED, committed) => {
-                committed = count.map_err(ExperimentError::workload)?;
+            () = tokio::time::sleep_until(stop) => {}
+            read = &mut count => {
+                committed = read.map_err(ExperimentError::workload)?;
+                count = Box::pin(server.recorded(&http, COMMITTED, committed));
             }
+            at = reads.tick(), if pace.is_some() => {
+                let due = pace.map_or(0, |pace| pace.scheduled(at.saturating_duration_since(start)));
+                let credited = committed.saturating_sub(opening);
+                jobs.push(((at - start).as_secs_f64(), due as f64 - credited as f64));
+            }
+            () = tokio::time::sleep_until(next.unwrap_or(stop)), if next.is_some() => {}
         }
         while let Some(joined) = tasks.try_join_next() {
             answered(joined);
@@ -2741,10 +2956,113 @@ async fn refill(
     while let Some(joined) = tasks.join_next().await {
         answered(joined);
     }
-    Ok(measured)
+    measured.lateness_us = lateness_us;
+    Ok((measured, jobs))
 }
 
-/// Sets what a queued window's commits show: `within`, those between its two
+/// How fast a backlog grew over `samples`, its items by seconds into the
+/// window, as a share of the `offered` items a second: the least-squares
+/// slope, as the bounds two standard errors around it. Bounds on both sides
+/// of a limit cannot tell work in flight from a growing backlog, and leave
+/// it unproven; so do fewer than three samples, which have no spread.
+fn growth(samples: &[(f64, f64)], offered: f64) -> Reading {
+    let count = samples.len() as f64;
+    let mean = |of: fn(&(f64, f64)) -> f64| samples.iter().map(of).sum::<f64>() / count;
+    let (at, items) = (mean(|sample| sample.0), mean(|sample| sample.1));
+    let spread: f64 = samples.iter().map(|sample| (sample.0 - at).powi(2)).sum();
+    if samples.len() < 3 || spread <= 0.0 || offered <= 0.0 {
+        return Reading::missing(format!("{} backlog reads show no trend", samples.len()));
+    }
+    let slope = samples
+        .iter()
+        .map(|sample| (sample.0 - at) * (sample.1 - items))
+        .sum::<f64>()
+        / spread;
+    let residual: f64 = samples
+        .iter()
+        .map(|sample| (sample.1 - items - slope * (sample.0 - at)).powi(2))
+        .sum();
+    let error = 2.0 * (residual / (count - 2.0) / spread).sqrt();
+    // `bounded` widens its lower bound by one unit: a millionth of the rate.
+    let unit = offered * 1e-6;
+    Reading::bounded((slope - error) / unit, (slope + error) / unit, 1e6)
+        .with_samples(samples.len() as u64)
+}
+
+/// Sets what a mixed window's queued stream offered, admitted and settled,
+/// apart from the direct calls beside it: `within` holds the commits of the
+/// window, `drained` adds its drain's, and `pace` is the schedule it was
+/// offered on over `window`. A backlog still growing in the window is its
+/// own reading, so a drain that later empties it changes nothing.
+fn set_stream(
+    repetition: &mut Repetition,
+    streamed: &Streamed,
+    drained: &Population,
+    (pace, window): (Pace, Duration),
+    direct_rate: f64,
+) -> Result<(), ExperimentError> {
+    let [opening, closing] = &streamed.timings;
+    let seconds = closing.taken_ns.saturating_sub(opening.taken_ns) as f64 / 1e9;
+    let within =
+        Population::between(opening, closing.clone()).map_err(ExperimentError::workload)?;
+    set_commits(
+        repetition,
+        ["queued_verifications", "queued_after_window"],
+        &within,
+        drained,
+        seconds,
+    );
+    let measured = &streamed.measured;
+    let (scheduled, sent) = (pace.scheduled(window), measured.answered());
+    let (admitted, settled) = (measured.executions.len() as u64, within.count(COMMITTED));
+    repetition.set("queued_scheduled", Reading::count(scheduled));
+    repetition.set("queued_admitted", Reading::count(admitted));
+    repetition.set(
+        "queued_unsent",
+        Reading::count(scheduled.saturating_sub(sent)),
+    );
+    repetition.set("queued_errors", Reading::count(measured.unexpected(None)));
+    repetition.set(
+        "queued_outstanding",
+        Reading::count(admitted.saturating_sub(settled)),
+    );
+    repetition.set(
+        "queued_rate",
+        Reading::exact(settled as f64 / seconds.max(f64::MIN_POSITIVE)),
+    );
+    let lateness: Vec<u64> = measured.lateness_us.iter().map(|(_, late)| *late).collect();
+    repetition.set(
+        "queued_lateness_p99_ms",
+        Reading::percentile(&lateness, 0.99, 1e3),
+    );
+    repetition.set("submit_p99_ms", measured.percentile(0.99));
+    for (id, samples, offered) in [
+        ("job_backlog", &streamed.jobs, pace.rate),
+        ("scribe_backlog", &streamed.scribe, pace.rate + direct_rate),
+    ] {
+        repetition.set(&format!("{id}_growth"), growth(samples, offered));
+        repetition.set(
+            &format!("{id}_peak"),
+            samples
+                .iter()
+                .map(|(_, items)| *items)
+                .max_by(f64::total_cmp)
+                .map_or_else(
+                    || Reading::missing("no backlog was read in the window"),
+                    Reading::exact,
+                ),
+        );
+    }
+    if !measured.errors.is_empty() {
+        repetition
+            .observations
+            .push(format!("queued refusals by code: {:?}", measured.errors));
+    }
+    Ok(())
+}
+
+/// Sets what a queued window's commits show, those in it as `work` and its
+/// drain's as `after`: `within`, those between its two
 /// snapshots, `seconds` apart on the server's clock, are the durable
 /// completions it earns; `drained` adds the ones that committed in the
 /// drain, so every submission's latency and queue wait is in its
@@ -2753,14 +3071,15 @@ async fn refill(
 /// included, over the window; without it the window is invalid.
 fn set_commits(
     repetition: &mut Repetition,
+    [work, after]: [&str; 2],
     within: &Population,
     drained: &Population,
     seconds: f64,
 ) {
     let earned = within.count(COMMITTED);
-    repetition.set("verifications", Reading::count(earned));
+    repetition.set(work, Reading::count(earned));
     repetition.set(
-        "verifications_after_window",
+        after,
         Reading::count(drained.count(COMMITTED).saturating_sub(earned)),
     );
     let commits = drained.elapsed(COMMITTED, wyrd_benchmark::SUCCESS);
@@ -3113,7 +3432,7 @@ mod tests {
         let pace = Pace {
             start,
             clients: 4,
-            rate: 1_000,
+            rate: 1_000.0,
         };
         assert_eq!(pace.due(0, 0), start);
         assert_eq!(pace.due(1, 0) - start, Duration::from_millis(1));
@@ -3547,6 +3866,7 @@ mod tests {
             directory.path().join("logs"),
             crate::verification::workload::Bound::default(),
             Some(ProfileMode::Both),
+            std::collections::BTreeSet::new(),
         );
         let mut start = async |language: Language, native| {
             let driver =
@@ -3990,7 +4310,7 @@ mod tests {
 
         let mut window = Repetition::default();
         let within = population(&opening, closing);
-        super::set_commits(&mut window, &within, &drained, seconds);
+        super::set_commits(&mut window, super::WORK, &within, &drained, seconds);
         assert_eq!(window.invalid, Vec::<String>::new());
         assert_eq!(window.reading("verifications").value, Some(2.0));
         assert_eq!(
@@ -4015,12 +4335,230 @@ mod tests {
         let mut untimed = Repetition::default();
         super::set_commits(
             &mut untimed,
+            super::WORK,
             &wyrd_capacity::capacity::Population::default(),
             &drained,
             seconds,
         );
         assert!(!untimed.reading("outstanding_depth").is_present());
         assert_eq!(untimed.invalid.len(), 1);
+    }
+
+    /// The mixed case judges both streams in every window. Its goals miss or
+    /// stay unproven without invalidating it: sustained growth of a backlog
+    /// fails the rate, whatever a drain later empties, noise proves nothing,
+    /// a delayed start misses only the arrival goal, and one slow window
+    /// misses although the pooled percentile is fast. A missed slot, an
+    /// excessively late start, a stream short of its 1,000 samples, or an
+    /// error makes it INVALID instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a stream's fault is hidden, blamed on the other goal, or
+    /// confused with an invalid measurement.
+    #[tokio::test(start_paused = true)]
+    async fn the_mixed_case_separates_missed_goals_from_invalid_runs() {
+        use wyrd_benchmark::Distribution;
+        use wyrd_capacity::experiment::{Arrivals, Outcome, Phase, Verdict};
+        type Change = fn(&mut Repetition);
+        const LAST: Phase = Phase::Repetition(2);
+        fn backlog(items: fn(u32) -> f64) -> Reading {
+            let samples: Vec<(f64, f64)> = (1..20).map(|at| (f64::from(at), items(at))).collect();
+            super::growth(&samples, 500.0)
+        }
+        fn p99(nanos: u64, samples: usize) -> Reading {
+            let latencies = Distribution::of_durations(&vec![nanos; samples]).expect("durations");
+            Reading::quantile(&latencies, 0.99, 1e6)
+        }
+        fn paced(missed: u64, lateness_us: f64) -> Arrivals {
+            Arrivals {
+                scheduled: 90_000,
+                sent: 90_000 - missed,
+                completed: 90_000 - missed,
+                missed,
+                capped: None,
+                lateness_p99_us: Some(lateness_us),
+            }
+        }
+        let missed = Some(Outcome::Missed);
+        let cases: [(&str, Change, Verdict, &str, Option<Outcome>); 10] = [
+            (
+                "a deep but flat backlog",
+                |window| window.set("job_backlog_growth", backlog(|_| 64.0)),
+                Verdict::Valid,
+                "",
+                None,
+            ),
+            (
+                "a backlog rising by 5% of the rate",
+                |window| window.set("job_backlog_growth", backlog(|at| f64::from(at) * 25.0)),
+                Verdict::Valid,
+                "job-backlog",
+                missed,
+            ),
+            (
+                "a noisy backlog",
+                |window| {
+                    let noise = backlog(|at| if at % 2 == 0 { 0.0 } else { 400.0 });
+                    window.set("scribe_backlog_growth", noise);
+                },
+                Verdict::Valid,
+                "scribe-backlog",
+                Some(Outcome::Unsettled),
+            ),
+            (
+                "a submission held past the window",
+                |window| window.set("queued_unsent", Reading::count(1)),
+                Verdict::Valid,
+                "queued-sent",
+                missed,
+            ),
+            (
+                "a delayed start",
+                |window| window.set("scheduled_ready_p99_ms", p99(3_000_000, 90_000)),
+                Verdict::Valid,
+                "arrival-p99",
+                missed,
+            ),
+            (
+                "one slow window of few calls",
+                |window| window.set("server_http_p99_ms", p99(900_000, 1_000)),
+                Verdict::Valid,
+                "server-http-p99",
+                missed,
+            ),
+            (
+                "a missed slot",
+                |window| window.arrivals = Some(paced(1, 100.0)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+            (
+                "an excessively late start",
+                |window| window.arrivals = Some(paced(0, 60_000.0)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+            (
+                "a queued stream short of samples",
+                |window| window.set("commit_p99_ms", p99(3_000_000, 999)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+            (
+                "an error",
+                |window| window.set("errors", Reading::count(1)),
+                Verdict::Invalid,
+                "",
+                None,
+            ),
+        ];
+        for (what, change, verdict, goal, outcome) in cases {
+            let case = crate::tests::case_record(
+                crate::cases::Category::Verification,
+                super::super::MIXED,
+                None,
+                Box::new(move |_, phase, window| {
+                    window.arrivals = Some(paced(0, 100.0));
+                    window.set("server_http_p99_ms", p99(300_000, 90_000));
+                    if phase == LAST {
+                        change(window);
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(case.verdict, verdict, "{what}: {:?}", case.reasons);
+            if verdict != Verdict::Valid {
+                continue;
+            }
+            let step = &case.record.as_ref().expect("a record").steps[0];
+            let unmet: Vec<(&str, Option<Outcome>)> = step
+                .criteria
+                .iter()
+                .filter(|judgment| judgment.outcome != Some(Outcome::Met))
+                .map(|judgment| (judgment.criterion.as_str(), judgment.outcome))
+                .collect();
+            let expected: Vec<(&str, Option<Outcome>)> = outcome
+                .is_some()
+                .then_some((goal, outcome))
+                .into_iter()
+                .collect();
+            assert_eq!(unmet, expected, "{what}");
+            let pooled = step
+                .aggregate
+                .as_ref()
+                .expect("an aggregate")
+                .reading("server_http_p99_ms");
+            assert!(pooled.value.is_some_and(|p99| p99 < 0.5), "{what}");
+        }
+        assert!(!super::growth(&[(1.0, 0.0), (2.0, 0.0)], 500.0).is_present());
+    }
+
+    /// A mixed window counts its queued stream apart from its direct calls:
+    /// due submissions never sent, refusals by code, and executions admitted
+    /// but not settled by its end each show in their own reading.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a held, refused or lost submission disappears.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_stream_accounts_for_every_due_submission() {
+        wyrd_benchmark::install().expect("the benchmark recorder installs");
+        let opening = wyrd_benchmark::snapshot();
+        let mut measured = super::Measured::default();
+        for sequence in 0..6 {
+            measured.record(1_000, Ok(true), false);
+            measured.executions.push(super::Owed {
+                execution: wyrd_spec::ids::ExecutionId::new_v7(),
+                sequence,
+                op: Op::Assert,
+                queued: true,
+            });
+        }
+        measured.record(1_000, Err("WYRD_VERIFICATION_429_STAGING_FULL"), false);
+        let closing = wyrd_benchmark::snapshot();
+        let drained = wyrd_capacity::capacity::Population::between(&opening, closing.clone())
+            .expect("one process");
+        let streamed = super::Streamed {
+            measured,
+            jobs: (1..20).map(|at| (f64::from(at), 64.0)).collect(),
+            scribe: Vec::new(),
+            timings: [opening, closing],
+        };
+        let mut window = Repetition::default();
+        super::set_stream(
+            &mut window,
+            &streamed,
+            &drained,
+            (
+                super::Pace::single(tokio::time::Instant::now(), 10.0),
+                Duration::from_secs(1),
+            ),
+            3_000.0,
+        )
+        .expect("one process");
+        for (id, expected) in [
+            ("queued_scheduled", 10.0),
+            ("queued_admitted", 6.0),
+            ("queued_unsent", 3.0),
+            ("queued_errors", 1.0),
+            ("queued_outstanding", 6.0),
+            ("job_backlog_peak", 64.0),
+        ] {
+            assert_eq!(window.reading(id).value, Some(expected), "{id}");
+        }
+        assert!(!window.reading("scribe_backlog_growth").is_present());
+        assert!(
+            window
+                .observations
+                .iter()
+                .any(|line| line.contains("WYRD_VERIFICATION_429_STAGING_FULL")),
+            "{:?}",
+            window.observations
+        );
     }
 
     /// A warmup is discarded only once its own work was right: an invalid
@@ -4041,7 +4579,14 @@ mod tests {
             warmup
         };
         assert!(super::warmed(clean()).is_ok());
-        for metric in ["errors", "wrong", "lost_writes", "unreconciled"] {
+        for metric in [
+            "errors",
+            "wrong",
+            "lost_writes",
+            "unreconciled",
+            "repeated",
+            "unrecorded",
+        ] {
             let mut warmup = clean();
             warmup.set(metric, Reading::count(1));
             let error = super::warmed(warmup).expect_err(metric).to_string();
@@ -4652,6 +5197,7 @@ mod tests {
                     directory.path().join("logs"),
                     crate::verification::workload::Bound::default(),
                     None,
+                    std::collections::BTreeSet::new(),
                 ),
             };
             let record = run(

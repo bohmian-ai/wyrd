@@ -125,6 +125,19 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
+        (Some("report"), _) if arguments.len() > 3 => {
+            let paths: Vec<&Path> = arguments[2..].iter().map(Path::new).collect();
+            match verification::shared::report(&paths) {
+                Ok(report) => {
+                    print!("{report}");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("capacity report: {message}");
+                    2
+                }
+            }
+        }
         (Some("compare"), _) => clickbench_compare::run_compare_cli(&arguments[2..]),
         (Some("profile"), _) if (3..=4).contains(&arguments.len()) => {
             let threads = arguments.get(3).map_or("", String::as_str);
@@ -1206,8 +1219,9 @@ mod tests {
     /// building: in a checkout holding only the script and the registry,
     /// with `cargo` and `mise` replaced by stubs that record any call, it
     /// prints exactly the driver's listing, and a bad category, flag or
-    /// selector is refused; neither calls a stub. An accepted Gateway
-    /// command line makes the one optimized build, never an SDK one.
+    /// selector is refused; neither calls a stub. An accepted command line
+    /// makes the one optimized build and, once each, only the engine and SDK
+    /// builds its selected cases run.
     ///
     /// # Panics
     ///
@@ -1287,10 +1301,9 @@ mod tests {
                 ],
                 "more than once",
             ),
-            (&["verification", "--soak"], "--soak"),
             (
-                &["verification", "--soak", "--cases", "queued-verify-d64"],
-                "--soak",
+                &["verification", "--soak", "--cases", "engine-verify-c2"],
+                "`engine-verify-c2`",
             ),
             (&["bifrost-writes", "--soak"], "--soak"),
             (&["verification", "--pace", "10"], "--pace"),
@@ -1316,27 +1329,46 @@ mod tests {
         std::fs::write(&driver, logged("capacity")).expect("driver");
         std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
-        for flags in [
-            &[][..],
-            &["--soak"],
-            &[
-                "--cases",
-                "streamed-1kib-capture-metadata.c1,buffered-1kib-capture-metadata.c64",
-                "--soak",
-            ],
-            &["--pace", "50", "--profile", "--allow-dirty"],
+        let (engine, python, typescript) = ("engine", "sdks:python", "sdks:typescript");
+        for (command, builds) in [
+            ("gateway", &[][..]),
+            ("gateway --soak", &[]),
+            (
+                "gateway --cases streamed-1kib-capture-metadata.c1,buffered-1kib-capture-metadata.c64 --soak",
+                &[],
+            ),
+            ("gateway --pace 50 --profile --allow-dirty", &[]),
+            ("verification", &[engine, python, typescript]),
+            ("verification --soak", &[engine, python, typescript]),
+            (
+                "verification --cases direct-verify-assert-r3000,queued-verify-assert-d64,mixed-verify-assert-r3000 --soak",
+                &[],
+            ),
+            ("verification --profile both --cases queued-verify-d64", &[]),
+            (
+                "verification --cases engine-verify-c1,engine-verify-c64",
+                &[engine],
+            ),
+            (
+                "verification --cases direct-verify-python-r3000,direct-verify-assert-python-r3000 --profile cpu",
+                &[python],
+            ),
+            (
+                "verification --profile heap --cases direct-verify-r3000,direct-verify-typescript-c1",
+                &[typescript],
+            ),
         ] {
             let _ = std::fs::remove_file(&calls);
-            let arguments: Vec<&str> = std::iter::once("gateway")
-                .chain(flags.iter().copied())
+            let arguments: Vec<&str> = command.split(' ').collect();
+            assert!(listing(&arguments).status.success(), "{command}");
+            let builds: Vec<String> = builds
+                .iter()
+                .map(|build| format!("mise run bench:build:{build}\n"))
                 .collect();
-            assert!(listing(&arguments).status.success(), "{arguments:?}");
+            let builds = builds.concat();
             assert_eq!(
                 std::fs::read_to_string(&calls).expect("calls"),
-                format!(
-                    "mise run bench:build\ncapacity l1 {}\n",
-                    arguments.join(" ")
-                )
+                format!("mise run bench:build\n{builds}capacity l1 {command}\n")
             );
         }
     }

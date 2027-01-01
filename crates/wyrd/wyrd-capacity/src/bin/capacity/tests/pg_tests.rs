@@ -854,6 +854,30 @@ async fn l1_smoke_writes() {
     assert_eq!(case.left_behind(), Vec::<String>::new());
 }
 
+/// An engine case answers VALID from the engine process alone, with its
+/// records kept and cleanup confirmed.
+///
+/// `mise run test:benchmark:l1` after `mise run bench:build` and
+/// `mise run bench:build:engine`, with Docker.
+///
+/// # Panics
+///
+/// Panics when the case is not VALID, a record is missing, or cleanup is
+/// not confirmed.
+#[tokio::test]
+#[ignore = "needs the binaries from `mise run bench:build` and `bench:build:engine`, and Docker"]
+async fn l1_smoke_engine() {
+    let case = SmokeCase::run(Category::Verification, "engine-verify-c64").await;
+    assert_eq!(case.status, CaseStatus::Valid, "{:?}", case.reasons);
+    assert!(
+        case.recorded(),
+        "{:?}\n{}",
+        case.record.as_ref().err(),
+        case.table
+    );
+    assert_eq!(case.left_behind(), Vec::<String>::new());
+}
+
 /// A Rust direct-verify case answers VALID, with its records kept and
 /// cleanup confirmed.
 ///

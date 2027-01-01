@@ -45,6 +45,8 @@ pub(super) struct Owed {
     pub sequence: u64,
     /// The call made.
     pub op: Op,
+    /// Whether it was submitted to the queue rather than answered directly.
+    pub queued: bool,
 }
 
 /// The exact Cards every owed execution must name.
@@ -98,6 +100,10 @@ pub(super) struct Reconciled {
     pub expected: u64,
     /// Those retained exactly once with the right verdict, input, and detail.
     pub matched: u64,
+    /// The submitted executions among `expected`; the rest were direct.
+    pub queued_expected: u64,
+    /// The submitted executions among `matched`.
+    pub queued_matched: u64,
     /// Executions retained that no call was acknowledged for.
     pub unexpected: u64,
     /// Encoded response bytes read.
@@ -262,14 +268,14 @@ impl<'a> Slice<'a> {
             })
     }
 
-    /// Counts the owed executions found exactly once and right, and names
-    /// those that were not.
-    fn close(mut self) -> (u64, u64, Vec<String>) {
-        let mut reconciled = 0;
+    /// Counts the owed executions found exactly once and right, direct then
+    /// queued, and names those that were not.
+    fn close(mut self) -> ([u64; 2], u64, Vec<String>) {
+        let mut reconciled = [0; 2];
         for (owed, found) in self.owed.iter().zip(std::mem::take(&mut self.found)) {
             let counts = [found.summaries, found.inputs, found.outputs];
             if counts == [1, 1, 1] && found.verdict.is_some() && !found.wrong {
-                reconciled += 1;
+                reconciled[usize::from(owed.queued)] += 1;
             } else if counts != [1, 1, 1] {
                 self.name(|| {
                     format!(
@@ -330,9 +336,10 @@ impl Readback {
             }
             tokio::time::sleep(VISIBLE_POLL).await;
         };
-        let (matched, unexpected, problems) = slice.close();
+        let ([direct, queued], unexpected, problems) = slice.close();
         let mut total = self.total();
-        total.matched += matched;
+        total.matched += direct + queued;
+        total.queued_matched += queued;
         total.unexpected += unexpected;
         name(&mut total.problems, problems);
         Ok(())
@@ -372,6 +379,7 @@ pub(super) async fn reconcile(
         cards,
         total: Mutex::new(Reconciled {
             expected: owed.len() as u64,
+            queued_expected: owed.iter().filter(|owed| owed.queued).count() as u64,
             problems,
             ..Reconciled::default()
         }),
@@ -444,6 +452,7 @@ mod tests {
                 execution: ExecutionId::new_v7(),
                 sequence,
                 op,
+                queued: false,
             })
             .collect();
         owed.sort_unstable_by_key(|owed| owed.execution);
@@ -531,13 +540,16 @@ mod tests {
     #[test]
     fn one_lost_execution_of_many_is_found() {
         for op in [Op::Assert, Op::Canonical] {
-            let (cards, owed) = (cards(), owed(op, 40));
+            let (cards, mut owed) = (cards(), owed(op, 40));
+            for owed in &mut owed {
+                owed.queued = owed.sequence >= 30;
+            }
             let (reconciled, unexpected, problems) = read(&cards, &owed, |_| false).close();
-            assert_eq!((reconciled, unexpected), (40, 0), "{problems:?}");
+            assert_eq!((reconciled, unexpected), ([30, 10], 0), "{problems:?}");
             let lost = read(&cards, &owed, |owed| owed.sequence == 33);
             assert!(lost.trails(), "a missing row may still be published");
             let (reconciled, _, problems) = lost.close();
-            assert_eq!(reconciled, 39);
+            assert_eq!(reconciled, [30, 9], "the lost stream is named");
             assert!(problems[0].contains("0 summaries"), "{problems:?}");
         }
     }
@@ -571,7 +583,11 @@ mod tests {
                 "output",
                 &output(Op::Assert, owed[0].sequence, 0).to_string(),
             );
-            assert_eq!((slice.trails(), slice.close().0), (trails, 1), "{status}");
+            assert_eq!(
+                (slice.trails(), slice.close().0),
+                (trails, [1, 0]),
+                "{status}"
+            );
         }
     }
 
@@ -597,7 +613,7 @@ mod tests {
             slice.history(&id, "input", input);
             slice.history(&id, "output", &output.to_string());
             let trails = slice.trails();
-            (slice.close().0, trails)
+            (slice.close().0[0], trails)
         };
         let own = output(Op::Canonical, 0, 1);
         assert_eq!(judge(right, &input(0), &own), (2, false));
@@ -636,7 +652,7 @@ mod tests {
 
         let mut twice = read(&cards, &owed, |_| false);
         twice.summary(right);
-        assert_eq!(twice.close().0, 1, "a second summary");
+        assert_eq!(twice.close().0, [1, 0], "a second summary");
         let mut stray = read(&cards, &owed, |_| false);
         let unknown = ExecutionId::new_v7().to_string();
         stray.summary([&unknown, "completed", "passed", &verifier, &subject]);

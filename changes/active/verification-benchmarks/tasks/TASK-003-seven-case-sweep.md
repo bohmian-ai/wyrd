@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012]
@@ -98,3 +98,77 @@ The combined default needs both inputs. Follow the [shared checks](README.md#evi
    and real direct and queued Agent fanout and retention with focused
    evidence. Reuse 001 where equivalent. Keep the task open until this
    [Mac proof](../design/notes.md#task-acceptance-on-macos) passes.
+
+## Execution record
+
+Base `1de47a4fe`, branch `vb/task-003`. Implementation and focused checks ran
+on macOS arm64.
+
+### Deferred to Linux
+
+The maintainer limited macOS to implementation and functional checks for this
+task: official benchmarks run later on Linux. Under that explicit exception:
+
+- **Entry 8 is deferred.** No `dist` build and no `mise run
+  benchmark:l1:verification` sweep was run on the Mac, so the seven-VALID-case
+  sweep, its 21 windows, phase times and live Mixed overlap are unproven.
+- **Live profiling is deferred.** No `samply` or `pprof` capture was taken or
+  inspected for a Verification case. Entry 7 is proved by tests of selection,
+  process roles and missing-capture handling only.
+- **Mixed has not run live.** Its runtime is covered by tests of each part.
+
+### What was delivered
+
+| Entry | Result | Evidence |
+|---|---|---|
+| 1 | New opt-in binary `verification-engine` in `vala-verify-bench` runs the real `VerificationEngine::execute` on 16 workers over bounded in-memory hosts. The driver runs it with no server, PostgreSQL, Docker or SDK. | `windows_account_for_every_execution` (1 and 64 tasks), `a_full_host_refuses_and_records_nothing`, `windows_read_the_engine_process_answer`, `engine_cases_run_without_postgres` |
+| 2 | `mixed-verify-assert-r3000`: direct and paced queued streams on one server, with separate readings, reconciliation and goals. | `the_mixed_step_judges_both_streams`, `the_mixed_case_separates_missed_goals_from_invalid_runs`, `a_queued_stream_accounts_for_every_due_submission` |
+| 3 | Saved queue reference per host, build profile, clock and workload. Two later runs fix the tolerance; the next within it confirms. Without a reference Mixed is `UNMEASURED` and not started. | `half_the_pooled_solo_rate_is_offered`, `only_an_independent_repeat_confirms_the_rate`, `one_run_counts_once`, `ineligible_and_mismatched_runs_set_no_rate` |
+| 4 | Seven routine cases on the fast clock; `--soak` adds six on the full one. Each SDK and the engine are built once and only when selected. | `soak_changes_only_the_clock_of_a_selection`, `category_listing_scripts_build_nothing` (call log per selection, with `--profile`), `a_run_uses_only_its_steps_languages` |
+| 5 | Verification history needs the designated Linux host and a confirmed clean reference. Gateway and Bifrost rules are unchanged. Comparison leaves provisional Mixed out. | `verification_history_needs_the_designated_host_and_a_confirmed_reference` (publishes all 13 Full cases with wide histograms under the 1 MiB limit and renders them), `eligible_sweeps_publish_compact_records_to_history` |
+| 6 | `capacity report` over several records brackets the highest rate all three SDKs share. | `a_confirmed_rate_is_bracketed_by_the_next_failure`, `a_pass_never_outranks_a_miss`, `unmatched_or_saturated_runs_leave_the_ceiling_unknown` |
+| 7 | Profiled cases start and capture only the processes they use, the `engine` role included. | `a_run_uses_only_its_steps_languages`, `client_captures_name_their_gaps`, the profiled rows of the launcher call log |
+
+### Functional runs on debug binaries
+
+Two short fast-clock runs used the debug driver directly, before the
+maintainer's rule against it was restated. They are diagnostic and no number
+from them is a result. They led to three fixes or findings:
+
+- `engine-verify-c1` was VALID. Both `engine-verify-c64` runs were INVALID
+  only for exceeding the 150 s drain allowance. Every window was correct: no
+  error, wrong, repeated or unrecorded execution. Checking over 31 million ids
+  for repeats took about 35 s a window in unoptimized code. The check now
+  merges presorted ids, but that did not shorten the debug run. Its time in an
+  optimized build is unmeasured; confirm it in the Linux sweep.
+- Engine cases started a PostgreSQL project. They no longer start PostgreSQL
+  or call Docker.
+- `queued-verify-assert-d64` was VALID and wrote a provisional reference.
+
+A record test also found that the Mixed queued-rate line always read
+`unavailable`; it now sums the windows.
+
+### Decisions to confirm
+
+- No Linux host is designated yet. Until a maintainer commits its record
+  fingerprint as `benchmarks/verification-host`, no Verification sweep enters
+  history.
+- A backlog that grows by 1% or more of the offered rate fails the Mixed rate;
+  a noisy trend leaves it unproven.
+- Confirming a queue reference takes at least four solo runs of one build.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked -p vala-verify-bench -p wyrd-capacity -E 'not test(pg_)'` | 276 passed, 9 skipped |
+| `cargo clippy --locked -p vala-verify-bench -p wyrd-capacity --all-targets -- -D warnings` | clean |
+| `cargo check --locked -p wyrd-server -p wyrd-server-verification` | clean, without `bench` |
+| `cargo tree` of `wyrd-capacity` (normal, build) | no `vala-*` crate |
+| `cargo tree` of `wyrd-server --features bench` (features) | no `test-support` or `test-utils` feature |
+| `scripts/checks/deps.sh`, `mise run check:workspace-hack` | pass |
+| `l1.sh`: listing, invalid selector, Bifrost `--soak` | listed; both refused with exit 2 before any build |
+| `cargo fmt --all --check`, `git diff --check` | clean |
+
+The `pg_` smoke tests, including the new `l1_smoke_engine`, were compiled and
+not run: they need the `dist` build.

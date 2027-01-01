@@ -26,6 +26,10 @@
 //!   Verifier whose one Agent check calls a local Gateway deployment backed
 //!   by a local provider; they share the correctness criteria and are never
 //!   judged by the overhead objective.
+//! - **L1, `engine-verify`:** the engine alone in its own process, with no
+//!   server ([`engine`]).
+//! - **L1, [`MIXED`]:** direct and queued single-Assert calls on one server,
+//!   the queued ones at a rate a saved solo run fixed ([`reference`]).
 //! - **L2, `competing`:** one stateful step whose every repetition runs open
 //!   loop capacity → overload → recovery ([`Schedule`]) with direct `verify`
 //!   and background `submit` together; every verification stages its result
@@ -33,12 +37,16 @@
 //!   progress in the same window.
 
 mod driver;
+pub(crate) mod engine;
 mod reconcile;
+pub(crate) mod reference;
 pub(crate) mod run;
+pub(crate) mod shared;
 
 use driver::Language;
 pub(crate) mod workload;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -90,6 +98,17 @@ pub const QUEUED_DEPTHS: [u64; 3] = [32, 64, 128];
 
 /// The depth of the queued canonical step.
 const QUEUED_AGENT_DEPTH: u64 = 64;
+
+/// The step that runs direct and queued single-Assert calls on one server.
+pub const MIXED: &str = "mixed-verify-assert-r3000";
+
+/// The flag that names the saved queue reference a [`MIXED`] run submits by.
+pub const REFERENCE_FLAG: &str = "--queue-reference";
+
+/// Fastest a mixed window's backlog may grow, as a share of the work offered
+/// a second. Work in flight neither grows nor shrinks, so any steady growth
+/// above this is load the server does not keep up with.
+pub const GROWTH_LIMIT: f64 = 0.01;
 
 /// Strict goal for a direct call's client p99s, from its invocation and from
 /// its due slot, milliseconds; equality misses.
@@ -269,20 +288,38 @@ impl Schedule {
 
 /// Plans the Verification experiment at the context's level: refuses unknown
 /// flags, declares it, and prepares the workload, which starts the server
-/// only once the run admits it and profiles its language drivers under
-/// `--profile`.
+/// only once the run admits it and, under `--profile`, the drivers of the
+/// languages its selected steps use. A [`MIXED`] run submits at the rate the
+/// queue reference its [`REFERENCE_FLAG`] names fixed, which its record
+/// carries.
 ///
 /// # Errors
 ///
-/// Returns a message for an unknown flag, an invalid rate, or a malformed
-/// `--profile`.
+/// Returns a message for an unknown flag, an invalid rate, a malformed
+/// `--profile`, or a mixed run without a matching queue reference.
 pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Plan, String> {
+    if context.level == Level::One && engine::selected(context.arguments)? {
+        return engine::plan(context, base);
+    }
+    let mixed = named(context.arguments, MIXED)?;
     let valued: &[&str] = match context.level {
+        Level::One if mixed => &[REFERENCE_FLAG],
         Level::One => &[],
         Level::Two => &RATE_FLAGS,
     };
     context.known(valued, &[])?;
-    let declaration = declare(context.level, context.arguments, base)?;
+    let mut declaration = declare(context.level, context.arguments, base)?;
+    if mixed {
+        let path = crate::flags::value(context.arguments, REFERENCE_FLAG)?.ok_or_else(|| {
+            format!(
+                "`{MIXED}` needs {REFERENCE_FLAG}: its queued rate is half a saved `{}` rate",
+                reference::SOLO
+            )
+        })?;
+        let reference = reference::named(path.as_ref(), &declaration)?;
+        offer(&mut declaration, &reference);
+    }
+    let languages = languages(&declaration, context.arguments)?;
     let logs = context.output(Engine::Verification, &declaration.experiment);
     let checked = |check| {
         declaration
@@ -301,21 +338,72 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
             logs,
             bound,
             crate::levels::profile(context.arguments)?,
+            languages,
         )),
     })
 }
 
-/// The Verification declaration at `level` over `base`, reading the L2 rate
-/// flags from `arguments` (program name first). Pure: it starts nothing.
+/// Whether `--steps` names `id`.
 ///
 /// # Errors
 ///
-/// Returns a message for an L2 rate flag that is not a positive number.
+/// Returns the `--steps` value refusal.
+fn named(arguments: &[String], id: &str) -> std::result::Result<bool, String> {
+    Ok(crate::flags::value(arguments, "--steps")?
+        .is_some_and(|steps| steps.split(',').any(|step| step.trim() == id)))
+}
+
+/// Paces `declaration`'s mixed step at the rate `reference` fixed, and
+/// records where that rate came from.
+fn offer(declaration: &mut Declaration, reference: &reference::Reference) {
+    for step in &mut declaration.steps {
+        if step.id == MIXED {
+            step.params
+                .insert("submit_rate".to_owned(), json!(reference.submit_rate()));
+        }
+    }
+    declaration
+        .controls
+        .insert("queue_reference".to_owned(), reference.control());
+}
+
+/// The client languages of the steps a run of `arguments` measures: those
+/// `--steps` names, or every declared one.
+///
+/// # Errors
+///
+/// Returns the `--steps` value refusal, or a step whose language no driver
+/// serves.
+fn languages(
+    declaration: &Declaration,
+    arguments: &[String],
+) -> std::result::Result<BTreeSet<Language>, String> {
+    let all = crate::flags::value(arguments, "--steps")?.is_none();
+    let mut languages = BTreeSet::new();
+    for step in &declaration.steps {
+        if all || named(arguments, &step.id)? {
+            languages.insert(Language::of(step).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(languages)
+}
+
+/// The Verification declaration at `level` over `base`, reading the L2 rate
+/// flags from `arguments` (program name first): the engine's own when they
+/// name engine steps ([`engine::selected`]). Pure: it starts nothing.
+///
+/// # Errors
+///
+/// Returns a message for an L2 rate flag that is not a positive number, or
+/// for engine and hosted steps named together.
 pub fn declare(
     level: Level,
     arguments: &[String],
     base: Declaration,
 ) -> std::result::Result<Declaration, String> {
+    if level == Level::One && engine::selected(arguments)? {
+        return Ok(engine::declare(base));
+    }
     let mut declaration = match level {
         Level::One => direct(
             base,
@@ -323,6 +411,7 @@ pub fn declare(
             &sweeps(arguments)?,
             asserts(arguments)?,
             queues(arguments)?,
+            named(arguments, MIXED)?,
         ),
         Level::Two => competing(base, arguments)?,
     };
@@ -469,6 +558,30 @@ fn queued_metrics() -> Vec<Metric> {
         .collect()
 }
 
+/// The metrics only the mixed step fills: its queued stream's own counts,
+/// apart from the direct calls `verifications` counts.
+fn mixed_metrics() -> Vec<Metric> {
+    let trend = "least-squares slope of 19 or more evenly spaced reads inside the window, as the two-standard-error bounds of its share of the work offered a second; the drain never changes it, and bounds on both sides of the limit leave the rate unproven";
+    [
+        ("queued_verifications", "verifications", "server: queued completions committed inside the window; never added to the direct `verifications`"),
+        ("queued_after_window", "verifications", "server: queued executions of the window whose completion committed in its drain"),
+        ("queued_scheduled", "submissions", "client: queued submissions due inside the window at the reference's rate"),
+        ("queued_admitted", "submissions", "client: queued submissions whose durable admission returned"),
+        ("queued_unsent", "submissions", "client: queued submissions due inside the window and never sent, because the step's depth stayed outstanding until it ended"),
+        ("queued_errors", "submissions", "client: refused queued submissions, also in `errors`"),
+        ("queued_outstanding", "executions", "queued executions admitted and not yet committed when the window ended; it opened with none"),
+        ("queued_rate", "verifications/s", "server: queued completions committed inside the window per second of it"),
+        ("queued_lateness_p99_ms", "ms", "client: p99 of how long after its due slot each queued submission was sent, waits for a full depth included"),
+        ("submit_p99_ms", "ms", "client: p99 of the public `submit` until its durable admission returned"),
+        ("job_backlog_growth", "share", trend),
+        ("job_backlog_peak", "executions", "the most queued submissions due and not yet committed at any read, those held back included"),
+        ("scribe_backlog_growth", "share", trend),
+        ("scribe_backlog_peak", "records", "server: the most records pending in Scribe's outbox at any read"),
+    ]
+    .map(|(id, unit, boundary)| Metric::raw(id, unit, boundary))
+    .to_vec()
+}
+
 /// The server percentiles of direct `verify` at `scope`, and the client
 /// percentiles, of the boundary `client` describes, beside them.
 fn latency_metrics(scope: &str, client: &str) -> Vec<Metric> {
@@ -573,14 +686,16 @@ fn asserts(arguments: &[String]) -> std::result::Result<Vec<Step>, String> {
 
 /// The L1 declaration: closed-loop direct `verify` at each of [`CLIENTS`],
 /// with `model` the diagnostic model steps at the same counts, the Rust
-/// diagnostic closed-loop steps at each of `sweep` in client order, and the
-/// named single-Assert steps `asserts` and queued steps `queues`.
+/// diagnostic closed-loop steps at each of `sweep` in client order, the
+/// named single-Assert steps `asserts` and queued steps `queues`, and the
+/// [`MIXED`] step when `mixed`, whose submission rate [`offer`] sets.
 fn direct(
     mut base: Declaration,
     model: bool,
     sweep: &[u64],
     asserts: Vec<Step>,
     queues: Vec<Step>,
+    mixed: bool,
 ) -> Declaration {
     let populations: Vec<(Language, u64, Option<u64>, String)> = Language::ALL
         .iter()
@@ -676,10 +791,16 @@ fn direct(
             json!(format!("diagnostic model steps: `{}` has one Agent check routed through local Gateway deployment `{}` for one iteration; the deployment calls a loopback plaintext HTTP/1.1 OpenAI-compatible provider in the driver process that answers every call at once with a passing Verdict citing slot `{}` and fixed usage (11 prompt, 4 completion tokens); unexercised: TLS, provider authentication, retries, fallbacks, streaming, tool calls, and remote provider latency, none of which is measured or zero", workload::JUDGE_VERIFIER, workload::JUDGE_DEPLOYMENT, workload::JUDGE_SLOT)),
         );
     }
-    let paced: Vec<String> = asserts.iter().map(|step| step.id.clone()).collect();
+    let mixes: Vec<String> = mixed.then(|| MIXED.to_owned()).into_iter().collect();
+    let paced: Vec<String> = asserts
+        .iter()
+        .map(|step| step.id.clone())
+        .chain(mixes.iter().cloned())
+        .collect();
     correct.extend(paced.iter().cloned());
-    let queued: Vec<String> = queues.iter().map(|step| step.id.clone()).collect();
+    let mut queued: Vec<String> = queues.iter().map(|step| step.id.clone()).collect();
     let answered: Vec<String> = correct.iter().chain(&queued).cloned().collect();
+    queued.extend(mixes.iter().cloned());
     let conversed: Vec<String> = queues
         .iter()
         .filter(|step| step.text("check") == Some("canonical"))
@@ -688,6 +809,16 @@ fn direct(
         .collect();
     base.steps.extend(asserts);
     base.steps.extend(queues);
+    if mixed {
+        base.steps.push(Step::measured(
+            MIXED,
+            json!({ "clients": PACED_CLIENTS, "rate": PACED_RATE, "op": "mixed", "check": "assert", "language": Language::Rust.name(), "depth": QUEUED_AGENT_DEPTH }),
+        ));
+        base.controls.insert(
+            "mixed".to_owned(),
+            json!(format!("`{MIXED}` offers the direct single-Assert arrivals of `{ASSERT_STEP}-r{PACED_RATE}` and, on the same server over the same window, queued submissions of the same Verifier at a fixed rate with at most {QUEUED_AGENT_DEPTH} outstanding; `verifications` and every client and direct server reading are the direct calls', `queued_*`, `commit_*` and `queue_wait_*` the queued stream's; server CPU and memory are both streams' together, so CPU per verification holds the queued work too; compare the direct readings with that step alone")),
+        );
+    }
     if base
         .steps
         .iter()
@@ -707,6 +838,9 @@ fn direct(
             json!("queued steps keep `depth` executions outstanding through the public Rust client's `observe().submit`, spread over the applications, and submit another only once the server credits a durable completion, read as one count by long poll and never per execution; a completion counts in the window its commit was observed in, on the server's clock"),
         );
         base.metrics.extend(queued_metrics());
+    }
+    if mixed {
+        base.metrics.extend(mixed_metrics());
     }
     base.metrics.extend(latency_metrics(
         "every acknowledged call",
@@ -935,6 +1069,16 @@ fn direct(
             .map(|(id, metric, limit)| {
                 Criterion::goal(id, metric, &paced, Op::Lt, limit).percentile(99)
             }),
+        );
+    }
+    if mixed {
+        base.criteria.extend(
+            [
+                ("queued-sent", "queued_unsent", 0.0),
+                ("job-backlog", "job_backlog_growth", GROWTH_LIMIT),
+                ("scribe-backlog", "scribe_backlog_growth", GROWTH_LIMIT),
+            ]
+            .map(|(id, metric, limit)| Criterion::goal(id, metric, &mixes, Op::Le, limit)),
         );
     }
     base
@@ -1539,6 +1683,94 @@ mod tests {
                 assert!(routine.metric(metric).is_none(), "{metric}");
             }
             assert_eq!(declaration.refusals(), Vec::new());
+        }
+    }
+
+    /// The mixed step carries the direct step's goals and the queued step's
+    /// sample floors, judges each stream's backlog and unsent submissions as
+    /// goals, and takes its submission rate only from a queue reference.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a stream goes unjudged, a rate is assumed, or the step
+    /// leaks into the routine run.
+    #[test]
+    fn the_mixed_step_judges_both_streams() {
+        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        assert!(routine.steps.iter().all(|step| step.id != super::MIXED));
+        let arguments = line(&["--steps", super::MIXED]);
+        let mut declaration =
+            declare(Level::One, &arguments, base(Level::One)).expect("the mixed step is declared");
+        assert_eq!(declaration.refusals(), Vec::new());
+        let judged: Vec<(&str, bool)> = declaration
+            .criteria
+            .iter()
+            .filter(|criterion| criterion.steps.iter().any(|step| step == super::MIXED))
+            .map(|criterion| {
+                (
+                    criterion.id.as_str(),
+                    criterion.rule.over == wyrd_capacity::experiment::Over::Each,
+                )
+            })
+            .collect();
+        assert_eq!(
+            judged,
+            [
+                ("no-errors", false),
+                ("correct-verdicts", false),
+                ("no-lost-evidence", false),
+                ("commit-samples", false),
+                ("queue-wait-samples", false),
+                ("invocation-p99", true),
+                ("arrival-p99", true),
+                ("server-http-p99", true),
+                ("queued-sent", true),
+                ("job-backlog", true),
+                ("scribe-backlog", true),
+            ]
+        );
+        let step = declaration.steps.last().expect("it is declared last");
+        assert_eq!(
+            [
+                step.number("rate"),
+                step.number("clients"),
+                step.number("depth")
+            ],
+            [Some(3_000), Some(64), Some(64)]
+        );
+        assert!(!step.params.contains_key("submit_rate"));
+        let reference = super::reference::tests::reference(1_000.0);
+        super::offer(&mut declaration, &reference);
+        let step = declaration.steps.last().expect("it is declared last");
+        assert_eq!(step.params["submit_rate"], 500.0);
+        assert_eq!(
+            declaration.controls["queue_reference"]["status"],
+            "provisional"
+        );
+    }
+
+    /// A run prepares only the client languages its named steps use.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a Rust selection brings an SDK runtime, or one SDK's
+    /// brings the other's.
+    #[test]
+    fn a_run_uses_only_its_steps_languages() {
+        use super::Language::{Python, Rust, TypeScript};
+        for (steps, expected) in [
+            ("direct-verify-assert-r3000", &[Rust][..]),
+            (super::MIXED, &[Rust]),
+            ("queued-verify-assert-d64", &[Rust]),
+            ("direct-verify-assert-python-r3000", &[Python]),
+            ("direct-verify-typescript-r3000", &[TypeScript]),
+            ("direct-verify-c1, direct-verify-python-c1", &[Rust, Python]),
+        ] {
+            let arguments = line(&["--steps", steps]);
+            let declaration =
+                declare(Level::One, &arguments, base(Level::One)).expect("the steps declare");
+            let used = super::languages(&declaration, &arguments).expect("declared languages");
+            assert_eq!(used.into_iter().collect::<Vec<_>>(), expected, "{steps}");
         }
     }
 

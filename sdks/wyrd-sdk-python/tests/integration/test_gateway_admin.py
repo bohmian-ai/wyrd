@@ -79,8 +79,18 @@ def test_deployment_without_capabilities_is_refused(gateway: Gateway) -> None:
     assert refused.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
 
 
-def test_deepseek_round_trips_beside_a_custom_deepseek(gateway: Gateway) -> None:
-    for name, provider in (("own-key", "deepseek"), ("built-in-key", "builtin:deepseek")):
+@pytest.mark.parametrize(
+    ("adapter", "model"),
+    [
+        ("deepseek", "deepseek-flash"),
+        ("mistral", "mistral-large-4-0"),
+        ("meta", "muse-spark-1.3"),
+    ],
+)
+def test_a_built_in_round_trips_beside_a_custom_provider_of_its_name(
+    gateway: Gateway, adapter: Literal["deepseek", "mistral", "meta"], model: str
+) -> None:
+    for name, provider in (("own-key", adapter), ("built-in-key", f"builtin:{adapter}")):
         written = cli.put_provider_credential(
             {
                 "name": name,
@@ -91,23 +101,23 @@ def test_deepseek_round_trips_beside_a_custom_deepseek(gateway: Gateway) -> None
         assert (written["provider"], written["source"]) == (provider, "managed_secret")
         assert gateway.credential(name) == written
     target: ProviderDeployment = {
-        "name": "deepseek",
-        "adapter": "deepseek",
+        "name": adapter,
+        "adapter": adapter,
         "auth": {"bearer": {"credential": "built-in-key"}},
-        "models": ["deepseek-flash"],
+        "models": [model],
     }
 
     assert gateway.put_deployment(target) == {**target, "access": "open"}
     with pytest.raises(WyrdError) as crossed:
         gateway.put_deployment({**target, "auth": {"bearer": {"credential": "own-key"}}})
     assert crossed.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
-    assert gateway.deployment("deepseek") == {**target, "access": "open"}
-    gateway.delete_deployment("deepseek")
+    assert gateway.deployment(adapter) == {**target, "access": "open"}
+    gateway.delete_deployment(adapter)
 
 
-@pytest.mark.parametrize("adapter", ["grok", "mistral", "meta"])
+@pytest.mark.parametrize("adapter", ["grok"])
 def test_a_built_in_that_is_not_enabled_cannot_be_written(
-    gateway: Gateway, adapter: Literal["grok", "mistral", "meta"]
+    gateway: Gateway, adapter: Literal["grok"]
 ) -> None:
     cli.put_provider_credential(environment_credential("not-enabled-key"))
 

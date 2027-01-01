@@ -2476,9 +2476,10 @@ def deepseek_chat(
     *,
     stream: bool,
     usage: dict[str, Any] = DEEPSEEK_CHAT_USAGE,
+    model: str = "deepseek-flash",
 ) -> Answer:
-    """One DeepSeek Chat answer of ``message``; a streamed one splits each text in two."""
-    head = {"id": "c", "created": 1, "model": "deepseek-flash"}
+    """One Chat answer of ``message`` by ``model``; a streamed one splits each text in two."""
+    head = {"id": "c", "created": 1, "model": model}
     if not stream:
         answer = {
             **head,
@@ -2503,18 +2504,21 @@ def deepseek_chat(
     chunks: list[dict[str, Any]] = [
         {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in deltas
     ]
-    # DeepSeek reports usage on the chunk that finishes, not on one of its own.
+    # DeepSeek and Mistral report usage on the chunk that finishes, not on one of its own.
     last = {"index": 0, "delta": {"content": ""}, "finish_reason": finish}
     chunks.append({"choices": [last], "usage": usage})
     frames = [json.dumps({**head, "object": "chat.completion.chunk", **c}) for c in chunks]
     return Answer("".join(f"data: {frame}\n\n" for frame in [*frames, "[DONE]"]))
 
 
-def ask_chat(client: openai.OpenAI, *, stream: bool, **request: Any) -> tuple[Any, str, Any]:
-    """The assistant message, finish reason and usage of one Chat tool turn."""
+def ask_chat(
+    client: openai.OpenAI, *, stream: bool, bound: str = "max_completion_tokens", **request: Any
+) -> tuple[Any, str, Any]:
+    """The assistant message, finish reason and usage of one Chat tool turn whose output
+    limit is named ``bound``."""
     options: dict[str, Any] = {
         "model": DEEPSEEK,
-        "max_completion_tokens": 64,
+        bound: 64,
         "tools": [WEATHER_TOOL],
         **request,
     }
@@ -2797,3 +2801,220 @@ def test_deepseek_error_reaches_the_caller_once(
     assert "reasoning_content is missing" in refused.value.message
     assert DEEPSEEK_KEY not in refused.value.response.text
     assert [delivery.path for delivery in upstream.deliveries] == [path]
+
+
+MISTRAL = "mistral/mistral-large-4-0"
+META = "meta/muse-spark-1.3"
+SUPPLIER_KEYS = {MISTRAL: "sk-mistral-payer", META: "sk-meta-payer"}
+"""The distinct key the tenant pays each supplier with."""
+CACHED_USAGE = {
+    "prompt_tokens": 30,
+    "completion_tokens": 12,
+    "total_tokens": 42,
+    "prompt_tokens_details": {"cached_tokens": 20},
+}
+"""A turn with a cached prompt, as both suppliers report it."""
+OBFUSCATED = {"stream": True, "stream_options": {"include_obfuscation": True}}
+"""A streamed request for padding Mistral does not send."""
+CACHED_SETTLED = {
+    ("input_tokens", "30"),
+    ("cache_read_input_tokens", "20"),
+    ("output_tokens", "12"),
+}
+"""What Wyrd records for that turn."""
+
+
+@pytest.fixture
+def chat_suppliers(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> tuple[WyrdTestServer, Receiver]:
+    """A server offering Mistral's and Meta's qualified models, with metadata capture."""
+    server, upstream = gateway_server
+    deploy(server, "mistral", models=["mistral-large-4-0"], secret=SUPPLIER_KEYS[MISTRAL])
+    deploy(server, "meta", models=["muse-spark-1.3"], secret=SUPPLIER_KEYS[META])
+    Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+    return server, upstream
+
+
+def assert_supplier_received(
+    upstream: Receiver, model: str, token: str, *bodies: dict[str, Any]
+) -> None:
+    """``model``'s supplier received exactly ``bodies``, naming its own model, with its key alone."""
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/chat/completions"] * len(
+        bodies
+    )
+    key = f"Bearer {SUPPLIER_KEYS[model]}"
+    assert_upstream_credentials(upstream, "authorization", key, token)
+    native = model.partition("/")[2]
+    assert [delivery.body for delivery in upstream.deliveries] == [
+        {**body, "model": native} for body in bodies
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_openai_client_finishes_a_mistral_tool_turn(
+    chat_suppliers: tuple[WyrdTestServer, Receiver], stream: bool
+) -> None:
+    server, upstream = chat_suppliers
+    called = [
+        {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "weather", "arguments": json.dumps({"city": city})},
+        }
+        for call_id, city in (("D681PevKs", "Oslo"), ("x7Kq2LmZ9", "Bergen"))
+    ]
+    for message, finish in (
+        ({"content": "", "tool_calls": called}, "tool_calls"),
+        ({"content": "3 C and 7 C."}, "stop"),
+    ):
+        upstream.script(
+            "/v1/chat/completions",
+            deepseek_chat(
+                message, finish, stream=stream, usage=CACHED_USAGE, model="mistral-large-4-0"
+            ),
+        )
+    token = server.access_token()
+    client = openai_client(server, token)
+    [item] = capabilities(client, token, model=MISTRAL)["items"]
+    assert any(
+        TOOL_FEATURES <= set(entry["features"]) for entry in chat_interface(item)["verified"]
+    )
+    options: dict[str, Any] = {"bound": "max_tokens", "model": item["address"], "stop": ["END"]}
+    asked = {"stream_options": {"include_usage": True}} if stream else {}
+
+    turn, finish, first = ask_chat(client, stream=stream, messages=MESSAGES, **options, **asked)
+    assert (turn["tool_calls"], finish) == (called, "tool_calls")
+    turn.pop("reasoning_content", None)
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": weather(**json.loads(call["function"]["arguments"])),
+        }
+        for call in reversed(turn["tool_calls"])
+    ]
+    history = [*MESSAGES, turn, *results]
+    answer, finish, second = ask_chat(client, stream=stream, messages=history, **options, **asked)
+
+    assert (answer["content"], finish) == ("3 C and 7 C.", "stop")
+    for reported in (first, second):
+        assert (reported.prompt_tokens, reported.completion_tokens) == (30, 12)
+        assert reported.prompt_tokens_details.cached_tokens == 20
+    # Mistral's request schema is closed and has no ``stream_options``.
+    sent: dict[str, Any] = {"max_tokens": 64, "stop": ["END"], "tools": [WEATHER_TOOL]}
+    if stream:
+        sent["stream"] = True
+    assert_supplier_received(
+        upstream, MISTRAL, token, {**sent, "messages": MESSAGES}, {**sent, "messages": history}
+    )
+    rows = calls(server, "operation = 'chat_completions'", "outcome, streaming, usage")
+    assert [(r["outcome"], r["streaming"], usage([r])) for r in rows] == [
+        ("succeeded", stream, CACHED_SETTLED)
+    ] * 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_openai_client_reads_bounded_meta_text(
+    chat_suppliers: tuple[WyrdTestServer, Receiver], stream: bool
+) -> None:
+    server, upstream = chat_suppliers
+    head = {"id": "c", "created": 1, "model": "muse-spark-1.3"}
+    counts = {**CACHED_USAGE, "completion_tokens_details": {"reasoning_tokens": 7}}
+    request: dict[str, Any] = {"messages": MESSAGES, "max_completion_tokens": 64}
+    token = server.access_token()
+    client = openai_client(server, token)
+    if stream:
+        request |= {"stream": True, "stream_options": {"include_usage": True}}
+        chunks: list[dict[str, Any]] = [
+            {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            for delta, finish in (
+                ({"role": "assistant", "content": "Hel"}, None),
+                ({"content": "lo."}, None),
+                ({}, "stop"),
+            )
+        ]
+        # Meta reports usage on a last chunk of its own, when asked.
+        chunks.append({"choices": [], "usage": counts})
+        frames = [json.dumps({**head, "object": "chat.completion.chunk", **c}) for c in chunks]
+        answer = Answer("".join(f"data: {frame}\n\n" for frame in [*frames, "[DONE]"]))
+        upstream.script("/v1/chat/completions", answer)
+        received = list(client.chat.completions.create(model=META, **request))
+        choices = [choice for chunk in received for choice in chunk.choices]
+        text = "".join(choice.delta.content or "" for choice in choices)
+        finish, reported = choices[-1].finish_reason, received[-1].usage
+    else:
+        message = {"role": "assistant", "content": "Hello."}
+        body = {
+            **head,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            "usage": counts,
+        }
+        upstream.script("/v1/chat/completions", json_answer(body))
+        completion = client.chat.completions.create(model=META, **request)
+        [choice] = completion.choices
+        text, finish, reported = choice.message.content, choice.finish_reason, completion.usage
+
+    assert (text, finish) == ("Hello.", "stop")
+    assert isinstance(reported, CompletionUsage)
+    assert (reported.prompt_tokens, reported.completion_tokens) == (30, 12)
+    assert_supplier_received(upstream, META, token, request)
+    [row] = calls(server, "operation = 'chat_completions'", "outcome, streaming, usage")
+    assert (row["outcome"], row["streaming"]) == ("succeeded", stream)
+    assert usage([row]) == CACHED_SETTLED | {("reasoning_output_tokens", "7")}
+
+
+@pytest.mark.parametrize(
+    ("model", "surface", "options", "field"),
+    [
+        (META, "chat", {"stop": "END"}, "stop"),
+        (META, "chat", {"stop": ["END"], "stream": True}, "stop"),
+        (MISTRAL, "chat", OBFUSCATED, "stream_options"),
+        (META, "responses", {}, ""),
+        (MISTRAL, "responses", {}, ""),
+        (META, "embeddings", {}, ""),
+        (MISTRAL, "embeddings", {}, ""),
+    ],
+)
+def test_chat_suppliers_refuse_what_they_cannot_honor_without_dispatch(
+    chat_suppliers: tuple[WyrdTestServer, Receiver],
+    model: str,
+    surface: str,
+    options: dict[str, Any],
+    field: str,
+) -> None:
+    server, upstream = chat_suppliers
+    client = openai_client(server, server.access_token())
+
+    with pytest.raises(openai.APIStatusError) as refused:
+        if surface == "chat":
+            client.chat.completions.create(model=model, messages=MESSAGES, **options)
+        elif surface == "responses":
+            client.responses.create(model=model, input="hi", store=False, max_output_tokens=64)
+        else:
+            client.embeddings.create(model=model, input="hi")
+
+    assert 400 <= refused.value.status_code < 500
+    assert str(refused.value.code).startswith("WYRD_GATEWAY_4")
+    assert field in refused.value.message
+    assert upstream.deliveries == []
+
+
+@pytest.mark.parametrize("model", [MISTRAL, META])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_a_chat_suppliers_error_reaches_the_caller_once(
+    chat_suppliers: tuple[WyrdTestServer, Receiver], model: str, stream: bool
+) -> None:
+    server, upstream = chat_suppliers
+    body = {"error": {"message": "max_tokens is too large", "type": "invalid_request_error"}}
+    answer = Answer(json.dumps(body), status=400, content_type="application/json")
+    upstream.script("/v1/chat/completions", answer)
+    client = openai_client(server, server.access_token())
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        client.chat.completions.create(model=model, messages=MESSAGES, stream=stream)
+
+    assert "max_tokens is too large" in refused.value.message
+    assert SUPPLIER_KEYS[model] not in refused.value.response.text
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/chat/completions"]

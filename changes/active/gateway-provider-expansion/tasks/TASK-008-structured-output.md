@@ -152,6 +152,49 @@ Responses item lifecycle. No prompt-based schema enforcement or new IO.
      that leaves reasoning out of its completion count but adds it to the total
      now has unknown usage.
 
+7. Remediation Round 2. Tested code revision
+   `bff75cc40a62bb90e60d0a7bfe5d44d6dfda5360`, with `origin/main` `83719c25a0` (TASK-007) merged.
+   The later commit changes this file only. Where it differs from items 5 and 6,
+   this record applies.
+   - **Merge.** Both sides of each conflict are kept. In the overlapping files,
+     the only main lines that differ are ones this task already changed.
+   - **F3, Google.** `GoogleUsageMetadata` in Skald now keeps whether
+     `totalTokenCount` was reported and reads `toolUsePromptTokenCount`. Google
+     defines the total as prompt, candidates, tool-use prompt and thoughts
+     together, so any other reported total, zero included, leaves usage unknown.
+     This replaces item 6's rule that a higher total stays known. Tool-use
+     prompts count as input. An unreported total contradicts nothing.
+     `google_totals_must_account_for_every_part` covers normalization and the
+     usage a translated caller reads.
+     `test_google_usage_is_counted_whole_or_keeps_its_reservation` covers ledger
+     settlement and Bifrost: a valid answer settles at 11 tokens, and a zero
+     total, an unexplained higher total, a total without its tool-use prompt and
+     more cached than prompt tokens each keep the full reservation.
+   - **Skald refactor.** The struct's fixture is in the crate root, so governance
+     applies the complexity limits to all of `skald-spec`. Six long tests were
+     split with every assertion kept, `authoring.rs` tests moved to
+     `authoring/tests.rs`, and the base64 size check moved to `media.rs`. This is
+     a separate commit without behavior changes.
+   - **Commands, all exit 0.** `mise run py:setup`; `dev:test` on
+     `wyrd-skald-spec` (131 passed), `wyrd-gateway` (138 passed) and `wyrd-spec`
+     `gateway::` (25 passed); `cargo nextest run --locked` on
+     `wyrd-skald-runtime`, `wyrd-skald-providers` and `wyrd-skald-prompt` (118
+     passed). Under repository Postgres: `test_gateway_openai_client.py` (55
+     passed), the other Python gateway files (21 passed),
+     `wyrd-server-gateway --lib` (118 passed), `test:gateway:native:inner` (33
+     passed, 2 skipped) and `test:principals:integration:inner`. Clippy
+     `--all-features --all-targets -- -D warnings` on `wyrd-skald-spec`,
+     `wyrd-skald-prompt`, `wyrd-skald-runtime`, `wyrd-spec`, `wyrd-gateway` and
+     `wyrd-server-gateway`; `lint:workspace:governance` at base `83719c25a0`,
+     `fmt:check`, `codegen:check`, `check:deps`, `py:lints`, `py:typecheck`,
+     `py:format:check`, `docs:check`; `git diff --check origin/main HEAD`.
+   - **Falsification.** Accepting a zero total, accepting a higher total,
+     dropping tool-use prompts and allowing more cached than prompt tokens each
+     failed `google_totals_must_account_for_every_part`.
+   - **Limits.** The supplier is the local mock. The Python
+     `GoogleUsageMetadata.total_token_count` still reads zero when Google omits
+     the total.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec and wyrd-gateway for schema, usage

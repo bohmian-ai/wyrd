@@ -2968,8 +2968,6 @@ def test_openai_client_reads_bounded_meta_text(
 @pytest.mark.parametrize(
     ("model", "surface", "options", "field"),
     [
-        (META, "chat", {"stop": "END"}, "stop"),
-        (META, "chat", {"stop": ["END"], "stream": True}, "stop"),
         (MISTRAL, "chat", OBFUSCATED, "stream_options"),
         (META, "responses", {}, ""),
         (MISTRAL, "responses", {}, ""),
@@ -2999,6 +2997,72 @@ def test_chat_suppliers_refuse_what_they_cannot_honor_without_dispatch(
     assert str(refused.value.code).startswith("WYRD_GATEWAY_4")
     assert field in refused.value.message
     assert upstream.deliveries == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"stop": "END"}, {"stop": ["END"], "stream": True}],
+    ids=["buffered", "streamed"],
+)
+def test_meta_refuses_stop_without_dispatch(
+    chat_suppliers: tuple[WyrdTestServer, Receiver], options: dict[str, Any]
+) -> None:
+    server, upstream = chat_suppliers
+    client = openai_client(server, server.access_token())
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        client.chat.completions.create(model=META, messages=MESSAGES, **options)
+
+    assert refused.value.status_code == 400
+    assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+    assert refused.value.param == "stop"
+    assert upstream.deliveries == []
+
+
+def test_a_mistral_stream_that_finishes_with_error_is_recorded_as_failed(
+    chat_suppliers: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = chat_suppliers
+    # Another model is ready to take over, so only the stream's own rules keep it unused.
+    Gateway(client_of(server)).put_fallback_policy(
+        {
+            "rules": [
+                {
+                    "scope": {
+                        "model": {"model": {"deployment": "mistral", "model": "mistral-large-4-0"}}
+                    },
+                    "candidates": [{"deployment": "meta", "model": "muse-spark-1.3"}],
+                }
+            ]
+        }
+    )
+    upstream.script(
+        "/v1/chat/completions",
+        deepseek_chat(
+            {"content": "3 C and"},
+            "error",
+            stream=True,
+            usage=CACHED_USAGE,
+            model="mistral-large-4-0",
+        ),
+    )
+    token = server.access_token()
+    request: dict[str, Any] = {"messages": MESSAGES, "max_tokens": 64, "stream": True}
+
+    chunks = list(openai_client(server, token).chat.completions.create(model=MISTRAL, **request))
+
+    choices = [choice for chunk in chunks for choice in chunk.choices]
+    assert "".join(choice.delta.content or "" for choice in choices) == "3 C and"
+    assert choices[-1].finish_reason == "error"
+    assert_supplier_received(upstream, MISTRAL, token, request)
+    [row] = calls(
+        server, "operation = 'chat_completions'", "outcome, attempt_count, attempts, usage"
+    )
+    assert (row["outcome"], row["attempt_count"]) == ("failed", 1)
+    assert usage([row]) == CACHED_SETTLED
+    [attempt] = row["attempts"]
+    assert (attempt["deployment"], attempt["outcome"]) == ("mistral", "failed")
+    assert usage([attempt]) == CACHED_SETTLED
 
 
 @pytest.mark.parametrize("model", [MISTRAL, META])

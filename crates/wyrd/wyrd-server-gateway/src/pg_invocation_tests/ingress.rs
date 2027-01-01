@@ -1305,6 +1305,7 @@ async fn fallback_replica(fixture: &PgFixture, upstream: &MockServer) -> Gateway
             vertex: Some(root.clone()),
             jev: Some(root),
             deepseek: None,
+            grok: None,
         },
     )
     .expect("gateway dispatch builds");

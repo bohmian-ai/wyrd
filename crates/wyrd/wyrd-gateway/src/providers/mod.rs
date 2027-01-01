@@ -18,6 +18,7 @@ mod anthropic;
 mod compatible;
 mod deepseek;
 mod gemini;
+mod grok;
 mod jev;
 mod openai;
 mod vertex;
@@ -36,6 +37,7 @@ use anthropic::Anthropic;
 use compatible::Compatible;
 use deepseek::DeepSeek;
 use gemini::Gemini;
+use grok::Grok;
 use jev::Jev;
 use openai::OpenAi;
 use vertex::Vertex;
@@ -63,6 +65,8 @@ pub struct BuiltinEndpoints {
     pub jev: Option<Url>,
     /// `DeepSeek` API base, which has no `/v1` segment.
     pub deepseek: Option<Url>,
+    /// Grok API base, including its `/v1` segment.
+    pub grok: Option<Url>,
 }
 
 /// The supplier one deployment is bound to, with its non-secret
@@ -84,6 +88,8 @@ pub(crate) enum Provider {
     Jev(Jev),
     /// `DeepSeek`.
     DeepSeek(DeepSeek),
+    /// xAI Grok.
+    Grok(Grok),
     /// A tenant's own OpenAI-compatible endpoint.
     Compatible(Compatible),
     /// A built-in supplier this release reads but does not enable.
@@ -149,7 +155,9 @@ impl Provider {
     /// Meaningful only for an operation [`ProviderAdapter::serves`] admits.
     pub(crate) const fn protocol(&self, operation: GatewayOperation) -> Wire {
         match self {
-            Self::OpenAi(_) | Self::DeepSeek(_) | Self::Inactive => OpenAi::protocol(operation),
+            Self::OpenAi(_) | Self::DeepSeek(_) | Self::Grok(_) | Self::Inactive => {
+                OpenAi::protocol(operation)
+            }
             Self::Anthropic(_) => Anthropic::PROTOCOL,
             Self::Gemini(_) => Gemini::protocol(operation),
             Self::Vertex(_) => Vertex::PROTOCOL,
@@ -168,6 +176,7 @@ impl Provider {
             | Self::Vertex(_)
             | Self::Jev(_)
             | Self::DeepSeek(_)
+            | Self::Grok(_)
             | Self::Compatible(_)
             | Self::Inactive => false,
         }
@@ -180,7 +189,7 @@ impl Provider {
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming the member this provider would
-    /// ignore rather than honor.
+    /// ignore, or act on in a way Wyrd does not support.
     pub(crate) fn withheld(
         &self,
         operation: GatewayOperation,
@@ -188,6 +197,7 @@ impl Provider {
     ) -> Result<Option<&'static str>, UnsupportedRequest> {
         match self {
             Self::DeepSeek(_) => DeepSeek::withheld(operation, body).map(Some),
+            Self::Grok(_) => Grok::check(body).map(|()| None),
             Self::OpenAi(_)
             | Self::Anthropic(_)
             | Self::Gemini(_)
@@ -208,6 +218,7 @@ impl Provider {
             Self::Vertex(_) => Some(Vertex::CATALOG_ID),
             Self::Jev(_) => Jev::CATALOG_ID,
             Self::DeepSeek(_) => Some(DeepSeek::CATALOG_ID),
+            Self::Grok(_) => Some(Grok::CATALOG_ID),
             Self::Compatible(_) => Compatible::CATALOG_ID,
             Self::Inactive => None,
         }
@@ -223,6 +234,7 @@ impl Provider {
             Self::Vertex(_) => Vertex::answers_prompt(prompt),
             Self::Jev(_) => Jev::answers_prompt(prompt),
             Self::DeepSeek(_) => DeepSeek::answers_prompt(prompt),
+            Self::Grok(_) => Grok::answers_prompt(prompt),
             Self::Compatible(_) => Compatible::answers_prompt(prompt),
             Self::Inactive => false,
         }
@@ -242,6 +254,7 @@ impl Provider {
             Self::Vertex(_) => endpoints.vertex.as_ref().into(),
             Self::Jev(_) => endpoints.jev.as_ref().into(),
             Self::DeepSeek(_) => endpoints.deepseek.as_ref().into(),
+            Self::Grok(_) => endpoints.grok.as_ref().into(),
             Self::Compatible(provider) => Destination::Configured(provider.endpoint()?),
             Self::Inactive => return None,
         })
@@ -267,9 +280,8 @@ impl From<&ProviderDeployment> for Provider {
                 Self::Compatible(Compatible::new(base_url.as_str(), auth))
             }
             ProviderAdapter::DeepSeek => Self::DeepSeek(DeepSeek::new(auth)),
-            ProviderAdapter::Grok | ProviderAdapter::Mistral | ProviderAdapter::Meta => {
-                Self::Inactive
-            }
+            ProviderAdapter::Grok => Self::Grok(Grok::new(auth)),
+            ProviderAdapter::Mistral | ProviderAdapter::Meta => Self::Inactive,
         }
     }
 }
@@ -316,7 +328,7 @@ mod tests {
             (json!("jev"), [false, true, false, false]),
             (compatible, [true, true, true, true]),
             (json!("deepseek"), [false, true, false, false]),
-            (json!("grok"), [false; 4]),
+            (json!("grok"), [false, true, false, false]),
             (json!("mistral"), [false; 4]),
             (json!("meta"), [false; 4]),
         ] {
@@ -332,6 +344,7 @@ mod tests {
                     Provider::Vertex(provider) => provider.client(&connection).is_some(),
                     Provider::Jev(provider) => provider.client(&connection).is_some(),
                     Provider::DeepSeek(provider) => provider.client(&connection).is_some(),
+                    Provider::Grok(provider) => provider.client(&connection).is_some(),
                     Provider::Compatible(provider) => provider.client(&connection).is_some(),
                     provider @ Provider::Inactive => {
                         provider.destination(&BuiltinEndpoints::default()).is_some()

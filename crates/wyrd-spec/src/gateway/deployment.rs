@@ -77,14 +77,15 @@ pub enum ProviderAdapter {
     /// endpoint.
     #[serde(rename = "deepseek")]
     DeepSeek,
-    /// xAI Grok. Read from storage only: this release serves no operation on
-    /// it and refuses to write it.
+    /// xAI Grok stateless Responses, at its own fixed endpoint. A request must
+    /// say `store: false`, because Grok stores one that does not.
     #[serde(rename = "grok")]
     Grok,
-    /// Mistral. Read from storage only, as [`Self::Grok`] is.
+    /// Mistral. Read from storage only: this release serves no operation on it
+    /// and refuses to write it.
     #[serde(rename = "mistral")]
     Mistral,
-    /// Meta. Read from storage only, as [`Self::Grok`] is.
+    /// Meta. Read from storage only, as [`Self::Mistral`] is.
     #[serde(rename = "meta")]
     Meta,
     /// Standard OpenAI-compatible routes under a tenant base URL.
@@ -138,8 +139,8 @@ impl ProviderAdapter {
     /// [`GatewayOperation::SystemOne`], plus Chat Completions as a
     /// pass-through whose last user message is the typed Jev request; it
     /// never streams, embeds, or calls tools. `DeepSeek` carries Chat
-    /// Completions and Responses. Grok, Mistral and Meta are only read from
-    /// storage, so they carry nothing.
+    /// Completions and Responses, and Grok Responses alone. Mistral and Meta are
+    /// only read from storage, so they carry nothing.
     #[must_use]
     pub const fn serves(&self, operation: GatewayOperation) -> bool {
         match self {
@@ -164,7 +165,8 @@ impl ProviderAdapter {
                 operation,
                 GatewayOperation::ChatCompletions | GatewayOperation::Responses
             ),
-            Self::Grok | Self::Mistral | Self::Meta => false,
+            Self::Grok => matches!(operation, GatewayOperation::Responses),
+            Self::Mistral | Self::Meta => false,
         }
     }
 
@@ -373,7 +375,7 @@ const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
 ///
 /// The one source routing enforces and discovery publishes. A model or
 /// combination absent here is unknown, which never enables a translation.
-const MODEL_FACTS: [ModelFacts; 6] = [
+const MODEL_FACTS: [ModelFacts; 7] = [
     ModelFacts {
         provider: "anthropic",
         model: "claude-sonnet-4-6",
@@ -495,6 +497,22 @@ const MODEL_FACTS: [ModelFacts; 6] = [
                 verified: &[VerifiedCombination::StreamedNativeTools],
             },
         ],
+    },
+    ModelFacts {
+        provider: "builtin:grok",
+        model: "grok-4.7",
+        // xAI moves the undated identifier to each new stable release.
+        revision: None,
+        context_tokens: Some(500_000),
+        // xAI documents a default output limit, not the largest allowed.
+        max_output_tokens: None,
+        interfaces: &[InterfaceFacts {
+            dialect: GatewayDialect::OpenAi,
+            operation: GatewayOperation::Responses,
+            input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+            cache_controls: &[GatewayCacheControl::PromptCacheKey],
+            verified: &[VerifiedCombination::StatelessResponses],
+        }],
     },
 ];
 
@@ -685,7 +703,7 @@ impl ProviderDeployment {
     /// allowlist or capabilities are invalid.
     ///
     /// The adapter must be [enabled](ProviderAdapter::enabled), and `DeepSeek`
-    /// authenticated by bearer, the only way it reads a key.
+    /// and Grok authenticated by bearer, the only way they read a key.
     /// A present `models` list must be nonempty and unique, and a present
     /// `capabilities` set nonempty with every operation one the adapter
     /// [serves](ProviderAdapter::serves). Credential existence, tenancy, and
@@ -703,12 +721,14 @@ impl ProviderDeployment {
                 "is a built-in provider this release does not enable",
             ));
         }
-        if matches!(self.adapter, ProviderAdapter::DeepSeek)
-            && !matches!(self.auth, ProviderAuth::Bearer { .. })
+        if matches!(
+            self.adapter,
+            ProviderAdapter::DeepSeek | ProviderAdapter::Grok
+        ) && !matches!(self.auth, ProviderAuth::Bearer { .. })
         {
             return Err(GatewayContractError::new(
                 "auth",
-                "must be a bearer credential, the only key DeepSeek reads",
+                "must be a bearer credential, the only key this provider reads",
             ));
         }
         if let Some(models) = &self.models {
@@ -1124,56 +1144,68 @@ mod tests {
         }
     }
 
-    /// Proves `DeepSeek` is written with its `builtin:` identity alone, serves
-    /// Chat Completions and Responses and nothing else, and takes no URL, while
-    /// a tenant's own `deepseek` credential stays with its compatible endpoint.
+    /// Proves `DeepSeek` and Grok are each written with their own `builtin:`
+    /// identity alone, serve exactly their operations, and take no URL, while a
+    /// tenant's own credential of either name stays with its compatible endpoint.
     ///
     /// # Panics
     /// Panics when a fixture is invalid or a pairing, operation or refusal
     /// differs.
     #[test]
-    fn deepseek_is_written_beside_a_custom_provider_of_its_name() {
+    fn enabled_built_ins_are_written_beside_custom_providers_of_their_names() {
+        use GatewayOperation as Op;
+
         let provider = |name: &str| ProviderId::new(name).expect("provider");
-        let document = json!({"name": "deepseek", "adapter": "deepseek",
-            "auth": {"bearer": {"credential": "a-key"}}, "access": "open"});
-        let built_in = decode(document.clone());
-        built_in.validate().expect("the built-in is written");
+        let bearer = json!({"bearer": {"credential": "a-key"}});
         let header = json!({"api_key_header": {"header": "x-api-key", "credential": "a-key"}});
-        for auth in [header, json!("none")] {
-            let other = json!({"name": "deepseek", "adapter": "deepseek", "auth": auth});
-            let refused = decode(other).validate().expect_err("only a bearer is read");
-            assert_eq!(refused.field, "auth");
-        }
-        assert_eq!(serde_json::to_value(&built_in).expect("encodes"), document);
         let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
         let own = decode(json!({"name": "own", "adapter": compatible, "auth": "none"}));
-        for (identity, accepted) in [
-            ("builtin:deepseek", [true, false]),
-            ("deepseek", [false, true]),
-            ("builtin:grok", [false, false]),
+        for (name, other, operations) in [
+            (
+                "deepseek",
+                "grok",
+                &[Op::ChatCompletions, Op::Responses][..],
+            ),
+            ("grok", "deepseek", &[Op::Responses]),
         ] {
-            let pairs = [&built_in, &own].map(|target| {
-                target
-                    .adapter
-                    .accepts_credential_provider(&provider(identity))
-            });
-            assert_eq!(pairs, accepted, "{identity}");
+            let document = json!({"name": name, "adapter": name, "auth": bearer, "access": "open"});
+            let built_in = decode(document.clone());
+            built_in.validate().expect("the built-in is written");
+            for auth in [&header, &json!("none")] {
+                let other = json!({"name": name, "adapter": name, "auth": auth});
+                let refused = decode(other).validate().expect_err("only a bearer is read");
+                assert_eq!(refused.field, "auth");
+            }
+            assert_eq!(serde_json::to_value(&built_in).expect("encodes"), document);
+            for (identity, accepted) in [
+                (format!("builtin:{name}"), [true, false]),
+                (name.to_owned(), [false, true]),
+                (format!("builtin:{other}"), [false, false]),
+            ] {
+                let pairs = [&built_in, &own].map(|target| {
+                    target
+                        .adapter
+                        .accepts_credential_provider(&provider(&identity))
+                });
+                assert_eq!(pairs, accepted, "{name} {identity}");
+            }
+            for operation in [
+                Op::ChatCompletions,
+                Op::Responses,
+                Op::Embeddings,
+                Op::Images,
+                Op::Audio,
+                Op::Batches,
+                Op::SystemOne,
+                Op::Decisions,
+            ] {
+                let served = operations.contains(&operation);
+                assert_eq!(built_in.serves(operation), served, "{name} {operation:?}");
+            }
+            let addressed = json!({"name": "new", "auth": bearer,
+                "adapter": {name: {"base_url": "https://example.com/v1"}}});
+            assert!(serde_json::from_value::<ProviderDeployment>(addressed).is_err());
         }
-        for (operation, served) in [
-            (GatewayOperation::ChatCompletions, true),
-            (GatewayOperation::Responses, true),
-            (GatewayOperation::Embeddings, false),
-            (GatewayOperation::Images, false),
-            (GatewayOperation::Audio, false),
-            (GatewayOperation::Batches, false),
-            (GatewayOperation::SystemOne, false),
-            (GatewayOperation::Decisions, false),
-        ] {
-            assert_eq!(built_in.serves(operation), served, "{operation:?}");
-        }
-        let addressed = json!({"name": "new", "auth": "none",
-            "adapter": {"deepseek": {"base_url": "https://example.com/v1"}}});
-        assert!(serde_json::from_value::<ProviderDeployment>(addressed).is_err());
     }
 
     /// Proves each built-in this release only reads pairs with its `builtin:`
@@ -1187,7 +1219,7 @@ mod tests {
     #[test]
     fn inactive_adapters_match_their_identity_and_are_refused() {
         let provider = |name: &str| ProviderId::new(name).expect("provider");
-        let names = ["grok", "mistral", "meta"];
+        let names = ["mistral", "meta"];
         let identity = |name: &str| provider(&format!("builtin:{name}"));
         let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
         let compatible = decode(json!({"name": "own", "adapter": compatible, "auth": "none"}));

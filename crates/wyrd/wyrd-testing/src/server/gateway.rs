@@ -18,14 +18,14 @@ impl WyrdTestServerBuilder {
     /// credential sources.
     #[must_use]
     pub fn with_gateway_endpoints_for_test(mut self, endpoints: BuiltinEndpoints) -> Self {
-        self.gateway_endpoints = Some(endpoints);
+        self.gateway_endpoints = Some(Box::new(endpoints));
         self
     }
 
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
-    /// `OpenAI` is served under `root`'s `/v1` segment; Anthropic, Gemini,
+    /// `OpenAI` and Grok are served under `root`'s `/v1` segment; Anthropic, Gemini,
     /// Vertex, Jev, and `DeepSeek` at `root` itself, where each provider's
     /// native paths begin.
     /// Delegates to [`Self::with_gateway_endpoints_for_test`]. Verifier judges
@@ -36,12 +36,13 @@ impl WyrdTestServerBuilder {
         let mut openai = root.clone();
         openai.set_path("/v1");
         self.with_gateway_endpoints_for_test(BuiltinEndpoints {
-            openai: Some(openai),
+            openai: Some(openai.clone()),
             anthropic: Some(root.clone()),
             gemini: Some(root.clone()),
             vertex: Some(root.clone()),
             jev: Some(root.clone()),
             deepseek: Some(root),
+            grok: Some(openai),
         })
     }
 

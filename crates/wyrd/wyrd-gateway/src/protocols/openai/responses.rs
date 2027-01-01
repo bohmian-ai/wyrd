@@ -14,7 +14,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use skald_spec::wire::openai_responses::{
     OpenAiResponseItemView, OpenAiResponsesInputItem, OpenAiResponsesInputView,
-    OpenAiResponsesRequest, OpenAiResponsesRequestView,
+    OpenAiResponsesRequest, OpenAiResponsesRequestView, OpenAiResponsesToolView,
 };
 
 use super::chat::{Pairing, Unpaired, now};
@@ -23,7 +23,7 @@ use crate::request::RequestJson;
 
 /// Members that make a call continue a conversation, or use a prompt, one
 /// provider account holds.
-pub(crate) const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
+const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 
 /// Request members a response object repeats, each with the value it reports
 /// when the caller gave none.
@@ -75,13 +75,30 @@ fn not_responses(error: serde_json::Error) -> UnsupportedRequest {
 /// A body whose lists cannot be read counts as referring to such state, so the
 /// requested deployment alone judges it.
 pub(crate) fn holds_state(body: &RequestJson) -> bool {
+    refers(body, |item| item_opaque(item) || item_refers(item))
+}
+
+/// Whether a Responses `body` needs something its provider stored: what
+/// [`holds_state`] finds, except an item whose whole content the body carries.
+///
+/// Reasoning a provider returned encrypted is opaque elsewhere, yet replaying it
+/// reads nothing stored.
+pub(crate) fn needs_stored(body: &RequestJson) -> bool {
+    refers(body, item_refers)
+}
+
+/// Whether a Responses `body` is tied to a provider account by what it
+/// continues, compares with or offers, or by an input item `tied` accepts.
+///
+/// A body whose lists cannot be read counts as tied.
+fn refers(body: &RequestJson, tied: fn(&Object<'_>) -> bool) -> bool {
     continues(body)
         || body
             .member("prompt_cache_options")
             .is_some_and(|options| !options["comparison_response_id"].is_null())
         || body
             .view::<Members<'_>>()
-            .map_or(true, |members| members.refer_to_state())
+            .map_or(true, |members| members.refer(tied))
 }
 
 /// Whether a Responses `body` continues a conversation, or uses a prompt, its
@@ -90,6 +107,80 @@ fn continues(body: &RequestJson) -> bool {
     PROVIDER_STATE
         .iter()
         .any(|name| body.member(name).is_some_and(|member| !member.is_null()))
+}
+
+/// Checks that a Responses `body` carries its whole conversation and offers only
+/// functions the caller runs, for a `supplier` that is given no stored state and
+/// runs no tool, and returns its projection.
+///
+/// A file or item such a body may still name inside its content is not judged
+/// here; [`needs_stored`] finds those.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming a member that continues stored state,
+/// `background`, the first tool that is not a plain function, the first input
+/// item that is not a message, plain call, result or reasoning, or `body` when
+/// it is not a Responses request.
+pub(crate) fn stateless<'a>(
+    body: &'a RequestJson,
+    supplier: &str,
+) -> Result<OpenAiResponsesRequestView<'a>, UnsupportedRequest> {
+    for stored in PROVIDER_STATE {
+        if body.member(stored).is_some_and(|member| !member.is_null()) {
+            return Err(UnsupportedRequest::new(
+                stored,
+                format!("refers to stored state, not available on {supplier}; send the full input"),
+            ));
+        }
+    }
+    if body
+        .member("background")
+        .is_some_and(|member| !member.is_null() && member.as_bool() != Some(false))
+    {
+        return Err(UnsupportedRequest::new(
+            "background",
+            format!("must be false or absent: no response is stored on {supplier}"),
+        ));
+    }
+    let request = view(body)?;
+    let hosted = request
+        .tools
+        .iter()
+        .flatten()
+        .position(|tool| !matches!(tool, OpenAiResponsesToolView::Function(_)));
+    if let Some(index) = hosted {
+        return Err(UnsupportedRequest::new(
+            format!("tools[{index}]"),
+            format!("must be a function, the only tool available on {supplier}"),
+        ));
+    }
+    let items = match &request.input {
+        OpenAiResponsesInputView::Items(items) => &items[..],
+        OpenAiResponsesInputView::Text(_) => &[],
+    };
+    let other = items.iter().position(|item| {
+        !matches!(
+            item,
+            OpenAiResponsesInputItem::Easy { .. }
+                | OpenAiResponsesInputItem::Canonical(
+                    OpenAiResponseItemView::Message { .. }
+                        | OpenAiResponseItemView::FunctionCall {
+                            namespace: None,
+                            ..
+                        }
+                        | OpenAiResponseItemView::FunctionCallOutput { .. }
+                        | OpenAiResponseItemView::Reasoning { .. }
+                )
+        )
+    });
+    if let Some(index) = other {
+        return Err(UnsupportedRequest::new(
+            format!("input[{index}]"),
+            "must be a message, function call, function result or reasoning item",
+        ));
+    }
+    Ok(request)
 }
 
 /// Checks that the function calls and results a Responses `body` replays pair
@@ -216,15 +307,15 @@ fn kind<'o>(object: &'o Object<'_>) -> &'o str {
 }
 
 impl Members<'_> {
-    /// Whether an input item, an offered tool, or a tool `tool_choice` allows
-    /// is tied to the provider account.
-    fn refer_to_state(&self) -> bool {
+    /// Whether an input item `tied` accepts, an offered tool, or a tool
+    /// `tool_choice` allows is tied to the provider account.
+    fn refer(&self, tied: fn(&Object<'_>) -> bool) -> bool {
         let allowed = self
             .tool_choice
             .as_ref()
             .and_then(Member::object)
             .and_then(|choice| choice.get("tools"));
-        self.input.objects().iter().any(item_refers)
+        self.input.objects().iter().any(tied)
             || self
                 .tools
                 .iter()
@@ -234,21 +325,29 @@ impl Members<'_> {
     }
 }
 
-/// Whether an input `item` is tied to the account that produced it or holds
-/// what it names.
+/// Whether an input `item` can be read only by the account that issued it:
+/// reasoning and compaction content is opaque, so having all of it does not let
+/// another account read it.
+fn item_opaque(item: &Object<'_>) -> bool {
+    matches!(kind(item), "reasoning" | "compaction")
+}
+
+/// Whether an input `item` names something the provider account holds: the
+/// program that made its call, an uploaded file, itself or in a
+/// [part](part_refers), or reasoning given by its identifier alone.
 ///
-/// Reasoning and compaction items always are: their content is opaque and made
-/// for the account that issued it, so having all of it does not let another
-/// account read it. Otherwise an item is tied by the program that made its call,
-/// by an uploaded file, or by a [part](part_refers) of it. Identifiers that only
-/// label an item or pair a call with its result tie it to nothing.
+/// Identifiers that only label an item or pair a call with its result name
+/// nothing stored.
 fn item_refers(item: &Object<'_>) -> bool {
     let program = item
         .get("caller")
         .and_then(Member::object)
         .is_some_and(|caller| kind(caller) == "program" && says(caller, "caller_id"));
-    matches!(kind(item), "reasoning" | "compaction")
-        || program
+    let bare = kind(item) == "reasoning"
+        && !["encrypted_content", "content", "summary"]
+            .iter()
+            .any(|name| says(item, name));
+    bare || program
         || says(item, "file_id")
         || ["content", "output"]
             .iter()

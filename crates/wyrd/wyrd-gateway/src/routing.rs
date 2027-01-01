@@ -426,6 +426,7 @@ mod tests {
                 ),
                 native("judge", json!("jev")),
                 native("deepseek", json!("deepseek")),
+                native("grok", json!("grok")),
             ],
             json!({"rules": [{"scope": "global", "candidates": [model("claude/m")]}]}),
         );
@@ -446,8 +447,16 @@ mod tests {
             ("jev", "openai", false),
             ("openai", "deepseek", false),
             ("deepseek", "deepseek", false),
+            ("openai", "grok", false),
+            ("grok", "grok", false),
         ] {
-            let plan = chat(&snap, &format!("{deployment}/m"));
+            let requested = format!("{deployment}/m");
+            let plan = if deployment == "grok" {
+                let (call, operation) = (GatewayCallId::new_v7(), GatewayOperation::Responses);
+                CallPlan::new(&snap, call, operation, model(&requested), None)
+            } else {
+                chat(&snap, &requested)
+            };
             let outcome = plan.require_compatible_initial(&provider(prompt));
             assert_eq!(outcome.is_ok(), compatible, "{prompt} -> {deployment}");
             if let Err(error) = outcome {

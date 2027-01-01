@@ -195,6 +195,61 @@ Responses item lifecycle. No prompt-based schema enforcement or new IO.
      `GoogleUsageMetadata.total_token_count` still reads zero when Google omits
      the total.
 
+8. Remediation Round 3. Tested code revision
+   `5c3009a17bddde1e3798db5cbde7d17572d2a737`, on base `83719c25a0`. The later commit
+   changes this file only. Where it differs from earlier items, this record
+   applies.
+   - **Cause.** Usage was decoded loosely, guessed across schemas and read a
+     second time by pointer before it was judged. Each operation now decodes only
+     its own schema into one validated `TokenCounts`, which accounting and a
+     translated caller's usage are both built from. The pointer tables and the
+     per-provider usage builders are deleted. The ledger is unchanged.
+   - **Google.** An explicit `null` total fails to decode. Usage needs at least
+     one reported count other than the cached one; absent parts beside it read
+     as zero.
+   - **OpenAI.** `Wire` gained `OpenAiEmbeddings` and `OpenAiMedia`, so the
+     dispatched operation picks the schema and there is no fallback. Images and
+     Audio keep the Responses form. More accepted or rejected prediction tokens
+     than completion tokens is a contradiction. Arrays are refused, nested
+     details included.
+   - **Answers.** Anthropic, Google and Jev typed answers arrive as text through
+     the clients' raw route, and usage is judged before the rest is decoded, so
+     malformed usage costs only the usage. This added
+     `JevClient::send_raw_text`, which the other clients already had.
+   - **Streams.** Only count members are kept. A report that is malformed or
+     counts nothing replaces earlier counts, and a later valid one is read
+     again. OpenAI's `null` before its final usage reports nothing. The
+     translated usage chunk is sent only when accounting has usage.
+   - **Tests.** `a_total_is_absent_only_when_google_left_it_out`,
+     `google_totals_must_account_for_every_part`,
+     `contradictory_usage_is_unknown`, `foreign_details_never_supply_a_count`,
+     `impossible_provider_counts_are_unknown_everywhere`,
+     `a_typed_answer_survives_malformed_usage`, `merged_usage_keeps_only_counts`,
+     `malformed_usage_replaces_earlier_counts` and
+     `a_streamed_usage_chunk_needs_accepted_usage`. Both Python reservation
+     journeys now assert the exact reservation, the body's compact length plus
+     its output limit, and null call and attempt usage in Bifrost. They add
+     `totalTokenCount: null` and a Chat report with a null completion count; the
+     valid Google answer still settles at 11 tokens.
+   - **Commands, all exit 0.** `mise run py:setup`; `dev:test` on
+     `wyrd-skald-spec` (132 passed), `wyrd-gateway` (142 passed) and `wyrd-spec`
+     (849 passed); `cargo nextest run --locked` on `wyrd-skald-providers`,
+     `wyrd-skald-runtime` and `wyrd-skald-prompt` (118 passed). Under repository
+     Postgres: every Python gateway file, `test_gateway_openai_client.py`
+     included (76 passed), `wyrd-server-gateway --lib` (118 passed) and
+     `test:gateway:native:inner` (33 passed, 2 skipped).
+     `mise run test:ingress:journey`. Clippy `--all-features --all-targets
+     -- -D warnings` on `wyrd-skald-spec`, `wyrd-skald-providers`, `wyrd-spec`,
+     `wyrd-gateway` and `wyrd-server-gateway`; `lint:workspace:governance` at
+     base `83719c25a0`, `fmt:check`, `codegen:check`, `check:deps`, `py:lints`,
+     `py:typecheck`, `py:format:check`, `docs:check`;
+     `git diff --check origin/main HEAD`.
+   - **Falsification.** Fourteen mutations, one for each rule above, each failed
+     a matching unit test.
+   - **Limits.** The supplier is the local mock. A supplier that sends `null` for
+     a detail count, such as `cached_tokens`, has unknown usage. Gemini
+     Decisions' own `total_tokens` is still not compared with its parts.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec and wyrd-gateway for schema, usage

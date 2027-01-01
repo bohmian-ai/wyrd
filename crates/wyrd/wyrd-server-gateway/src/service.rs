@@ -121,9 +121,8 @@ impl<'a> GatewayAdministration<'a> {
     ///
     /// # Errors
     /// Returns a permission error when the caller lacks `gateway:write`,
-    /// `GatewayInvalidConfiguration` for a path/body name mismatch, a built-in
-    /// provider this release only reads, an empty submitted secret, or a
-    /// source not assigned to the tenant and provider
+    /// `GatewayInvalidConfiguration` for a path/body name mismatch, an empty
+    /// submitted secret, or a source not assigned to the tenant and provider
     /// (undeclared and unauthorized sources are indistinguishable),
     /// `GatewayResourceConflict` when the name is revoked or a provider change
     /// would orphan a deployment, `ServiceUnavailable` when the deployment has
@@ -1001,7 +1000,6 @@ impl<'a> GatewayAdministration<'a> {
         caller: &Caller,
         write: &ProviderCredentialWrite,
     ) -> Result<Option<Vec<u8>>, WyrdError> {
-        write.validate().map_err(invalid)?;
         let view = ProviderCredentialSourceView::from(&write.source);
         self.validate_source(caller.data_tenant_id, &write.provider, &view)?;
         self.seal(caller.data_tenant_id, &write.name, write).await

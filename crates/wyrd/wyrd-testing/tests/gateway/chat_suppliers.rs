@@ -12,7 +12,7 @@ use wyrd_spec::auth::GatewayAccess;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::billing::BillingSimulator;
 
-use crate::deepseek::{answered, governed};
+use crate::built_in::governed;
 use crate::harness::{Journey, PROVIDER_KEY, api_key, chat, exchange, openai_code, refusal};
 use crate::identities::{administer, call, configure, listings, read, stored};
 use crate::resilience::{revision_after, serve_prices};
@@ -117,6 +117,15 @@ async fn assert_apart(journey: &Journey, served: [(Supplier, Option<&str>); 2]) 
         }));
     }
     assert_eq!(received(journey, earlier).await, expected);
+}
+
+/// Calls `model` as the administrator.
+///
+/// # Panics
+/// Panics when the call cannot be sent or is refused.
+async fn answered(journey: &Journey, model: &str) {
+    let status = call(journey, &journey.admin, model).await;
+    assert_eq!(status, StatusCode::OK, "{model}");
 }
 
 /// The capability entries of `listing` that `deployment` does not own.
@@ -284,7 +293,7 @@ async fn assert_second_tenant_apart(journey: &Journey) {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn mistral_and_meta_stay_apart() {
     let journey = Journey::start().await;
-    configure(&journey).await;
+    configure(&journey, "deepseek", "deepseek-flash").await;
     journey.settled(5).await;
     for (supplier, secret) in [(MISTRAL, "sk-mistral-first"), (META, "sk-meta-first")] {
         let [_, before] = listings(&journey, &journey.admin).await;
@@ -406,16 +415,15 @@ async fn mistral_and_meta_calls_cost_their_own_price() {
         .put("governance-policy", governed("allow_unpriced"))
         .await;
 
-    let route = "/v1/chat/completions";
     let unpriced = address((MISTRAL.0, UNPRICED));
     for model in [&address(MISTRAL), &address(META), &unpriced] {
-        answered(&journey, route, model).await;
+        answered(&journey, model).await;
     }
 
     for (supplier, dollars) in [(MISTRAL, "2"), (META, "3")] {
         negotiate(&journey, supplier, dollars).await;
         for model in [address(MISTRAL), address(META)] {
-            answered(&journey, route, &model).await;
+            answered(&journey, &model).await;
         }
     }
 
@@ -424,7 +432,9 @@ async fn mistral_and_meta_calls_cost_their_own_price() {
     journey.put("governance-policy", policy).await;
     let dispatched = journey.upstream_calls().await.len();
     let bearer = [("authorization", format!("Bearer {}", journey.admin))];
-    let refused = journey.post(route, &bearer, &chat(&unpriced)).await;
+    let refused = journey
+        .post("/v1/chat/completions", &bearer, &chat(&unpriced))
+        .await;
     refusal(refused, 422, "WYRD_GATEWAY_422_COST_UNBOUNDED", openai_code).await;
     assert_eq!(received(&journey, dispatched).await, [] as [[String; 3]; 0]);
 
@@ -466,7 +476,7 @@ async fn mistral_and_meta_on_a_tenants_own_keys_are_never_debited() {
     answer(&journey).await;
     for supplier in [MISTRAL, META] {
         bind(&journey, supplier, &[supplier.1], "sk-tenant-owned").await;
-        answered(&journey, "/v1/chat/completions", &address(supplier)).await;
+        answered(&journey, &address(supplier)).await;
     }
     journey.drain_calls().await;
     assert_eq!(received(&journey, 0).await.len(), 2);

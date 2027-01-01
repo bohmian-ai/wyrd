@@ -18,6 +18,7 @@ mod anthropic;
 mod compatible;
 mod deepseek;
 mod gemini;
+mod grok;
 mod jev;
 mod meta;
 mod mistral;
@@ -39,6 +40,7 @@ use anthropic::Anthropic;
 use compatible::Compatible;
 use deepseek::DeepSeek;
 use gemini::Gemini;
+use grok::Grok;
 use jev::Jev;
 use meta::Meta;
 use mistral::Mistral;
@@ -48,7 +50,7 @@ use vertex::Vertex;
 /// Base URL overrides of the built-in adapters.
 ///
 /// `None` keeps the adapter's own endpoint, which production uses. `DeepSeek`,
-/// Mistral and Meta supply their own fixed HTTPS base URL, never the default of
+/// Grok, Mistral and Meta supply their own fixed HTTPS base URL, never the default of
 /// the Skald client they share; the other built-ins use their Skald client's.
 /// Tests and local development point the built-ins at local provider fixtures, the latter through the server's non-production
 /// `[gateway.endpoints]` configuration. OpenAI-compatible deployments always
@@ -69,6 +71,8 @@ pub struct BuiltinEndpoints {
     pub jev: Option<Url>,
     /// `DeepSeek` API base, which has no `/v1` segment.
     pub deepseek: Option<Url>,
+    /// Grok API base, including its `/v1` segment.
+    pub grok: Option<Url>,
     /// Mistral API base, including its `/v1` segment.
     pub mistral: Option<Url>,
     /// Meta API base, including its `/v1` segment.
@@ -94,18 +98,14 @@ pub(crate) enum Provider {
     Jev(Jev),
     /// `DeepSeek`.
     DeepSeek(DeepSeek),
+    /// xAI Grok.
+    Grok(Grok),
     /// Mistral.
     Mistral(Mistral),
     /// Meta.
     Meta(Meta),
     /// A tenant's own OpenAI-compatible endpoint.
     Compatible(Compatible),
-    /// A built-in supplier this release reads but does not enable.
-    ///
-    /// Binding it keeps the rest of its tenant's snapshot usable. Its adapter
-    /// serves no operation, so no call is planned on it, and it has no
-    /// destination, client or price should one reach dispatch.
-    Inactive,
 }
 
 /// Where a provider's requests go, before the endpoint policy screens it.
@@ -183,7 +183,7 @@ impl Provider {
     /// Meaningful only for an operation [`ProviderAdapter::serves`] admits.
     pub(crate) const fn protocol(&self, operation: GatewayOperation) -> Wire {
         match self {
-            Self::OpenAi(_) | Self::DeepSeek(_) | Self::Inactive => OpenAi::protocol(operation),
+            Self::OpenAi(_) | Self::DeepSeek(_) | Self::Grok(_) => OpenAi::protocol(operation),
             Self::Anthropic(_) => Anthropic::PROTOCOL,
             Self::Gemini(_) => Gemini::protocol(operation),
             Self::Vertex(_) => Vertex::PROTOCOL,
@@ -204,10 +204,10 @@ impl Provider {
             | Self::Vertex(_)
             | Self::Jev(_)
             | Self::DeepSeek(_)
+            | Self::Grok(_)
             | Self::Mistral(_)
             | Self::Meta(_)
-            | Self::Compatible(_)
-            | Self::Inactive => false,
+            | Self::Compatible(_) => false,
         }
     }
 
@@ -218,7 +218,7 @@ impl Provider {
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming the member this provider would
-    /// ignore rather than honor.
+    /// ignore, or act on in a way Wyrd does not support.
     pub(crate) fn withheld(
         &self,
         operation: GatewayOperation,
@@ -226,6 +226,7 @@ impl Provider {
     ) -> Result<Option<&'static str>, UnsupportedRequest> {
         match self {
             Self::DeepSeek(_) => DeepSeek::withheld(operation, body).map(Some),
+            Self::Grok(_) => Grok::check(body).map(|()| None),
             Self::Mistral(_) => Mistral::withheld(body).map(Some),
             Self::Meta(_) => Meta::withheld(body).map(Some),
             Self::OpenAi(_)
@@ -233,8 +234,7 @@ impl Provider {
             | Self::Gemini(_)
             | Self::Vertex(_)
             | Self::Jev(_)
-            | Self::Compatible(_)
-            | Self::Inactive => Ok(None),
+            | Self::Compatible(_) => Ok(None),
         }
     }
 
@@ -248,10 +248,10 @@ impl Provider {
             Self::Vertex(_) => Some(Vertex::CATALOG_ID),
             Self::Jev(_) => Jev::CATALOG_ID,
             Self::DeepSeek(_) => Some(DeepSeek::CATALOG_ID),
+            Self::Grok(_) => Some(Grok::CATALOG_ID),
             Self::Mistral(_) => Some(Mistral::CATALOG_ID),
             Self::Meta(_) => Some(Meta::CATALOG_ID),
             Self::Compatible(_) => Compatible::CATALOG_ID,
-            Self::Inactive => None,
         }
     }
 
@@ -265,16 +265,15 @@ impl Provider {
             Self::Vertex(_) => Vertex::answers_prompt(prompt),
             Self::Jev(_) => Jev::answers_prompt(prompt),
             Self::DeepSeek(_) => DeepSeek::answers_prompt(prompt),
+            Self::Grok(_) => Grok::answers_prompt(prompt),
             Self::Mistral(_) => Mistral::answers_prompt(prompt),
             Self::Meta(_) => Meta::answers_prompt(prompt),
             Self::Compatible(_) => Compatible::answers_prompt(prompt),
-            Self::Inactive => false,
         }
     }
 
     /// Where this provider's requests go given the built-in `endpoints`, or
-    /// `None` when its configured endpoint is unusable or it is
-    /// [`Self::Inactive`].
+    /// `None` when its configured endpoint is unusable.
     pub(crate) fn destination<'a>(
         &'a self,
         endpoints: &'a BuiltinEndpoints,
@@ -286,10 +285,10 @@ impl Provider {
             Self::Vertex(_) => endpoints.vertex.as_ref().into(),
             Self::Jev(_) => endpoints.jev.as_ref().into(),
             Self::DeepSeek(_) => endpoints.deepseek.as_ref().into(),
+            Self::Grok(_) => endpoints.grok.as_ref().into(),
             Self::Mistral(_) => endpoints.mistral.as_ref().into(),
             Self::Meta(_) => endpoints.meta.as_ref().into(),
             Self::Compatible(provider) => Destination::Configured(provider.endpoint()?),
-            Self::Inactive => return None,
         })
     }
 }
@@ -313,9 +312,9 @@ impl From<&ProviderDeployment> for Provider {
                 Self::Compatible(Compatible::new(base_url.as_str(), auth))
             }
             ProviderAdapter::DeepSeek => Self::DeepSeek(DeepSeek::new(auth)),
+            ProviderAdapter::Grok => Self::Grok(Grok::new(auth)),
             ProviderAdapter::Mistral => Self::Mistral(Mistral::new(auth)),
             ProviderAdapter::Meta => Self::Meta(Meta::new(auth)),
-            ProviderAdapter::Grok => Self::Inactive,
         }
     }
 }
@@ -393,7 +392,7 @@ pub(crate) mod tests {
             (json!("jev"), [false, true, false, false]),
             (compatible, [true, true, true, true]),
             (json!("deepseek"), [false, true, false, false]),
-            (json!("grok"), [false; 4]),
+            (json!("grok"), [false, true, false, false]),
             (json!("mistral"), [false, true, false, false]),
             (json!("meta"), [false, true, false, false]),
         ] {
@@ -409,12 +408,10 @@ pub(crate) mod tests {
                     Provider::Vertex(provider) => provider.client(&connection).is_some(),
                     Provider::Jev(provider) => provider.client(&connection).is_some(),
                     Provider::DeepSeek(provider) => provider.client(&connection).is_some(),
+                    Provider::Grok(provider) => provider.client(&connection).is_some(),
                     Provider::Mistral(provider) => provider.client(&connection).is_some(),
                     Provider::Meta(provider) => provider.client(&connection).is_some(),
                     Provider::Compatible(provider) => provider.client(&connection).is_some(),
-                    provider @ Provider::Inactive => {
-                        provider.destination(&BuiltinEndpoints::default()).is_some()
-                    }
                 }
             });
             assert_eq!(built, accepted, "{adapter}");

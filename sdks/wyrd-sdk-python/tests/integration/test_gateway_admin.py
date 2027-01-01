@@ -83,14 +83,16 @@ def test_deployment_without_capabilities_is_refused(gateway: Gateway) -> None:
     ("adapter", "model"),
     [
         ("deepseek", "deepseek-flash"),
+        ("grok", "grok-4.7"),
         ("mistral", "mistral-large-4-0"),
         ("meta", "muse-spark-1.3"),
     ],
 )
 def test_a_built_in_round_trips_beside_a_custom_provider_of_its_name(
-    gateway: Gateway, adapter: Literal["deepseek", "mistral", "meta"], model: str
+    gateway: Gateway, adapter: Literal["deepseek", "grok", "mistral", "meta"], model: str
 ) -> None:
-    for name, provider in (("own-key", adapter), ("built-in-key", f"builtin:{adapter}")):
+    own, built_in = f"own-{adapter}-key", f"built-in-{adapter}-key"
+    for name, provider in ((own, adapter), (built_in, f"builtin:{adapter}")):
         written = cli.put_provider_credential(
             {
                 "name": name,
@@ -103,39 +105,16 @@ def test_a_built_in_round_trips_beside_a_custom_provider_of_its_name(
     target: ProviderDeployment = {
         "name": adapter,
         "adapter": adapter,
-        "auth": {"bearer": {"credential": "built-in-key"}},
+        "auth": {"bearer": {"credential": built_in}},
         "models": [model],
     }
 
     assert gateway.put_deployment(target) == {**target, "access": "open"}
     with pytest.raises(WyrdError) as crossed:
-        gateway.put_deployment({**target, "auth": {"bearer": {"credential": "own-key"}}})
+        gateway.put_deployment({**target, "auth": {"bearer": {"credential": own}}})
     assert crossed.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
     assert gateway.deployment(adapter) == {**target, "access": "open"}
     gateway.delete_deployment(adapter)
-
-
-@pytest.mark.parametrize("adapter", ["grok"])
-def test_a_built_in_that_is_not_enabled_cannot_be_written(
-    gateway: Gateway, adapter: Literal["grok"]
-) -> None:
-    cli.put_provider_credential(environment_credential("not-enabled-key"))
-
-    with pytest.raises(WyrdError) as key:
-        cli.put_provider_credential(
-            {
-                "name": f"{adapter}-key",
-                "provider": f"builtin:{adapter}",
-                "source": {"managed_secret": {"secret": "sk-not-enabled"}},
-            }
-        )
-    with pytest.raises(WyrdError) as target:
-        gateway.put_deployment({**deployment(adapter, "not-enabled-key"), "adapter": adapter})
-
-    assert key.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
-    assert target.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
-    assert f"{adapter}-key" not in [credential["name"] for credential in gateway.credentials()]
-    assert adapter not in [stored["name"] for stored in gateway.deployments()]
 
 
 def test_credential_in_use_cannot_be_deleted(gateway: Gateway) -> None:

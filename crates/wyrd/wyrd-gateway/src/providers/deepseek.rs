@@ -4,10 +4,6 @@
 use skald_providers::OpenAiClient;
 use skald_providers::auth::OpenAiAuth;
 use skald_spec::ProviderName;
-use skald_spec::wire::openai_responses::{
-    OpenAiResponseItemView, OpenAiResponsesInputItem, OpenAiResponsesInputView,
-    OpenAiResponsesToolView,
-};
 use wyrd_spec::gateway::{GatewayOperation, ProviderAuth};
 
 use super::Connection;
@@ -56,7 +52,7 @@ impl DeepSeek {
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming `store` unless it is absent, null
-    /// or `false`, and for Responses what [`Self::stateless`] returns.
+    /// or `false`, and for Responses what [`responses::stateless`] returns.
     pub(super) fn withheld(
         operation: GatewayOperation,
         body: &RequestJson,
@@ -71,74 +67,9 @@ impl DeepSeek {
             ));
         }
         if operation == GatewayOperation::Responses {
-            Self::stateless(body)?;
+            responses::stateless(body, "DeepSeek")?;
         }
         Ok(Self::WITHHELD)
-    }
-
-    /// Checks that a Responses `body` carries its whole conversation and only
-    /// functions the caller runs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UnsupportedRequest`] naming a member of
-    /// [`responses::PROVIDER_STATE`], `background`, the first tool that is not a
-    /// plain function, the first input item `DeepSeek` would ignore, or `body`
-    /// when it is not a Responses request.
-    fn stateless(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-        for stored in responses::PROVIDER_STATE {
-            if body.member(stored).is_some_and(|member| !member.is_null()) {
-                return Err(UnsupportedRequest::new(
-                    stored,
-                    "refers to stored state, which DeepSeek does not keep; send the full input",
-                ));
-            }
-        }
-        if body
-            .member("background")
-            .is_some_and(|member| !member.is_null() && member.as_bool() != Some(false))
-        {
-            return Err(UnsupportedRequest::new(
-                "background",
-                "must be false or absent: DeepSeek does not store responses",
-            ));
-        }
-        let request = responses::view(body)?;
-        let hosted = request
-            .tools
-            .iter()
-            .flatten()
-            .position(|tool| !matches!(tool, OpenAiResponsesToolView::Function(_)));
-        if let Some(index) = hosted {
-            return Err(UnsupportedRequest::new(
-                format!("tools[{index}]"),
-                "must be a function: DeepSeek ignores other tools",
-            ));
-        }
-        let OpenAiResponsesInputView::Items(items) = &request.input else {
-            return Ok(());
-        };
-        let ignored = items.iter().position(|item| {
-            !matches!(
-                item,
-                OpenAiResponsesInputItem::Easy { .. }
-                    | OpenAiResponsesInputItem::Canonical(
-                        OpenAiResponseItemView::Message { .. }
-                            | OpenAiResponseItemView::FunctionCall {
-                                namespace: None,
-                                ..
-                            }
-                            | OpenAiResponseItemView::FunctionCallOutput { .. }
-                            | OpenAiResponseItemView::Reasoning { .. }
-                    )
-            )
-        });
-        ignored.map_or(Ok(()), |index| {
-            Err(UnsupportedRequest::new(
-                format!("input[{index}]"),
-                "must be a message, function call, function result or reasoning item",
-            ))
-        })
     }
 
     /// Authenticates an `OpenAI` protocol client for one attempt over

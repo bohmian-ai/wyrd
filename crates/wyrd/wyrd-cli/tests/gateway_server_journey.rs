@@ -725,20 +725,20 @@ async fn deployment_document_applies_local_environment() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Administration of one supplier through the built-in form of
+/// Administration of one built-in provider through the built-in form of
 /// `wyrd gateway deployment put`, with the process environment each run gets.
 struct BuiltInPut<'a> {
+    /// Built-in adapter the command puts.
+    adapter: &'a str,
     /// Server the command administers.
     endpoint: &'a str,
     /// Administrator's access token.
     token: &'a str,
-    /// Supplier each run names with `--adapter`.
-    adapter: &'a str,
 }
 
 impl BuiltInPut<'_> {
     /// Process environment variable the command is told to read.
-    const VARIABLE: &'static str = "WYRD_JOURNEY_SUPPLIER_KEY";
+    const VARIABLE: &'static str = "WYRD_JOURNEY_BUILT_IN_KEY";
 
     /// Puts deployment `name` serving `models` with `credential`, whose key is
     /// `key` when given.
@@ -779,11 +779,41 @@ impl BuiltInPut<'_> {
     }
 }
 
+/// The same command configures Grok beside what `other` administers, refusing
+/// the other built-in's credential and changing nothing already stored.
+///
+/// # Panics
+/// Panics when output discloses the key, the other credential is accepted, or
+/// stored state differs.
+fn assert_grok_is_put_beside(other: &BuiltInPut<'_>) {
+    let put = BuiltInPut {
+        adapter: "grok",
+        ..*other
+    };
+    let before = put.state();
+    let key = Some("sk-grok-first");
+    let crossed = problem(&put.run("grok", &["grok-4.7"], "deepseek-key", key));
+    assert!(crossed.to_string().contains("provider"), "{crossed}");
+    assert_eq!(put.state(), before, "nothing changed");
+
+    let applied = ok_json(&put.run("grok", &["grok-4.7"], "grok-key", key));
+    let stored = json!({"name": "grok", "adapter": "grok", "access": "open",
+        "auth": {"bearer": {"credential": "grok-key"}}, "models": ["grok-4.7"]});
+    assert_eq!(applied["deployments"], json!([stored]));
+    assert_eq!(applied["credentials"][0]["provider"], "builtin:grok");
+    let mut after = put.state();
+    for list in &mut after[..2] {
+        let items = list.as_array_mut().expect("list");
+        items.retain(|item| item["name"] != "grok" && item["name"] != "grok-key");
+    }
+    assert_eq!(after, before, "everything stored earlier is kept");
+}
+
 /// One command configures `DeepSeek` beside a tenant's own `deepseek`
 /// credential: a missing key, an invalid deployment, a credential the custom
 /// endpoint uses and a deployment name it holds are refused without changing
 /// anything, success stores only the redacted pair, and rotating keeps the
-/// access an administrator had restricted.
+/// access an administrator had restricted. Grok is then put the same way.
 ///
 /// # Panics
 /// Panics when the server or admin cannot be prepared, output discloses the
@@ -800,9 +830,9 @@ async fn built_in_deployment_is_put_without_a_document() {
         .expect("admin bootstraps");
     let token = admin.jwt().expect("admin jwt").to_owned();
     let put = BuiltInPut {
+        adapter: "deepseek",
         endpoint: server.base_url().expect("server is bound"),
         token: &token,
-        adapter: "deepseek",
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let apply = |value: &Value| {
@@ -888,6 +918,7 @@ async fn built_in_deployment_is_put_without_a_document() {
         "{refused}"
     );
     assert_eq!(put.state(), after, "a differing rerun changes nothing");
+    assert_grok_is_put_beside(&put);
     server.shutdown().await.expect("server shuts down");
 }
 

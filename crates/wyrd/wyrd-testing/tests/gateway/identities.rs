@@ -1,8 +1,8 @@
-//! Built-in provider identities a bound server reads but refuses to write.
+//! Built-in provider identities another server stored for a tenant.
 //!
-//! One value a server cannot decode takes its whole tenant down, so a server
-//! must read these before any server may store them. Only a later release
-//! writes them, which the journey stands in for by storing the rows itself.
+//! One value a server cannot decode or load takes its whole tenant down, so a
+//! row it did not write, even one whose key it cannot open, must leave the rest
+//! of the tenant working.
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -11,8 +11,14 @@ use wiremock::{Mock, ResponseTemplate};
 
 use crate::harness::{Journey, PROVIDER_KEY, chat};
 
-/// Each adapter with the exact model a later release serves on it.
-const ADAPTERS: [(&str, &str); 1] = [("grok", "grok-4.7")];
+/// Each adapter with a `builtin:` identity and the exact model it serves, in
+/// the order listings give them.
+const ADAPTERS: [(&str, &str); 4] = [
+    ("deepseek", "deepseek-flash"),
+    ("grok", "grok-4.7"),
+    ("meta", "muse-spark-1.3"),
+    ("mistral", "mistral-large-4-0"),
+];
 
 /// Sends one administration request as the tenant's administrator, returning
 /// its status and text.
@@ -107,19 +113,19 @@ pub(crate) async fn call(journey: &Journey, bearer: &str, model: &str) -> Status
         .status()
 }
 
-/// Stores a credential and a deployment of every new adapter in one
-/// transaction, as a server that writes them does, so this one learns of them
-/// only from the notification the tables' triggers send.
+/// Stores a credential and a deployment of every [adapter](ADAPTERS) in one
+/// transaction, as another server does, so this one learns of them only from the
+/// notification the tables' triggers send.
 ///
-/// The envelope is the `openai-key` credential's, sealed for another
-/// identity: loading must not depend on opening it.
+/// The envelope is the `openai-key` credential's, sealed for another identity,
+/// so it never opens: loading must not depend on it.
 ///
 /// Dropped before the commit it stores nothing. Repeating it fails on the
 /// names already stored.
 ///
 /// # Panics
 /// Panics when the rows do not commit.
-async fn store_new_identities(journey: &Journey) {
+async fn store_identities(journey: &Journey) {
     let tenant = journey.server.data_tenant_id();
     let mut conn = journey
         .server
@@ -158,15 +164,16 @@ async fn store_new_identities(journey: &Journey) {
     conn.commit().await.expect("rows commit");
 }
 
-/// Configures a priced `openai` model and the tenant's own `deepseek`
-/// provider, both served by the journey's upstream.
+/// Configures a priced `openai` model and the tenant's own provider named
+/// `provider` serving `model`, both served by the journey's upstream.
 ///
 /// Each document is its own request, so dropping this midway keeps those
 /// already written; repeating it writes the same configuration.
 ///
 /// # Panics
 /// Panics when a write is refused.
-pub(crate) async fn configure(journey: &Journey) {
+pub(crate) async fn configure(journey: &Journey, provider: &str, model: &str) {
+    let own_secret = format!("sk-own-{provider}");
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -179,7 +186,7 @@ pub(crate) async fn configure(journey: &Journey) {
         .await;
     for (name, provider, secret) in [
         ("openai-key", "openai", PROVIDER_KEY),
-        ("own-key", "deepseek", "sk-own-deepseek"),
+        ("own-key", provider, &own_secret),
     ] {
         let credential = json!({"name": name, "provider": provider,
             "source": {"managed_secret": {"secret": secret}}});
@@ -190,7 +197,7 @@ pub(crate) async fn configure(journey: &Journey) {
     let own = json!({"openai_compatible": {"base_url": format!("{}/v1", journey.upstream.uri())}});
     for (name, adapter, key, model) in [
         ("openai", json!("openai"), "openai-key", "gpt-4o"),
-        ("acme-first", own, "own-key", "deepseek-flash"),
+        ("acme-first", own, "own-key", model),
     ] {
         let deployment = json!({"name": name, "adapter": adapter, "models": [model],
             "auth": {"bearer": {"credential": key}}});
@@ -208,31 +215,48 @@ pub(crate) async fn configure(journey: &Journey) {
     journey.put("governance-policy", governance).await;
 }
 
-/// Requires the tenant to work exactly as before the new rows arrived: the
-/// same offers and prices, its two models answered with their own keys, and
-/// no new model offered, described or called.
+/// The addresses of the models the stored rows serve.
+fn added() -> Vec<String> {
+    let address = |(adapter, model)| format!("new-{adapter}/{model}");
+    ADAPTERS.into_iter().map(address).collect()
+}
+
+/// Requires the tenant to work as before the rows arrived: the same offers and
+/// prices beside the `stored` models, its two models answered with their own
+/// keys, and no stored model called, because its key cannot be opened.
 ///
 /// # Panics
-/// Panics when an offer changes, an existing call fails, or a new model is
-/// offered or reaches the supplier.
-async fn assert_unaffected(journey: &Journey, before: &[Value; 2]) {
-    assert_eq!(
-        &listings(journey, &journey.admin).await,
-        before,
-        "offers are unchanged"
-    );
+/// Panics when an offer changes, an existing call fails, a stored model is not
+/// offered, or a call to one succeeds or reaches the supplier.
+async fn assert_unaffected(journey: &Journey, before: &[Value; 2], stored: &[String]) {
+    let offers = listings(journey, &journey.admin).await;
+    for ((listing, earlier), (field, name)) in offers
+        .iter()
+        .zip(before)
+        .zip([("data", "id"), ("items", "address")])
+    {
+        let entries = listing[field].as_array().expect("entries").clone();
+        let (new, kept): (Vec<Value>, Vec<Value>) = entries.into_iter().partition(|entry| {
+            entry[name]
+                .as_str()
+                .is_some_and(|id| id.starts_with("new-"))
+        });
+        assert_eq!(json!(kept), earlier[field], "offers are unchanged");
+        let mut new: Vec<&str> = new
+            .iter()
+            .filter_map(|entry| entry[name].as_str())
+            .collect();
+        new.sort_unstable();
+        assert_eq!(new, stored, "{field}");
+    }
     let earlier = journey.upstream_calls().await.len();
     for model in ["openai/gpt-4o", "acme-first/deepseek-flash"] {
         let status = call(journey, &journey.caller, model).await;
         assert_eq!(status, StatusCode::OK, "{model}");
     }
-    for (adapter, model) in ADAPTERS {
-        let address = format!("new-{adapter}/{model}");
+    for address in added() {
         let refused = call(journey, &journey.admin, &address).await;
-        assert!(refused.is_client_error(), "{address}: {refused}");
-        let exact = format!("/v1/gateway/capabilities?model={address}");
-        let page = offered(journey, &exact, "x-wyrd-access-token", &journey.admin).await;
-        assert_eq!(page["items"], json!([]), "{address} is not described");
+        assert!(!refused.is_success(), "{address}: {refused}");
     }
     let calls = journey.upstream_calls().await;
     let bearers: Vec<&str> = calls[earlier..]
@@ -245,7 +269,7 @@ async fn assert_unaffected(journey: &Journey, before: &[Value; 2]) {
     );
 }
 
-/// Requires administrators to read back every new row redacted, in the lists
+/// Requires administrators to read back every stored row redacted, in the lists
 /// and one by one, and the pricing view to keep the tenant's price.
 ///
 /// # Panics
@@ -282,77 +306,6 @@ async fn assert_read_back(journey: &Journey) {
     }
 }
 
-/// Requires every route that could store `adapter` to refuse it by name and
-/// leave the tenant as it was.
-///
-/// # Panics
-/// Panics when a write is accepted, refused for another reason, or partly
-/// stored.
-async fn assert_writes_refused(journey: &Journey, adapter: &str, model: &str) {
-    let before = stored(journey).await;
-    let secret = json!({"managed_secret": {"secret": "sk-submitted"}});
-    let key = json!({"name": "submitted-key", "provider": format!("builtin:{adapter}"), "source": secret});
-    let ordinary = json!({"name": "beside-key", "provider": "openai", "source": secret});
-    // Every credential named exists, so only the adapter can be at fault.
-    let target = json!({"name": "submitted", "adapter": adapter, "models": [model],
-        "auth": {"bearer": {"credential": format!("{adapter}-key")}}});
-    let beside = json!({"name": "beside", "adapter": "openai",
-        "auth": {"bearer": {"credential": "beside-key"}}});
-    let crossed = json!({"name": "crossed", "adapter": "openai",
-        "auth": {"bearer": {"credential": "submitted-key"}}});
-    let crossed_stored = json!({"name": "crossed", "adapter": "openai",
-        "auth": {"bearer": {"credential": format!("{adapter}-key")}}});
-    let own_crossed = json!({"name": "crossed",
-        "adapter": {"openai_compatible": {"base_url": format!("{}/v1", journey.upstream.uri())}},
-        "auth": {"bearer": {"credential": format!("{adapter}-key")}}});
-    for (method, route, body, field) in [
-        (
-            Method::PUT,
-            "provider-credentials/submitted-key",
-            &key,
-            "provider",
-        ),
-        (
-            Method::PUT,
-            "provider-deployments/submitted",
-            &target,
-            "adapter",
-        ),
-        (
-            Method::PUT,
-            "provider-deployments/crossed",
-            &crossed_stored,
-            "auth.credential",
-        ),
-        (
-            Method::PUT,
-            "provider-deployments/crossed",
-            &own_crossed,
-            "auth.credential",
-        ),
-        (
-            Method::POST,
-            "provider-deployments",
-            &json!({"credentials": [ordinary], "deployments": [beside, target]}),
-            "deployments[1].adapter",
-        ),
-        (
-            Method::POST,
-            "provider-deployments",
-            &json!({"credentials": [ordinary, key], "deployments": [beside, crossed]}),
-            "credentials[1].provider",
-        ),
-    ] {
-        let (status, text) = administer(journey, method, route, Some(body)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {text}");
-        assert!(!text.contains("sk-submitted"), "{route}: {text}");
-        let refusal: Value = serde_json::from_str(&text).expect("problem JSON");
-        assert_eq!(refusal["code"], "WYRD_GATEWAY_400_INVALID_CONFIGURATION");
-        assert_eq!(refusal["details"]["field"], field, "{route}: {text}");
-    }
-    assert_eq!(stored(journey).await, before, "{adapter} was partly stored");
-}
-
 /// Requires a `builtin:` identity and an adapter Wyrd never defined to be
 /// refused before anything is stored.
 ///
@@ -375,35 +328,32 @@ async fn assert_unknown_refused(journey: &Journey) {
     assert_eq!(stored(journey).await, before);
 }
 
-/// Rows of every new adapter arrive while a tenant is served. It keeps its
-/// models, prices and keys, through that invalidation and a restart's cold
-/// load; administrators read the rows redacted and may delete them, and no
-/// route stores another.
+/// Rows of every built-in with a `builtin:` identity arrive from another server
+/// while a tenant is served. It keeps its models, prices and keys, through that
+/// invalidation and a restart's cold load; administrators read the rows redacted
+/// and may delete them, and an identity Wyrd never defined is not stored.
 ///
 /// # Panics
-/// Panics when the tenant stops working, a new model is offered or called, or
-/// a new identity is written.
+/// Panics when the tenant stops working, a stored model is missing or called, or
+/// an unknown identity is written.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn new_identities_load_beside_a_working_tenant_and_accept_no_write() {
+async fn identities_another_server_stored_load_beside_a_working_tenant() {
     let journey = Journey::start().await;
-    configure(&journey).await;
+    configure(&journey, "deepseek", "deepseek-flash").await;
     // Its five writes, so that none is later mistaken for the new rows.
     journey.settled(5).await;
     let before = listings(&journey, &journey.admin).await;
     assert_eq!(before[1]["items"].as_array().map(Vec::len), Some(2));
 
     let heard = journey.invalidations();
-    store_new_identities(&journey).await;
+    store_identities(&journey).await;
     journey.settled(heard + 1).await;
     assert_read_back(&journey).await;
-    assert_unaffected(&journey, &before).await;
+    assert_unaffected(&journey, &before, &added()).await;
 
     let journey = journey.restart().await;
-    assert_unaffected(&journey, &before).await;
-    for (adapter, model) in ADAPTERS {
-        assert_writes_refused(&journey, adapter, model).await;
-    }
+    assert_unaffected(&journey, &before, &added()).await;
     assert_unknown_refused(&journey).await;
 
     for (adapter, _) in ADAPTERS {
@@ -411,12 +361,14 @@ async fn new_identities_load_beside_a_working_tenant_and_accept_no_write() {
             format!("provider-deployments/new-{adapter}"),
             format!("provider-credentials/{adapter}-key"),
         ] {
+            let heard = journey.invalidations();
             let (status, text) = administer(&journey, Method::DELETE, &route, None).await;
             assert!(status.is_success(), "{route}: {text}");
+            journey.settled(heard + 1).await;
         }
     }
     let [credentials, deployments] = stored(&journey).await;
     assert_eq!(credentials.as_array().map(Vec::len), Some(2));
     assert_eq!(deployments.as_array().map(Vec::len), Some(2));
-    assert_unaffected(&journey, &before).await;
+    assert_unaffected(&journey, &before, &[]).await;
 }

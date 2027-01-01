@@ -194,7 +194,7 @@ pub(crate) struct BuiltIn {
 
 /// Every built-in provider one API key configures. Vertex also needs a project
 /// and location, so only a document configures it.
-pub(crate) const BUILT_INS: [BuiltIn; 7] = [
+pub(crate) const BUILT_INS: [BuiltIn; 8] = [
     BuiltIn {
         name: "openai",
         adapter: ProviderAdapter::OpenAi,
@@ -223,6 +223,12 @@ pub(crate) const BUILT_INS: [BuiltIn; 7] = [
         name: "deepseek",
         adapter: ProviderAdapter::DeepSeek,
         variables: &["DEEPSEEK_API_KEY"],
+        header: None,
+    },
+    BuiltIn {
+        name: "grok",
+        adapter: ProviderAdapter::Grok,
+        variables: &["XAI_API_KEY"],
         header: None,
     },
     BuiltIn {
@@ -1007,6 +1013,10 @@ mod tests {
             (built_in.replace("--model deepseek-flash", ""), false),
             (
                 built_in.replace("--adapter deepseek", "--adapter grok"),
+                true,
+            ),
+            (
+                built_in.replace("--adapter deepseek", "--adapter vertex"),
                 false,
             ),
             (format!("{built_in} --api-key sk-value"), false),

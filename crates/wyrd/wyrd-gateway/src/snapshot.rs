@@ -59,9 +59,8 @@ impl GatewayTenantSnapshot {
             .find(|deployment| &deployment.name == name)
     }
 
-    /// Every exact model the tenant's enabled deployments list, ordered by
-    /// deployment then model; an open deployment lists none, and neither does
-    /// one whose built-in provider this release only reads.
+    /// Every exact model the tenant's deployments list, ordered by deployment
+    /// then model; an open deployment lists none.
     ///
     /// This is the tenant's whole inventory: callers authorize each model
     /// before showing it.
@@ -69,7 +68,6 @@ impl GatewayTenantSnapshot {
     pub fn inventory(&self) -> BTreeSet<ModelRef> {
         self.deployments
             .iter()
-            .filter(|deployment| deployment.adapter.enabled())
             .flat_map(|deployment| {
                 deployment.models.iter().flatten().map(|model| ModelRef {
                     deployment: deployment.name.clone(),
@@ -142,9 +140,9 @@ impl PreparedDeployment {
             | Provider::Vertex(_)
             | Provider::Jev(_)
             | Provider::DeepSeek(_)
+            | Provider::Grok(_)
             | Provider::Mistral(_)
-            | Provider::Meta(_)
-            | Provider::Inactive => None,
+            | Provider::Meta(_) => None,
         }
     }
 }

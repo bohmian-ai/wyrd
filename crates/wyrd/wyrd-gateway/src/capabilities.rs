@@ -317,7 +317,7 @@ mod tests {
     }
 
     /// Every adapter a deployment may use.
-    fn adapters() -> [Value; 9] {
+    fn adapters() -> [Value; 10] {
         [
             json!("openai"),
             json!("anthropic"),
@@ -326,6 +326,7 @@ mod tests {
             json!("jev"),
             json!({"openai_compatible": {"base_url": "https://acme.example/v1"}}),
             json!("deepseek"),
+            json!("grok"),
             json!("mistral"),
             json!("meta"),
         ]
@@ -607,7 +608,7 @@ mod tests {
     fn deepseek_publishes_the_turn_on_both_its_routes() {
         use GatewayOperation::{ChatCompletions, Responses};
 
-        let [.., deepseek, _, _] = adapters();
+        let [.., deepseek, _, _, _] = adapters();
         let (_, reviewed) = described(&deepseek, "deepseek-flash");
         let (_, sibling) = described(&deepseek, "deepseek-v4-pro");
         let listed = |item: &GatewayModelCapabilities| -> Vec<_> {
@@ -622,6 +623,34 @@ mod tests {
         assert!(features.contains(&GatewayFeature::FunctionTools));
         assert!(!features.contains(&GatewayFeature::ToolChoiceRequired));
         assert_eq!(reviewed.supplier, "deepseek");
+    }
+
+    /// Grok lists Responses alone, verified for the reviewed model only, and
+    /// refuses a stored answer by the member that asks for it.
+    ///
+    /// # Panics
+    /// Panics when another operation is listed or a claim or refusal differs.
+    #[test]
+    fn grok_publishes_stateless_responses_alone() {
+        use GatewayFeature as F;
+        let [.., grok, _, _] = adapters();
+        for (model, verified) in [("grok-4.7", 1), ("grok-4.7-latest", 0), ("grok-4.6", 0)] {
+            let (_, item) = described(&grok, model);
+            let [entry] = &item.operations[..] else {
+                panic!("one operation expected: {item:?}");
+            };
+            assert_eq!(entry.operation, GatewayOperation::Responses);
+            assert_eq!(entry.dialect, GatewayDialect::OpenAi);
+            assert_eq!(entry.verified.len(), verified, "{model}");
+            assert_eq!(refused(&item, 0), [&[F::StoredOutput][..]], "{model}");
+            assert_eq!(entry.refused[0].field, "store");
+            assert_eq!(item.supplier, "grok");
+        }
+        let (_, item) = described(&grok, "grok-4.7");
+        let features = &item.operations[0].verified[0].features;
+        for feature in [F::StatelessReplay, F::Streaming, F::FunctionTools] {
+            assert!(features.contains(&feature), "{feature:?}");
+        }
     }
 
     /// Mistral and Meta list Chat Completions alone, each with what was verified
@@ -670,6 +699,7 @@ mod tests {
             jev,
             _,
             deepseek,
+            grok,
             mistral,
             meta,
         ] = adapters();
@@ -680,6 +710,7 @@ mod tests {
             (vertex, "gemini-3.5-flash"),
             (jev, "jev-1.16.0"),
             (deepseek, "deepseek-flash"),
+            (grok, "grok-4.7"),
             (mistral, "mistral-large-4-0"),
             (meta, "muse-spark-1.3"),
         ] {

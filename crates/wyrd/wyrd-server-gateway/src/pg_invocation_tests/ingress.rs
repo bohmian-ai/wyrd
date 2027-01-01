@@ -36,14 +36,45 @@ const NATIVE_EVENTS: &str = "data: {\"id\":\"ds-2\",\"choices\":[{\"index\":0,\"
 const HELD_FRAME: &str =
     "data: {\"id\":\"ds-3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"h\"}}]}\n\n";
 
-/// One JSON inference handler, called with an already decoded body.
-type JsonHandler = fn(
-    State<GatewayState>,
-    Result<wyrd_server_http::HttpCaller, WyrdErrorResponse>,
-    Result<JsonBody, WyrdErrorResponse>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = axum::response::Response> + Send>,
->;
+/// One public inference route that takes a JSON body.
+#[derive(Debug, Clone, Copy)]
+enum JsonRoute {
+    /// `POST /v1/chat/completions`.
+    ChatCompletions,
+    /// `POST /v1/responses`.
+    Responses,
+    /// `POST /v1/embeddings`.
+    Embeddings,
+    /// `POST /v1/images/generations`.
+    ImageGenerations,
+    /// `POST /v1/audio/speech`.
+    AudioSpeech,
+    /// `POST /v1/batches`.
+    Batches,
+}
+
+impl JsonRoute {
+    /// Calls this route's handler as `caller` with the decoded `body`.
+    async fn call(
+        self,
+        state: &GatewayState,
+        caller: wyrd_server_http::HttpCaller,
+        body: Value,
+    ) -> Response {
+        let (state, caller) = (State(state.clone()), Ok(caller));
+        let (headers, body) = (HeaderMap::new(), Ok(JsonBody::from(body)));
+        match self {
+            Self::ChatCompletions => {
+                routes::chat_completions(state, caller, None, headers, body).await
+            }
+            Self::Responses => routes::responses(state, caller, None, headers, body).await,
+            Self::Embeddings => routes::embeddings(state, caller, None, body).await,
+            Self::ImageGenerations => routes::image_generations(state, caller, None, body).await,
+            Self::AudioSpeech => routes::audio_speech(state, caller, None, body).await,
+            Self::Batches => routes::create_batch(state, caller, headers, body).await,
+        }
+    }
+}
 
 /// A tenant whose `deepseek` provider was onboarded through administration,
 /// over the local provider it dispatches to.
@@ -573,44 +604,36 @@ impl OnboardedProvider {
     /// Panics when one of those expectations fails.
     async fn refuses_invalid_bodies(&self) {
         let model_name = "deepseek/deepseek-chat";
-        let cases: [(JsonHandler, Value, &str); 8] = [
+        let cases: [(JsonRoute, Value, &str); 8] = [
             (
-                |s, c, r| Box::pin(routes::chat_completions(s, c, None, HeaderMap::new(), r)),
+                JsonRoute::ChatCompletions,
                 json!({"model": model_name}),
                 "messages",
             ),
             (
-                |s, c, r| Box::pin(routes::chat_completions(s, c, None, HeaderMap::new(), r)),
+                JsonRoute::ChatCompletions,
                 json!({"model": 7, "messages": []}),
                 "body",
             ),
+            (JsonRoute::Responses, json!({"model": model_name}), "input"),
             (
-                |s, c, r| Box::pin(routes::responses(s, c, None, HeaderMap::new(), r)),
-                json!({"model": model_name}),
-                "input",
-            ),
-            (
-                |s, c, r| Box::pin(routes::responses(s, c, None, HeaderMap::new(), r)),
+                JsonRoute::Responses,
                 json!({"model": model_name, "input": 7}),
                 "body",
             ),
+            (JsonRoute::Embeddings, json!({"model": model_name}), "input"),
             (
-                |s, c, r| Box::pin(routes::embeddings(s, c, None, r)),
-                json!({"model": model_name}),
-                "input",
-            ),
-            (
-                |s, c, r| Box::pin(routes::image_generations(s, c, None, r)),
+                JsonRoute::ImageGenerations,
                 json!({"model": model_name}),
                 "prompt",
             ),
             (
-                |s, c, r| Box::pin(routes::audio_speech(s, c, None, r)),
+                JsonRoute::AudioSpeech,
                 json!({"model": model_name, "input": "hi"}),
                 "voice",
             ),
             (
-                |s, c, r| Box::pin(routes::create_batch(s, c, HeaderMap::new(), r)),
+                JsonRoute::Batches,
                 json!({"endpoint": "/v1/chat/completions", "completion_window": "24h"}),
                 "input_file_id",
             ),
@@ -621,13 +644,10 @@ impl OnboardedProvider {
             .await
             .expect("recording")
             .len();
-        for (handler, body, param) in cases {
-            let refused = handler(
-                State(self.state.clone()),
-                Ok(self.http_caller()),
-                Ok(JsonBody::from(body.clone())),
-            )
-            .await;
+        for (route, body, param) in cases {
+            let refused = route
+                .call(&self.state, self.http_caller(), body.clone())
+                .await;
             assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{body}");
             let envelope = body_json(refused).await;
             assert_eq!(envelope["error"]["param"], param, "{body}: {envelope}");

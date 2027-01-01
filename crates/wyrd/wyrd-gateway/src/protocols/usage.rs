@@ -539,7 +539,8 @@ mod tests {
     /// `DeepSeek`'s top-level prompt cache counts are one more report of the same
     /// prompt: the cached count is recorded from either place, and counts that
     /// are malformed or disagree with each other or the prompt leave usage
-    /// unknown.
+    /// unknown. The recorded provider usage holds each cache count exactly as
+    /// reported, so it never adds a zero that contradicts the accounted one.
     #[test]
     fn prompt_cache_counts_must_agree() {
         let nested = |tokens: u64| json!({"prompt_tokens_details": {"cached_tokens": tokens}});
@@ -558,6 +559,7 @@ mod tests {
             (vec![hit(json!(4)), miss(json!(6)), nested(4)], 4),
             (vec![hit(json!(4)), miss(json!(6))], 4),
             (vec![hit(json!(10))], 10),
+            (vec![hit(json!(4)), json!({"prompt_tokens_details": {}})], 4),
             (vec![nested(4), miss(json!(6))], 4),
             (vec![hit(json!(0)), miss(json!(10)), nested(0)], 0),
             // How much was cached is unreported, so none is claimed.
@@ -575,11 +577,15 @@ mod tests {
             assert_eq!(accounting.normalized, Some(expected), "{usage}");
             let kept = accounting.provider_usage_json.expect("usage kept");
             let kept: Value = serde_json::from_str(&kept).expect("JSON");
-            for name in ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"] {
+            for count in [
+                "/prompt_cache_hit_tokens",
+                "/prompt_cache_miss_tokens",
+                "/prompt_tokens_details/cached_tokens",
+            ] {
                 assert_eq!(
-                    kept.get(name),
-                    usage.get(name),
-                    "{name} is kept as reported"
+                    kept.pointer(count),
+                    usage.pointer(count),
+                    "{count}: {usage}"
                 );
             }
         }

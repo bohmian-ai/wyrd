@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use skald_spec::wire::openai_chat::OpenAiUsage;
+use skald_spec::wire::openai_chat::OpenAiCompletionTokensDetails;
 use skald_spec::wire::openai_embeddings::OpenAiEmbeddingUsage;
 use skald_spec::wire::openai_responses::OpenAiResponsesUsage;
 
@@ -29,13 +29,26 @@ pub(crate) const RESPONSES_USAGE_MEMBERS: &[&str] = &[
     "output_tokens_details",
 ];
 
-/// A Chat Completions usage object with the prompt cache counts `DeepSeek` adds
-/// at its top level. Both are kept in the recorded provider usage.
+/// A Chat Completions usage object, with the prompt cache counts `DeepSeek`
+/// adds at its top level.
+///
+/// It is recorded as the provider usage, so a cache count the provider left
+/// out stays absent. Skald's `OpenAiUsage` reads one as zero, which could
+/// contradict a count reported elsewhere in the object.
 #[derive(Deserialize, Serialize)]
 struct ChatUsage {
-    /// The counts every Chat Completions supplier reports.
-    #[serde(flatten)]
-    usage: OpenAiUsage,
+    /// Every prompt token, cached ones included.
+    prompt_tokens: u64,
+    /// Every completion token.
+    completion_tokens: u64,
+    /// Prompt and completion together.
+    total_tokens: u64,
+    /// Parts of the prompt counted separately.
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptDetails>,
+    /// Parts of the completion counted separately.
+    #[serde(default)]
+    completion_tokens_details: Option<OpenAiCompletionTokensDetails>,
     /// Prompt tokens read from the prompt cache.
     #[serde(
         default,
@@ -52,16 +65,38 @@ struct ChatUsage {
     prompt_cache_miss_tokens: Option<u64>,
 }
 
+/// Parts of a Chat Completions prompt counted separately.
+#[derive(Default, Deserialize, Serialize)]
+struct PromptDetails {
+    /// Audio prompt tokens, zero when absent.
+    #[serde(default)]
+    audio_tokens: u64,
+    /// Prompt tokens read from the prompt cache, absent when not reported.
+    #[serde(
+        default,
+        deserialize_with = "reported",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cached_tokens: Option<u64>,
+}
+
 impl ChatUsage {
-    /// Whether the prompt cache counts can all be true, with `cached` the
-    /// prompt tokens read from the cache as `prompt_tokens_details` or the
-    /// top level reported them, if either did.
+    /// Prompt tokens read from the cache, from the details or the top level,
+    /// if either reported them. An uncached count alone never implies one.
+    fn cached(&self) -> Option<u64> {
+        self.prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .or(self.prompt_cache_hit_tokens)
+    }
+
+    /// Whether the prompt cache counts can all be true.
     ///
     /// Two cached counts must be equal, either part must fit the prompt, and
     /// the cached and uncached parts must add up to it.
-    fn consistent(&self, cached: Option<u64>) -> bool {
+    fn consistent(&self) -> bool {
         let (hit, miss) = (self.prompt_cache_hit_tokens, self.prompt_cache_miss_tokens);
-        let prompt = self.usage.prompt_tokens;
+        let (cached, prompt) = (self.cached(), self.prompt_tokens);
         let agreed = hit.is_none() || hit == cached;
         agreed
             && match (cached, miss) {
@@ -90,17 +125,11 @@ pub(crate) fn chat_counts(object: &Value) -> Option<TokenCounts> {
     {
         return None;
     }
-    let (report, json) = typed::<ChatUsage>(object)?;
-    // The typed details read an absent count as zero, which is no report. An
-    // uncached count alone never implies a cached one.
-    let cached = object
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or(report.prompt_cache_hit_tokens);
-    if !report.consistent(cached) {
+    let (usage, json) = typed::<ChatUsage>(object)?;
+    if !usage.consistent() {
         return None;
     }
-    let usage = report.usage;
+    let cached = usage.cached();
     let prompt = usage.prompt_tokens_details.unwrap_or_default();
     let completion = usage.completion_tokens_details.unwrap_or_default();
     let predicted = completion

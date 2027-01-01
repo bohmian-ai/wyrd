@@ -184,8 +184,9 @@ impl Wire {
     }
 
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
-    /// ends its stream with, or `None` when it is not the terminator. Jev and
-    /// Decisions never stream.
+    /// ends its stream with, or `None` when it is not the terminator. An earlier
+    /// event that [failed](Self::failed) overrides a success. Jev and Decisions
+    /// never stream.
     pub(crate) fn terminal(self, data: &str, event: Option<&Value>) -> Option<GatewayCallOutcome> {
         match self {
             Self::OpenAi | Self::OpenAiEmbeddings | Self::OpenAiMedia => {
@@ -196,6 +197,13 @@ impl Wire {
             Self::Google => google::terminal(event?),
             Self::Jev | Self::GoogleDecisions => None,
         }
+    }
+
+    /// Whether stream `event` tells that the answer failed, before and apart from
+    /// the terminator, so a later successful [`Self::terminal`] is not a success.
+    /// Only Chat Completions needs this: its terminator carries no outcome.
+    pub(crate) fn failed(self, event: &Value) -> bool {
+        matches!(self, Self::OpenAi) && openai::chat_failed(event)
     }
 
     /// Whether stream `event` breaks its protocol so that no later event can

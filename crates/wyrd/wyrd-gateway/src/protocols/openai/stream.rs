@@ -20,9 +20,18 @@ use crate::request::RequestJson;
 /// The terminal frame of a successful Chat Completions stream.
 pub(crate) const DONE_FRAME: &[u8] = b"data: [DONE]\n\n";
 
-/// Success when Chat Completions event `data` is the `[DONE]` terminator.
+/// Success when Chat Completions event `data` is the `[DONE]` terminator, which
+/// also follows a chunk that [failed](chat_failed): the relay must check both.
 pub(crate) fn chat_terminal(data: &str) -> Option<GatewayCallOutcome> {
     (data == "[DONE]").then_some(GatewayCallOutcome::Succeeded)
+}
+
+/// Whether a Chat Completions chunk finishes a choice with `error`: the supplier
+/// stopped generating it, though it still ends the stream with `[DONE]`.
+pub(crate) fn chat_failed(event: &Value) -> bool {
+    items(event.get("choices"))
+        .iter()
+        .any(|choice| choice.get("finish_reason").and_then(Value::as_str) == Some("error"))
 }
 
 /// Outcome of a terminal Responses `event`: success when completed, failure

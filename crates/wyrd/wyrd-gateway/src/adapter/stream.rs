@@ -481,6 +481,7 @@ pub(crate) fn relay(
         kept: Retained::new(memory.sibling(), limit),
         memory,
         capture,
+        answer_failed: false,
         last_byte: None,
         first_content: None,
         busy: Duration::ZERO,
@@ -517,6 +518,9 @@ struct Relay {
     kept: Retained,
     /// Selected response content kept for capture; `None` keeps nothing.
     capture: Option<StreamCapture>,
+    /// Whether an event told that the answer [failed](Wire::failed); the stream
+    /// then ends failed whatever its terminator says, keeping its usage.
+    answer_failed: bool,
     /// When the last upstream body chunk arrived.
     last_byte: Option<std::time::Instant>,
     /// When the first upstream chunk carrying answer content arrived.
@@ -730,7 +734,8 @@ impl Relay {
     /// Reads one decoded event `data`, with its JSON `event` when it parsed,
     /// and returns the frames to deliver for it.
     ///
-    /// Native events add their usage to `merged`, are kept for a selected
+    /// An event that tells failure is remembered in `answer_failed`. Native
+    /// events add their usage to `merged`, are kept for a selected
     /// capture (a native non-JSON event other than a terminator drops it), and
     /// return no frame: the caller forwards their bytes. Translated events add
     /// their usage and return one frame per event of the caller's. What their translation
@@ -753,6 +758,7 @@ impl Relay {
         if event.as_ref().is_some_and(|event| wire.malformed(event)) {
             return Err(Stop::Upstream);
         }
+        self.answer_failed |= event.as_ref().is_some_and(|event| wire.failed(event));
         let events = match (&mut self.frames, event) {
             (Frames::Native, event) => {
                 if let Some(event) = &event {
@@ -814,9 +820,9 @@ impl Relay {
     /// judged once, from `merged`, the counts its events carried: the caller is
     /// told usage only when accounting has it too.
     ///
-    /// Returns [`Ended::Terminated`] with that usage and the outcome the last
-    /// delivered event tells, else the terminator's `outcome`, or the [`Ended`]
-    /// state of a tail frame that could not be encoded or delivered.
+    /// Returns [`Ended::Terminated`] with that usage and failure when an event
+    /// told one, else the outcome the last delivered event tells, else the
+    /// terminator's `outcome`; or the [`Ended`] state of a tail frame that could not be encoded or delivered.
     ///
     /// # Panics
     ///
@@ -850,6 +856,9 @@ impl Relay {
             if let Err(ended) = self.deliver(DONE_FRAME.to_vec()).await {
                 return ended;
             }
+        }
+        if self.answer_failed {
+            outcome = GatewayCallOutcome::Failed;
         }
         Ended::Terminated {
             outcome,

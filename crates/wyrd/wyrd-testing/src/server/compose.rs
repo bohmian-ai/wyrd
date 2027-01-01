@@ -344,7 +344,7 @@ impl WyrdTestServerBuilder {
         }
         config.deletion = self.deletion.clone();
         if let Some(endpoints) = self.gateway_endpoints.take() {
-            config.gateway.endpoints = endpoints;
+            config.gateway.endpoints = *endpoints;
         }
         if let Some(catalog) = self.gateway_price_catalog.take() {
             config.gateway.price_catalog = *catalog;

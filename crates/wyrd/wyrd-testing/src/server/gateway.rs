@@ -18,16 +18,16 @@ impl WyrdTestServerBuilder {
     /// credential sources.
     #[must_use]
     pub fn with_gateway_endpoints_for_test(mut self, endpoints: BuiltinEndpoints) -> Self {
-        self.gateway_endpoints = Some(endpoints);
+        self.gateway_endpoints = Some(Box::new(endpoints));
         self
     }
 
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
-    /// `OpenAI`, Mistral and Meta are served under `root`'s `/v1` segment; Anthropic, Gemini,
-    /// Vertex, Jev, and `DeepSeek` at `root` itself, where each provider's
-    /// native paths begin.
+    /// `OpenAI`, Mistral and Meta are served under `root`'s `/v1` segment;
+    /// Anthropic, Gemini, Vertex, Jev, and `DeepSeek` at `root` itself, where
+    /// each provider's native paths begin.
     /// Delegates to [`Self::with_gateway_endpoints_for_test`]. Verifier judges
     /// call the gateway too, so a language journey roots every model path at
     /// one local mock.

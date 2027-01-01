@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-005, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012, REQ-014]
@@ -59,3 +59,60 @@ Follow the [shared checks](README.md#evidence-shared-by-the-tasks).
    using existing reader and command tests. No ClickBench measurement is
    needed. Link both L1 suites' passing evidence and any replacements for
    [integrated acceptance](README.md#integrated-acceptance).
+
+## Execution record
+
+**Live `dist` L1 sweeps remain deferred to Linux under the maintainer
+exception.** No `dist` build, full-clock sweep or ClickBench measurement ran
+on the Mac. The two consumer paths ran as debug-build smoke cases: real
+server, driver, Gateway calls and Postgres, with no performance claim.
+
+**Entry 1 · before deletion.** Both consumer smokes passed on the
+pre-removal tree with no change to the producers.
+
+| Surviving concern | Owner |
+|---|---|
+| Arrivals: late, cancelled, unsent, capped | `gateway/schedule.rs` tests |
+| Verification pacing, queue submission, drain, diagnostics | `verification/run.rs` tests |
+| Gateway wait metrics | `gateway::run::WAITS`, read by Verification |
+| UI seeding | `query/ui/seed.rs` |
+
+The retired tests' functional protections already have server-side owners:
+
+| Protection | Owner |
+|---|---|
+| Client queue: exactly once, full, ambiguous ACK | `wyrd-queue`, `wyrd-client` observe tests, `observe_ingest.rs` |
+| Query admission refusal | `bifrost/oracle/capacity.rs`, Oracle admission tests |
+| Verification refusal and same-identity retry | `pg_verification_routes.rs` |
+| Lost reply and restart | `pg_durable_verifier_work.rs`, `pg_verification_runtime.rs`, `selected_progress` |
+| Bifrost custody across restart | `scribe/write_read.rs`, `scribe/telemetry.rs` |
+
+These journeys were located and read, not rerun: no production crate changed.
+
+**Entry 2 · removal.** Gone: `bench:smoke`, `bench:l2:*`, the `l2` command,
+`client_queue/`, `query/competing.rs`, `gateway/capacity.rs`, the L2 halves
+of Verification and the shared runner, and their flags, calibration and
+guidance. `Level::Two` stays so saved records keep their meaning. The
+Verification `fixture` control still names L2 because saved records compare
+by that text. L1 smoke stays in `test:benchmark:l1`; no smoke task name is
+held for the leaderboard.
+
+**Entry 3 · after deletion.** Both consumer smokes passed again, now as
+permanent tests:
+
+- `l1_smoke_verification_model` runs `direct-verify-model-c1` and fails if
+  any `gateway.wait.*` population is empty in any window.
+- `l1_smoke_reads_ui` runs `ui-sql/memtable-ui-c1` and fails if seeded
+  Gateway calls or verifications do not come back as the known answers.
+
+The pacing, drain and diagnostics tests listed above passed unchanged.
+
+**Entry 4 · readers.** The pre-removal driver wrote a real L2 Gateway record
+before deletion. Old and new drivers gave identical output and exit codes for
+`report` on 34 records (that one plus the published L1 history), for five
+`compare` pairs including L2 with L2, and for the `results` page.
+`saved_level_two_records_stay_readable` keeps this, including history
+eligibility and refusal of L1 against L2.
+`retired_level_two_command_lines_start_nothing` pins that old commands and
+flags exit 2 before anything starts. `--list-cases` still lists cases for all
+four L1 tasks, and ClickBench still reaches its own argument parser.

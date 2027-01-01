@@ -20,7 +20,7 @@
 //! check makes one model call through the same deployment, and one that
 //! selects an Assert step binds a Verifier of a single Assert
 //! ([`SINGLE_VERIFIER`]). No external
-//! model or credential is involved; L2 keeps the assertion Verifier alone.
+//! model or credential is involved.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -121,7 +121,7 @@ const LEDGER_BOUND: usize = 1 << 21;
 /// Problems [`Ledger::unreconciled`] names before it only counts.
 const NAMED_PROBLEMS: usize = 8;
 
-/// The Verifiers a run's selected steps need beside the level's own.
+/// The Verifiers a run's selected steps need beside the canonical one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Bound {
     /// The judge ([`JUDGE_VERIFIER`]), for model steps.

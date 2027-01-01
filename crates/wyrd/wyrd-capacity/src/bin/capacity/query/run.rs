@@ -15,9 +15,7 @@ use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Int64Type};
 use num_traits::ToPrimitive;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 use wyrd_benchmark::Observation;
-use wyrd_capacity::release_server::LocalServer;
 use wyrd_client::bifrost::{BifrostClientError, BifrostOptions, TableConfig};
 use wyrd_client::transport::trace::{benchmark_cohort, benchmark_headers, with_benchmark_labels};
 use wyrd_client::{Bifrost, WyrdClient};
@@ -36,21 +34,8 @@ use crate::query::telemetry::{self, Telemetry};
 use crate::query::ui::fixture::{Export, Journey};
 use crate::query::workload::{self, Case, Fixture, Rows};
 
-/// Oracle's production queue places.
-pub const QUEUE_PLACES: usize = 1_000;
-
-/// Stable code of the queue-full refusal, the one admission refusal the
-/// experiments declare, and only during deliberate overload.
-pub const QUEUE_FULL: &str = "WYRD_VALA_429_QUERY_QUEUE_FULL";
-
 /// Stable code a query whose rows differ from the exact answer counts under.
 pub const WRONG_RESULT: &str = "wrong-result";
-
-/// How long the queue may take to fill or to empty.
-const QUEUE_SETTLE: Duration = Duration::from_secs(60);
-
-/// How long the query sent into the full queue may take to be refused.
-const OVERFLOW_WAIT: Duration = Duration::from_secs(30);
 
 /// A closed benchmark case and the phase that admitted a request.
 pub type Labels = (&'static str, &'static str);
@@ -557,23 +542,6 @@ fn accepted(encoded: usize, rejected: i64) -> std::result::Result<u64, String> {
     }
 }
 
-/// What the deliberate overload observed.
-#[derive(Debug, Default)]
-pub struct Overload {
-    /// Highest `oracle_queries_queued` seen while filling.
-    pub queued: usize,
-    /// Whether the query sent into the full queue was refused with
-    /// [`QUEUE_FULL`].
-    pub overflow_refused: bool,
-    /// What the overflow query observed: its error code, `answered`, or
-    /// `queued` when it waited past [`OVERFLOW_WAIT`].
-    pub overflow: String,
-    /// Seconds for the queue to empty after the waiters disconnected and
-    /// the holders released their slots, or
-    /// `None` when it did not within [`QUEUE_SETTLE`].
-    pub drained_seconds: Option<f64>,
-}
-
 /// The public query handle, the fixture under test, and its exact answers.
 pub struct Bench {
     /// Public query handle every query client shares.
@@ -657,109 +625,6 @@ impl Bench {
         }
         join(tasks).await
     }
-
-    /// Fills Oracle's queue and sends one more query.
-    ///
-    /// Holders first occupy every execution slot with a streaming scan they
-    /// stop reading; waiters then queue until `oracle_queries_queued` reaches
-    /// [`QUEUE_PLACES`]; one more query must be refused as queue-full.
-    /// Once the waiters disconnect and the holders release their slots, the
-    /// load has stopped, and the queue, including whatever other clients
-    /// queued behind the holders meanwhile, must empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns scrape failures.
-    pub async fn overload_queue(&self, server: &LocalServer) -> Result<Overload> {
-        let slots = server
-            .metrics()
-            .await?
-            .sum("bifrost_oracle_local_slot_units", &["kind=\"limit\""])
-            .to_usize()
-            .unwrap_or(0);
-        let release = CancellationToken::new();
-        let mut holders = JoinSet::new();
-        for _ in 0..slots {
-            let (queries, release) = (Arc::clone(&self.queries), release.clone());
-            holders.spawn(async move {
-                let request = BifrostQueryRequest {
-                    sql: format!("SELECT event_id FROM {}", workload::TABLE),
-                    deadline_ms: None,
-                    params: Vec::new(),
-                    profile: false,
-                    row_limit: None,
-                };
-                if let Ok(mut stream) = queries.query(&request).await {
-                    let _ = stream.next_batch().await;
-                    release.cancelled().await;
-                }
-            });
-        }
-        // A waiter that reaches a free slot before the holders take them all
-        // is answered and never queues, so seat every holder first.
-        let seating = Instant::now();
-        while seating.elapsed() < QUEUE_SETTLE {
-            let used = server
-                .metrics()
-                .await?
-                .sum("bifrost_oracle_local_slot_units", &["kind=\"used\""])
-                .to_usize()
-                .unwrap_or(0);
-            if used >= slots {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let mut waiters = JoinSet::new();
-        for sequence in 0..QUEUE_PLACES as u64 {
-            let (queries, (sql, expected)) = (
-                Arc::clone(&self.queries),
-                self.question(Case::Selective, sequence),
-            );
-            waiters.spawn(async move { ask(&queries, sql, &expected).await });
-        }
-        let mut overload = Overload::default();
-        let filling = Instant::now();
-        while overload.queued < QUEUE_PLACES && filling.elapsed() < QUEUE_SETTLE {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            overload.queued = overload.queued.max(queued(server).await?);
-        }
-        let (sql, expected) = self.question(Case::Selective, u64::MAX);
-        overload.overflow =
-            match tokio::time::timeout(OVERFLOW_WAIT, ask(&self.queries, sql, &expected)).await {
-                Ok(Ok(())) => "answered".to_owned(),
-                Ok(Err(error)) => error,
-                Err(_) => "queued".to_owned(),
-            };
-        overload.overflow_refused = overload.overflow == QUEUE_FULL;
-        waiters.abort_all();
-        while waiters.join_next().await.is_some() {}
-        release.cancel();
-        let draining = Instant::now();
-        while draining.elapsed() < QUEUE_SETTLE {
-            if queued(server).await? == 0 {
-                overload.drained_seconds = Some(draining.elapsed().as_secs_f64());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        while holders.join_next().await.is_some() {}
-        Ok(overload)
-    }
-}
-
-/// Queries Oracle reports waiting.
-///
-/// # Errors
-///
-/// Returns scrape failures.
-async fn queued(server: &LocalServer) -> Result<usize> {
-    Ok(server
-        .metrics()
-        .await?
-        .sum("oracle_queries_queued", &[])
-        .to_usize()
-        .unwrap_or(0))
 }
 
 /// Sends one query with the server's default deadline, reads it to its

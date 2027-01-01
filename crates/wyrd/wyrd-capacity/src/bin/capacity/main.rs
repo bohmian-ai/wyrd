@@ -1,14 +1,12 @@
 //! Wyrd's opt-in benchmark experiments, run through `mise`:
 //!
-//! - `l1 <verification|gateway|bifrost>`: the category's L1 sweep, through
+//! - `l1 <verification|gateway|bifrost-writes|bifrost-reads>`: the category's L1 sweep, through
 //!   `mise run benchmark:l1:<category>` ([`sweep`]): the routine cases in
 //!   declared order, or exactly `--cases a,b` in that order, each its own
 //!   process with fresh server, PostgreSQL, storage and clients on the case
 //!   clock, ending with the category table; `--list-cases` lists every
 //!   selector ([`cases`]) and runs nothing. `case ...` is the per-case
 //!   process the sweep starts.
-//! - `l2 <engine>`: competing open-loop work through capacity, overload, and
-//!   recovery, through `mise run bench:l2:<engine>`.
 //! - `report <record.json>`: regenerates a sweep's table from its saved
 //!   sweep record, a case's full report from its case record, or an earlier
 //!   experiment record's report.
@@ -19,24 +17,21 @@
 //!   page at `target/benchmarks/results.html`, through
 //!   `mise run bench:results`.
 //!
-//! Every experiment shares one runner (`wyrd_capacity::experiment`): a sealed
+//! Every case shares one runner (`wyrd_capacity::experiment`): a sealed
 //! declaration, quiet-host checks, warmup and three windows, judgment, a
 //! record, and exit 0 (VALID) or 2 (INVALID); a missed performance target is
 //! reported and never changes the exit. An L1 case runs on the case clock
 //! with its phase allowances and keeps its case record under
-//! `target/benchmarks/l1/<category>/<sweep>/`; an L2 experiment appends a
-//! schema-3 record under `benchmarks/history/<engine>/<experiment>/` (a
-//! `--steps`, `--profile`, or `--allow-dirty` run's under
-//! `target/benchmarks/`). `--profile [cpu|heap|both]` adds optional CPU
-//! captures and heap profiles of both the server and this driver (bare
-//! `--profile` is `both`), and `--allow-dirty` records a dirty source. L2
-//! `--smoke` runs the same plan at smoke scale under
-//! `target/benchmarks/smoke/`; the L1 smoke is the harness test lane's.
+//! `target/benchmarks/l1/<category>/<sweep>/`. `--profile [cpu|heap|both]`
+//! adds optional CPU captures and heap profiles of both the server and this
+//! driver (bare `--profile` is `both`), and `--allow-dirty` records a dirty
+//! source. Schema-3 experiment records of earlier L1 and L2 runs under
+//! `benchmarks/history/<engine>/<experiment>/` stay readable by `report`,
+//! `compare` and `results`; nothing here runs L2.
 
 mod cases;
 mod clickbench;
 mod clickbench_compare;
-mod client_queue;
 mod flags;
 mod gateway;
 mod levels;
@@ -49,7 +44,7 @@ mod verification;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use wyrd_capacity::experiment::{DRIVER_CORES, Engine, Level};
+use wyrd_capacity::experiment::{DRIVER_CORES, Engine};
 
 use crate::levels::{Context, Plan};
 
@@ -63,7 +58,7 @@ static GLOBAL: wyrd_benchmark::heap::SampledSystem = wyrd_benchmark::heap::Sampl
 /// Where `results` writes the results page, under the repository root.
 const RESULTS: &str = "target/benchmarks/results.html";
 
-/// Dispatches the level command the arguments name.
+/// Dispatches the command the arguments name.
 ///
 /// The driver's runtime has one worker per core of its declared
 /// [`DRIVER_CORES`] budget rather than one per host CPU, so the budget every
@@ -94,7 +89,6 @@ fn main() -> ExitCode {
 /// before any server starts.
 async fn dispatch(arguments: &[String], root: &Path) -> u8 {
     let command = arguments.get(1).map(String::as_str);
-    let engine = arguments.get(2).and_then(|name| engine(name));
     let rest = |skip: usize| -> Vec<String> {
         arguments
             .iter()
@@ -106,26 +100,23 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
     let category = arguments
         .get(2)
         .and_then(|name| cases::Category::parse(name));
-    match (command, engine) {
-        (Some("l1"), _) if category.is_some() => match category {
+    match command {
+        Some("l1") if category.is_some() => match category {
             Some(category) => Box::pin(sweep::command(category, &rest(3), root)).await,
             None => 2,
         },
-        (Some("case"), _) => Box::pin(sweep::case(arguments, root)).await,
-        (Some("l2"), Some(engine)) => Box::pin(level(Level::Two, engine, &rest(3), root)).await,
-        (Some("report"), _) if arguments.len() == 3 => {
-            match levels::report(Path::new(&arguments[2])) {
-                Ok(report) => {
-                    println!("{report}");
-                    0
-                }
-                Err(message) => {
-                    eprintln!("capacity report: {message}");
-                    2
-                }
+        Some("case") => Box::pin(sweep::case(arguments, root)).await,
+        Some("report") if arguments.len() == 3 => match levels::report(Path::new(&arguments[2])) {
+            Ok(report) => {
+                println!("{report}");
+                0
             }
-        }
-        (Some("report"), _) if arguments.len() > 3 => {
+            Err(message) => {
+                eprintln!("capacity report: {message}");
+                2
+            }
+        },
+        Some("report") if arguments.len() > 3 => {
             let paths: Vec<&Path> = arguments[2..].iter().map(Path::new).collect();
             match verification::shared::report(&paths) {
                 Ok(report) => {
@@ -138,8 +129,8 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
-        (Some("compare"), _) => clickbench_compare::run_compare_cli(&arguments[2..]),
-        (Some("profile"), _) if (3..=4).contains(&arguments.len()) => {
+        Some("compare") => clickbench_compare::run_compare_cli(&arguments[2..]),
+        Some("profile") if (3..=4).contains(&arguments.len()) => {
             let threads = arguments.get(3).map_or("", String::as_str);
             match levels::cpu_report(Path::new(&arguments[2]), threads) {
                 Ok(report) => {
@@ -152,7 +143,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
-        (Some("clickbench"), _) => {
+        Some("clickbench") => {
             if let Err(error) = start_benchmark() {
                 eprintln!("capacity clickbench: {error}");
                 return 2;
@@ -171,7 +162,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
-        (Some("results"), _) if arguments.len() == 2 => {
+        Some("results") if arguments.len() == 2 => {
             let out = root.join(RESULTS);
             match levels::results(root, &out) {
                 Ok(records) => {
@@ -186,46 +177,9 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
         }
         _ => {
             eprintln!(
-                "capacity: expected `l1 <verification|gateway|bifrost>`, `l2 <bifrost|verification|gateway>`, `report <record.json>`, `compare <before.json> <after.json>`, `compare --candidate <result.json> --control <control.json> --reference <ref.json> --stage <1|2|3>`, `profile <cpu-capture.json.gz> [thread-name]`, or `results`, got {:?}",
+                "capacity: expected `l1 <verification|gateway|bifrost-writes|bifrost-reads>`, `report <record.json>`, `compare <before.json> <after.json>`, `compare --candidate <result.json> --control <control.json> --reference <ref.json> --stage <1|2|3>`, `profile <cpu-capture.json.gz> [thread-name]`, or `results`, got {:?}",
                 &arguments[1.min(arguments.len())..]
             );
-            2
-        }
-    }
-}
-
-/// The engine `name` selects.
-fn engine(name: &str) -> Option<Engine> {
-    levels::ENGINES
-        .into_iter()
-        .find(|engine| engine.name() == name)
-}
-
-/// Plans `engine` at `level` from `arguments` and runs it, as its smoke
-/// under `--smoke`.
-async fn level(level: Level, engine: Engine, arguments: &[String], root: &Path) -> u8 {
-    if let Err(error) = start_benchmark() {
-        eprintln!("capacity l{} {}: {error}", u8::from(level), engine.name());
-        return 2;
-    }
-    let context = Context {
-        level,
-        arguments,
-        root,
-    };
-    let planned = plan(engine, &context).and_then(|mut plan| {
-        levels::select(&mut plan.declaration, arguments)?;
-        Ok((plan, levels::profile(arguments)?))
-    });
-    match planned {
-        Ok((mut plan, profile)) => {
-            if context.smoke() {
-                levels::smoke(&mut plan.declaration);
-            }
-            Box::pin(levels::execute(plan, root, profile)).await
-        }
-        Err(message) => {
-            eprintln!("capacity l{} {}: {message}", u8::from(level), engine.name());
             2
         }
     }
@@ -234,7 +188,7 @@ async fn level(level: Level, engine: Engine, arguments: &[String], root: &Path) 
 /// Makes this driver process a benchmark recorder before it creates any
 /// client, as `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` makes its child server one,
 /// so its own client, attempt, and fixture observations are kept; only
-/// an L1 case process and `l2` start it, never `report` or `results`.
+/// an L1 case process and `clickbench` start it, never `report` or `results`.
 ///
 /// # Errors
 ///
@@ -244,7 +198,12 @@ fn start_benchmark() -> Result<(), String> {
         .map_err(|error| format!("cannot start the benchmark recorder: {error}"))
 }
 
-/// The engine's plan at the context's level.
+/// The engine's plan of the context's case.
+///
+/// # Errors
+///
+/// Returns the host or server read failure, or the engine's refusal of an
+/// argument.
 fn plan(engine: Engine, context: &Context<'_>) -> Result<Plan, String> {
     let base = levels::base(engine, context)?;
     match engine {
@@ -267,9 +226,9 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
     use wyrd_capacity::experiment::{
-        Allowances, Arrivals, Declaration, Derive, Engine, ExperimentError, HostRecord, Level,
-        Mode, Op, Options, Outcome, Over, Phase, Reading, Record, Repetition, Rule, Source, Status,
-        Step, StepKind, Timing, Verdict, Workload, run,
+        Allowances, Arrivals, Declaration, Derive, Engine, ExperimentError, HostRecord, Level, Op,
+        Options, Outcome, Phase, Reading, Record, Repetition, Rule, Source, Status, Step, StepKind,
+        Timing, Verdict, Workload, run,
     };
     use wyrd_capacity::profile::ProfileMode;
     use wyrd_capacity::release_server::{HostLoad, PEAK_SAMPLE_INTERVAL_MS};
@@ -285,7 +244,7 @@ mod tests {
     /// The host the test declarations measure on.
     pub(crate) const HOST: &str = "AMD Ryzen 9 9950X 16-Core Processor, 32 CPU / 91 GiB, linux";
 
-    /// Another host, whose records never calibrate an L2 rate on [`HOST`].
+    /// Another host.
     const OTHER_HOST: &str = "Apple M4 Max, 16 CPU / 64 GiB, macos";
 
     /// Adjusts a repetition the scripted workload returns.
@@ -304,7 +263,7 @@ mod tests {
             .collect()
     }
 
-    /// `engine`'s real declaration at `level` from `rest` on the host
+    /// `engine`'s real L1 declaration from `rest` on the host
     /// `fingerprint`, over a clean source and a release build, reading
     /// `root`.
     ///
@@ -313,14 +272,12 @@ mod tests {
     /// Panics when the engine refuses the arguments.
     pub(crate) fn declare(
         engine: Engine,
-        level: Level,
         rest: &[&str],
         fingerprint: &str,
         root: &Path,
     ) -> Declaration {
         let arguments = line(rest);
         let context = Context {
-            level,
             arguments: &arguments,
             root,
         };
@@ -347,13 +304,12 @@ mod tests {
         );
         let mut declaration = match engine {
             Engine::Bifrost => query::declare(
-                (level == Level::One).then(|| query::experiment(&arguments).expect("experiment")),
+                query::experiment(&arguments).expect("experiment"),
                 &arguments,
                 base,
-                root,
             ),
-            Engine::Verification => verification::declare(level, &arguments, base),
-            Engine::Gateway => gateway::declare(level, &arguments, base, root),
+            Engine::Verification => verification::declare(&arguments, base),
+            Engine::Gateway => gateway::declare(&arguments, base),
         }
         .expect("engine declares");
         levels::select(&mut declaration, &arguments).expect("steps select");
@@ -362,8 +318,7 @@ mod tests {
 
     /// A repetition of `step` that meets every declared absolute limit, at
     /// its inclusive boundary where it has one: every raw metric reads 1
-    /// over 2,000 samples, half a server core is used, and open-loop
-    /// arrivals are all on time.
+    /// over 2,000 samples, and half a server core is used.
     fn passing(declaration: &Declaration, step: &Step, window: Duration) -> Repetition {
         let seconds = window.as_secs_f64();
         let mut repetition = Repetition {
@@ -373,14 +328,6 @@ mod tests {
             peak_memory_bytes: Some(1 << 30),
             memory_interval_ms: PEAK_SAMPLE_INTERVAL_MS,
             driver_cpu_seconds: Some(seconds / 10.0),
-            arrivals: (declaration.level == Level::Two).then_some(Arrivals {
-                scheduled: 10_000,
-                sent: 10_000,
-                completed: 10_000,
-                missed: 0,
-                capped: None,
-                lateness_p99_us: Some(100.0),
-            }),
             ..Repetition::default()
         };
         for metric in declaration
@@ -496,21 +443,6 @@ mod tests {
             .and_then(|judgment| judgment.outcome)
     }
 
-    /// The outcome and run verdict a failing reading of criterion `id` of
-    /// `declaration` gives: a median target is missed and the run stays
-    /// VALID; an every-repetition criterion invalidates it.
-    fn failing(declaration: &Declaration, id: &str) -> (Option<Outcome>, Verdict) {
-        let criterion = declaration
-            .criteria
-            .iter()
-            .find(|criterion| criterion.id == id)
-            .expect("declared criterion");
-        match criterion.rule.over {
-            Over::Median | Over::Each => (Some(Outcome::Missed), Verdict::Valid),
-            Over::Every => (Some(Outcome::Invalid), Verdict::Invalid),
-        }
-    }
-
     /// The steps criterion `id` of `declaration` applies to.
     fn applies(declaration: &Declaration, id: &str) -> Vec<String> {
         declaration
@@ -611,7 +543,7 @@ mod tests {
         let case = category.case(selector).expect("registered");
         let arguments = crate::cases::Case::plan_arguments(&[case], &[]);
         let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
-        let mut declaration = declare(category.engine(), Level::One, &rest, HOST, &repository());
+        let mut declaration = declare(category.engine(), &rest, HOST, &repository());
         sweep::narrow(
             &mut declaration,
             &[case.id],
@@ -793,7 +725,7 @@ mod tests {
     /// tier, invalid and unstarted rows with their reasons and no
     /// performance cells, and derived readings only for selected inputs.
     /// Each case record still renders its full report, and neither the
-    /// schema-3 comparison nor the L2 calibration reads it.
+    /// schema-3 comparison reads it.
     ///
     /// # Panics
     ///
@@ -1028,19 +960,8 @@ mod tests {
             "a case record is never a schema-3 record"
         );
 
-        let writes = declare(
-            Engine::Bifrost,
-            Level::One,
-            &["writes-parquet"],
-            HOST,
-            &repository(),
-        );
+        let writes = declare(Engine::Bifrost, &["writes-parquet"], HOST, &repository());
         let (mut legacy, _) = execute(writes, bifrost_script(4.9)).await;
-        let base = declare(Engine::Bifrost, Level::Two, &[], HOST, root.path());
-        assert!(
-            query::calibrate(std::slice::from_ref(&legacy), &base).is_ok(),
-            "a historical record calibrates"
-        );
         assert!(legacy.compare(&legacy).is_ok());
         let old = root.path().join("legacy.json");
         std::fs::write(&old, serde_json::to_vec(&legacy).expect("json")).expect("saved");
@@ -1051,10 +972,6 @@ mod tests {
         );
         let earlier = legacy.clone();
         legacy.lifecycle.clone_from(&engine.lifecycle);
-        assert!(
-            query::calibrate(std::slice::from_ref(&legacy), &base).is_err(),
-            "a case-protocol record never calibrates"
-        );
         assert!(earlier.compare(&legacy).is_err());
     }
 
@@ -1390,8 +1307,7 @@ mod tests {
                 let narrowed = || {
                     let arguments = crate::cases::Case::plan_arguments(&[case], &[]);
                     let rest: Vec<&str> = arguments[1..].iter().map(String::as_str).collect();
-                    let mut declaration =
-                        declare(category.engine(), Level::One, &rest, HOST, &root);
+                    let mut declaration = declare(category.engine(), &rest, HOST, &root);
                     sweep::narrow(
                         &mut declaration,
                         &[case.id],
@@ -1438,7 +1354,7 @@ mod tests {
                 assert_eq!(declaration, narrowed(), "{}", case.selector());
             }
         }
-        let mut undeclared = declare(Engine::Gateway, Level::One, &[], HOST, &root);
+        let mut undeclared = declare(Engine::Gateway, &[], HOST, &root);
         assert!(sweep::narrow(&mut undeclared, &["point-c1"], Allowances::L1, false).is_err());
     }
 
@@ -1453,7 +1369,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn level_one_declares_complete_engine_coverage() {
         let root = repository();
-        let timing = Level::One.timing();
+        let timing = Level::timing();
         assert_eq!(
             (
                 timing.warmup_seconds,
@@ -1468,7 +1384,7 @@ mod tests {
             let rest: Vec<&str> = std::iter::once(experiment.name())
                 .chain(rest.iter().copied())
                 .collect();
-            declare(Engine::Bifrost, Level::One, &rest, host, &root)
+            declare(Engine::Bifrost, &rest, host, &root)
         };
         assert_eq!(
             query::Experiment::ALL
@@ -1866,7 +1782,7 @@ mod tests {
         let mut unknown = parquet.clone();
         assert!(levels::select(&mut unknown, &line(&["--steps", "point-c2"])).is_err());
 
-        let verification = declare(Engine::Verification, Level::One, &[], HOST, &root);
+        let verification = declare(Engine::Verification, &[], HOST, &root);
         assert!(
             verification.refusals().is_empty(),
             "{:?}",
@@ -1905,7 +1821,7 @@ mod tests {
             assert!(verification.metric(metric).is_some(), "{metric}");
         }
 
-        let gateway = declare(Engine::Gateway, Level::One, &[], HOST, &root);
+        let gateway = declare(Engine::Gateway, &[], HOST, &root);
         assert!(gateway.refusals().is_empty(), "{:?}", gateway.refusals());
         assert_eq!(gateway.timing, timing);
         let clients: Vec<u64> = gateway::CLIENTS
@@ -1962,13 +1878,7 @@ mod tests {
     async fn engine_cases_preserve_latency_cpu_and_core_throughput() {
         let root = repository();
         let bifrost = |experiment: query::Experiment| {
-            declare(
-                Engine::Bifrost,
-                Level::One,
-                &[experiment.name()],
-                HOST,
-                &root,
-            )
+            declare(Engine::Bifrost, &[experiment.name()], HOST, &root)
         };
         let cases = [
             (
@@ -2058,7 +1968,7 @@ mod tests {
                 vec!["queries", "errors", "server_failures", "wrong_results"],
             ),
             (
-                declare(Engine::Verification, Level::One, &[], HOST, &root),
+                declare(Engine::Verification, &[], HOST, &root),
                 "direct-verify-c64",
                 "verifications",
                 vec![
@@ -2076,7 +1986,7 @@ mod tests {
                 ],
             ),
             (
-                declare(Engine::Gateway, Level::One, &[], HOST, &root),
+                declare(Engine::Gateway, &[], HOST, &root),
                 "buffered-64kib-capture-payload.c64",
                 "requests",
                 vec![
@@ -2219,388 +2129,103 @@ mod tests {
         }
     }
 
-    /// V11: L2 refuses an uncalibrated Bifrost run, calibrates from the
-    /// newest compatible L1 record by the harmonic mix and never from a
-    /// smoke record even moved into history, declares a fixed rate for its
-    /// own smoke, runs every
-    /// repetition through the whole stateful sequence, and judges
-    /// concurrent SLO, backlog, drain, recovery, loss, and shedding at
-    /// their boundaries even where isolated work passed.
+    /// The retired L2 commands and flags are refused as usage errors before
+    /// anything starts: the former L2 runner installed the benchmark recorder
+    /// first, so an uninstalled recorder shows no run was attempted.
     ///
     /// # Panics
     ///
-    /// Panics when calibration or a phase judgment is wrong.
-    #[tokio::test(start_paused = true)]
-    async fn level_two_preserves_concurrent_work_and_recovery() {
-        let timing = Level::Two.timing();
-        assert_eq!(
-            (
-                timing.warmup_seconds,
-                timing.repetition_seconds,
-                timing.repetitions,
-                timing.budget_seconds,
-                timing.minimum_seconds
-            ),
-            (120, 360, 3, 1_800, 1_200)
-        );
-        let empty = tempfile::tempdir().expect("root");
-
-        let uncalibrated = declare(Engine::Bifrost, Level::Two, &[], HOST, empty.path());
-        let refusals: Vec<String> = uncalibrated
-            .refusals()
-            .into_iter()
-            .map(|reason| reason.code)
-            .collect();
-        assert!(
-            refusals.contains(&"calibration.missing".to_owned()),
-            "{refusals:?}"
-        );
-        let (record, calls) = execute(uncalibrated, Box::new(|_, _, _| {})).await;
-        assert_eq!(record.verdict, Verdict::Invalid);
-        assert!(calls.is_empty(), "a refused declaration admits no work");
-
-        let writes = declare(
-            Engine::Bifrost,
-            Level::One,
-            &["writes-parquet"],
-            HOST,
-            &repository(),
-        );
-        let (l1, _) = execute(writes.clone(), bifrost_script(4.9)).await;
-        let (elsewhere, _) = execute(
-            declare(
-                Engine::Bifrost,
-                Level::One,
-                &["writes-parquet"],
-                OTHER_HOST,
-                &repository(),
-            ),
-            bifrost_script(4.9),
-        )
-        .await;
-        let base = declare(Engine::Bifrost, Level::Two, &[], HOST, empty.path());
-        assert!(
-            query::calibrate(std::slice::from_ref(&elsewhere), &base).is_err(),
-            "another host never calibrates"
-        );
-        let calibration =
-            query::calibrate(&[elsewhere, l1.clone()], &base).expect("compatible record");
-        assert_eq!(
-            calibration.rows_per_cpu_s,
-            [300_000.0, 150_000.0, 600_000.0],
-            "spans, logs, native peaks"
-        );
-        let mixed = 1.0 / (0.5 / 300_000.0 + 0.3 / 150_000.0 + 0.2 / 600_000.0);
-        assert!((calibration.mixed_capacity() - mixed).abs() < 1e-6);
-
-        let mut smoked = l1.clone();
-        smoked.mode = Mode::Smoke;
-        let relocated = tempfile::tempdir().expect("relocated");
-        let smoke_path = smoked.publish(relocated.path()).expect("publish smoke");
-        let history = relocated
-            .path()
-            .join("benchmarks/history/bifrost/writes-parquet");
-        std::fs::create_dir_all(&history).expect("history");
-        std::fs::rename(&smoke_path, history.join("moved.json")).expect("relocate");
-        let relocated_l2 = declare(Engine::Bifrost, Level::Two, &[], HOST, relocated.path());
-        assert!(
-            relocated_l2
-                .refusals()
-                .iter()
-                .any(|reason| reason.code == "calibration.missing"),
-            "a smoke record moved into history never calibrates"
-        );
-        let smoke_l2 = declare(
-            Engine::Bifrost,
-            Level::Two,
-            &["--smoke"],
-            HOST,
-            empty.path(),
-        );
-        assert!(smoke_l2.refusals().is_empty(), "{:?}", smoke_l2.refusals());
-        assert!(smoke_l2.controls["calibration"].get("smoke").is_some());
-        assert!(smoke_l2.variables["ingest_rows_per_s"].as_f64() > Some(0.0));
-
-        let old = tempfile::tempdir().expect("old layout");
-        let moved = old.path().join("benchmarks/bifrost/writes-parquet");
-        std::fs::create_dir_all(&moved).expect("old history");
-        std::fs::write(
-            moved.join("old.json"),
-            serde_json::to_vec(&l1).expect("record json"),
-        )
-        .expect("old record");
-        assert!(
-            declare(Engine::Bifrost, Level::Two, &[], HOST, old.path())
-                .refusals()
-                .iter()
-                .any(|reason| reason.code == "calibration.missing"),
-            "calibration never falls back to benchmarks/<engine>/<experiment>/"
-        );
-
+    /// Panics when a retired command line is accepted or starts work.
+    #[tokio::test]
+    async fn retired_level_two_command_lines_start_nothing() {
         let root = tempfile::tempdir().expect("root");
-        let published = l1.publish(root.path()).expect("publish L1");
-        assert!(
-            published.starts_with(
-                root.path()
-                    .join("benchmarks/history/bifrost/writes-parquet")
-            )
-        );
-        let bifrost = declare(
-            Engine::Bifrost,
-            Level::Two,
-            &["--server-cores", "4"],
-            HOST,
-            root.path(),
-        );
-        assert!(bifrost.refusals().is_empty(), "{:?}", bifrost.refusals());
-        let rate = bifrost.variables["ingest_rows_per_s"]
-            .as_f64()
-            .expect("rate");
-        assert!((rate - 0.7 * mixed * 4.0).abs() < 1e-6);
-        assert_eq!(bifrost.steps.len(), 1, "one stateful step");
-        assert_eq!(
-            bifrost.steps[0].params.get("query_clients"),
-            Some(&json!(32))
-        );
-        assert_eq!(
-            bifrost.controls["workload"]["dashboard_split"],
-            json!({ "small": 0.6, "million": 0.4 })
-        );
-
-        let (record, calls) = execute(bifrost.clone(), Box::new(|_, _, _| {})).await;
-        assert_eq!(record.verdict, Verdict::Valid, "{}", record.render());
-        assert_eq!(
-            calls.iter().map(|(_, phase)| *phase).collect::<Vec<_>>(),
-            [
-                Phase::Warmup,
-                Phase::Repetition(0),
-                Phase::Repetition(1),
-                Phase::Repetition(2)
-            ]
-        );
-        assert!(record.elapsed_seconds >= 1_200.0);
-        for repetition in &record.steps[0].repetitions {
-            for phase in [
-                "capacity.point_p99_ms",
-                "overload.queued",
-                "recovery.point_p99_ms",
-            ] {
-                assert!(repetition.metrics.contains_key(phase), "{phase}");
-            }
+        for retired in [
+            &["l2"][..],
+            &["l2", "bifrost"],
+            &["l2", "verification"],
+            &["l2", "gateway"],
+            &["l2", "bifrost", "--smoke"],
+            &["l2", "verification", "--smoke", "--allow-dirty"],
+            &["l2", "gateway", "--steps", "contention"],
+            &["l1", "gateway", "--rate", "250"],
+            &["l1", "gateway", "--max-completion-ms", "200"],
+            &["l1", "verification", "--direct-rate", "100"],
+            &["l1", "verification", "--submit-rate", "100"],
+            &["l1", "verification", "--overload-factor", "2"],
+            &["l1", "bifrost-reads", "--server-cores", "8"],
+            &["l1", "bifrost-writes", "--server-cores", "8"],
+        ] {
+            assert_eq!(
+                dispatch(&line(retired), root.path()).await,
+                2,
+                "{retired:?}"
+            );
+            assert!(!wyrd_benchmark::enabled(), "{retired:?} started a run");
         }
-        let from_repetition = |n: u8, metric: &'static str, value: f64| -> Script {
-            Box::new(move |_, phase, repetition| {
-                if matches!(phase, Phase::Repetition(index) if index >= n) {
-                    repetition.set(metric, Reading::exact(value).with_samples(2_000));
-                }
-            })
-        };
-        let step = query::COMPETING;
-        let concurrent = execute(
-            bifrost.clone(),
-            Box::new(|_, phase, repetition: &mut Repetition| {
-                if phase != Phase::Warmup {
-                    repetition.set(
-                        "capacity.point_p99_ms",
-                        Reading::exact(6.0).with_samples(2_000),
-                    );
-                }
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("root").count(),
+            0,
+            "nothing was written"
+        );
+    }
+
+    /// A saved L2 record keeps its own meaning though nothing runs L2: it
+    /// enters history, and `report`, `compare` and `results` read it as
+    /// level 2 with its minimum duration and open-loop arrivals. It never
+    /// compares with an L1 record of the same name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a reader refuses the record, relabels it, or compares it
+    /// across levels.
+    #[tokio::test(start_paused = true)]
+    async fn saved_level_two_records_stay_readable() {
+        let root = tempfile::tempdir().expect("root");
+        let declaration = declare(Engine::Gateway, &[], HOST, &repository());
+        let (one, _) = execute(
+            declaration,
+            Box::new(|_, _, repetition| {
+                repetition.arrivals = Some(Arrivals {
+                    scheduled: 10_500,
+                    sent: 10_500,
+                    completed: 10_500,
+                    missed: 0,
+                    capped: Some(0),
+                    lateness_p99_us: Some(100.0),
+                });
             }),
-        )
-        .await
-        .0;
-        let (parquet, _) = execute(
-            declare(
-                Engine::Bifrost,
-                Level::One,
-                &["parquet"],
-                HOST,
-                &repository(),
-            ),
-            bifrost_script(4.9),
         )
         .await;
-        assert_eq!(
-            judged(&parquet, "point-c64", "point-p99-slo"),
-            Some(Outcome::Met)
-        );
-        assert_eq!(
-            (
-                judged(&concurrent, step, "capacity.point-p99-slo"),
-                concurrent.verdict
-            ),
-            (Some(Outcome::Missed), Verdict::Valid),
-            "isolated success cannot excuse a concurrent miss"
-        );
-        for target in [
-            "capacity.backlog-bounded",
-            "queue.headroom.bytes-bounded",
-            "queue.ack-delay.bytes-bounded",
-        ] {
-            assert_eq!(
-                failing(&bifrost, target),
-                (Some(Outcome::Missed), Verdict::Valid),
-                "{target} is a target"
-            );
-        }
-        for (metric, criterion, value) in [
-            (
-                "capacity.backlog_growth_s",
-                "capacity.backlog-bounded",
-                1.01,
-            ),
-            ("overload.queue_drain_s", "overload.queue-drained", 60.5),
-            ("drain_s", "drained", 60.5),
-            ("queue.headroom.refusals", "queue.headroom.no-refusals", 1.0),
-            (
-                "queue.ack-delay.row_mismatch",
-                "queue.ack-delay.exactly-once",
-                1.0,
-            ),
-        ] {
-            let failed = execute(bifrost.clone(), from_repetition(1, metric, value))
-                .await
-                .0;
-            assert_eq!(
-                (judged(&failed, step, criterion), failed.verdict),
-                failing(&bifrost, criterion),
-                "{criterion}"
-            );
-        }
-        let missed = execute(
-            bifrost.clone(),
-            Box::new(|_, phase, repetition: &mut Repetition| {
-                if phase == Phase::Repetition(2)
-                    && let Some(arrivals) = &mut repetition.arrivals
-                {
-                    arrivals.missed = 1;
-                }
-            }),
-        )
-        .await
-        .0;
-        assert_eq!(missed.verdict, Verdict::Invalid, "driver misses invalidate");
+        let mut two = one.clone();
+        two.level = Level::Two;
+        two.validity.minimum_seconds = 1_200;
+        two.command.args = vec!["l2".to_owned(), "gateway".to_owned()];
+        assert!(two.historical(), "a clean full L2 record is history");
+        let path = two.publish(root.path()).expect("publish");
+        assert!(path.starts_with(root.path().join("benchmarks/history/gateway")));
+        assert_eq!(Record::read(&path).expect("reads"), two);
 
-        let verification = declare(Engine::Verification, Level::Two, &[], HOST, empty.path());
+        let report = levels::report(&path).expect("report");
+        assert!(report.contains("L2"), "{report}");
+        assert!(report.contains("10500 scheduled"), "{report}");
+        let compared = levels::compare(&path, &path).expect("compares");
+        assert!(compared.starts_with("# compare gateway L2 "), "{compared}");
+        let earlier = one.publish(root.path()).expect("publish");
         assert!(
-            verification.refusals().is_empty(),
-            "{:?}",
-            verification.refusals()
+            levels::compare(&earlier, &path).is_err(),
+            "an L1 and an L2 record never compare"
         );
-        let schedule = verification::Schedule::of(&verification.steps[0], Duration::from_secs(360))
-            .expect("schedule");
-        let stages = schedule.stages();
-        assert_eq!(
-            stages.map(|stage| (stage.start.as_secs(), stage.length.as_secs())),
-            [(0, 150), (150, 60), (210, 150)]
-        );
-        assert!(
-            (stages[1].direct_rate - schedule.direct_rate * schedule.overload_factor).abs() < 1e-9
-        );
-        assert_eq!(
-            schedule.backlog_seconds(schedule.offered()).value,
-            Some(1.0)
-        );
-        let (record, calls) = execute(verification.clone(), Box::new(|_, _, _| {})).await;
-        assert_eq!(record.verdict, Verdict::Valid, "{}", record.render());
-        assert_eq!(calls.len(), 4);
-        let step = verification::COMPETING;
-        for (metric, criterion, value) in [
-            (
-                "recovery.direct_overhead_p99_ms",
-                "recovery-overhead-p99",
-                verification::OVERHEAD_LIMIT_MS,
-            ),
-            ("capacity.backlog_growth_seconds", "capacity-backlog", 1.01),
-            ("drain_seconds", "drain", 60.5),
-            ("recovery.seconds", "recovery-time", 30.5),
-            ("overload.errors", "overload-no-errors", 1.0),
-            ("capacity.wrong", "capacity-correct-verdicts", 1.0),
-        ] {
-            let failed = execute(verification.clone(), from_repetition(0, metric, value))
-                .await
-                .0;
-            assert_eq!(
-                (judged(&failed, step, criterion), failed.verdict),
-                failing(&verification, criterion),
-                "{criterion}"
-            );
+        for command in ["report", "compare"] {
+            let path = path.to_str().expect("path");
+            let paths = [path, path];
+            let named = if command == "report" { 1 } else { 2 };
+            let arguments = [&[command][..], &paths[..named]].concat();
+            assert_eq!(dispatch(&line(&arguments), root.path()).await, 0);
         }
-
-        let gateway = declare(Engine::Gateway, Level::Two, &[], HOST, empty.path());
-        assert!(gateway.refusals().is_empty(), "{:?}", gateway.refusals());
-        assert_eq!(
-            gateway.controls["limits"]["slo_p99_ms"],
-            json!({ "completion": 200.0, "first_token": 350.0, "stream": 1100.0 })
-        );
-        let overridden = declare(
-            Engine::Gateway,
-            Level::Two,
-            &["--max-completion-ms", "150"],
-            HOST,
-            empty.path(),
-        );
-        assert!(matches!(
-            overridden.criteria.iter().find(|criterion| criterion.metric == "capacity.completion_p99_ms").map(|criterion| &criterion.rule),
-            Some(Rule { limit, .. }) if (*limit - 150.0).abs() < f64::EPSILON
-        ));
-        let phases = gateway::capacity::Phases::of(Duration::from_secs(360));
-        assert_eq!(phases.overload_end(), Duration::from_secs(300));
-        assert_eq!(phases.judged(), Duration::from_secs(330));
-        assert_eq!(
-            phases.phase(Duration::from_secs(239)),
-            gateway::capacity::Period::Capacity
-        );
-        assert_eq!(
-            phases.phase(Duration::from_secs(329)),
-            gateway::capacity::Period::Overload
-        );
-        assert_eq!(
-            phases.phase(Duration::from_secs(330)),
-            gateway::capacity::Period::Recovery
-        );
-        let (record, _) = execute(gateway.clone(), Box::new(|_, _, _| {})).await;
-        assert_eq!(record.verdict, Verdict::Valid, "{}", record.render());
-        let step = gateway::CONTENTION;
-        for (metric, criterion) in [
-            ("capture.lost", "capture-lost"),
-            (
-                "capture.shed_outside_overload",
-                "capture-shed-outside-overload",
-            ),
-            ("overload.unexpected", "overload-refusals"),
-            ("undrained", "drained"),
-        ] {
-            let failed = execute(gateway.clone(), from_repetition(2, metric, 1.0))
-                .await
-                .0;
-            assert_eq!(
-                (judged(&failed, step, criterion), failed.verdict),
-                failing(&gateway, criterion),
-                "{criterion}"
-            );
-        }
-        let shed = execute(gateway.clone(), from_repetition(2, "overload.shed", 5.0))
-            .await
-            .0;
-        assert_eq!(
-            shed.verdict,
-            Verdict::Valid,
-            "accounted shedding is allowed during overload"
-        );
-        let completion = execute(
-            gateway.clone(),
-            from_repetition(0, "recovery.completion_p99_ms", 200.5),
-        )
-        .await
-        .0;
-        assert_eq!(
-            (
-                judged(&completion, step, "recovery-completion"),
-                completion.verdict
-            ),
-            (Some(Outcome::Missed), Verdict::Valid)
-        );
+        let page = root.path().join("results.html");
+        assert_eq!(levels::results(root.path(), &page), Ok(2));
+        let html = std::fs::read_to_string(&page).expect("page");
+        assert!(html.contains(r#""level":2"#) && !html.contains(r#""problem":""#));
     }
 
     /// V12: profile and shared flags parse, usage errors are refused;
@@ -2637,13 +2262,13 @@ mod tests {
             );
         }
         let mut records = Vec::new();
-        for engine in levels::ENGINES {
+        for engine in [Engine::Bifrost, Engine::Verification, Engine::Gateway] {
             let rest: &[&str] = if engine == Engine::Bifrost {
                 &["writes-parquet"]
             } else {
                 &[]
             };
-            let declaration = declare(engine, Level::One, rest, OTHER_HOST, &repository());
+            let declaration = declare(engine, rest, OTHER_HOST, &repository());
             let script: Script = if engine == Engine::Verification {
                 Box::new(|_, _, repetition| repetition.set("errors", Reading::exact(1.0)))
             } else {
@@ -2720,8 +2345,6 @@ mod tests {
         for usage in [
             &["l3"][..],
             &["l1", "--clients", "4"],
-            &["l2"],
-            &["l2", "nosuch"],
             &["l1", "bifrost-writes", "nosuch"],
             &["l1", "bifrost-writes", "--clients", "4"],
             &[
@@ -2979,7 +2602,7 @@ mod tests {
         super::start_benchmark().expect("no other recorder was installed");
     }
 
-    /// Every engine's L1 and L2 consumer reads its judged timings, scan
+    /// Every engine's consumer reads its judged timings, scan
     /// facts, diagnostic histograms, counters, gauges, and backlog from one
     /// pair of benchmark snapshots with only the benchmark recorder
     /// installed: no Prometheus recorder can install beside it, and no
@@ -3019,8 +2642,8 @@ mod tests {
         metrics::counter!("oracle_query_files_scanned_total").increment(3);
         metrics::gauge!("bifrost_scribe_active_memtable_bytes").set(5.0);
         metrics::gauge!("bifrost_oracle_local_slot_units", "kind" => "limit").set(8.0);
-        // Verification: direct timings and phases, submission and queue-wait
-        // histograms, Scribe acknowledgements, backlog gauges, and losses.
+        // Verification: direct timings and phases, the queue-wait histogram,
+        // backlog gauges, and losses.
         wyrd_benchmark::record_timing_parts(
             &span,
             "verification.direct",
@@ -3029,10 +2652,7 @@ mod tests {
             Some(ms(1)),
             &[("verification.direct.engine", ms(2))],
         );
-        metrics::histogram!(verify::SUBMIT, "outcome" => "staged").record(0.001);
         metrics::histogram!(verify::QUEUE_WAIT, "origin" => "manual").record(0.002);
-        metrics::histogram!(verify::SCRIBE_ACK).record(0.003);
-        wyrd_benchmark::record_timing(&span, verify::SCRIBE_WRITE, "success", ms(3), None);
         metrics::gauge!("wyrd_verification_queue_depth").set(3.0);
         metrics::gauge!("wyrd_verification_queue_depth").decrement(1.0);
         metrics::gauge!("outbox_pending", "outbox" => "scribe").set(1.0);
@@ -3077,16 +2697,8 @@ mod tests {
         );
         assert!(verify::observed_components(&population));
         assert_eq!(verify::components(&population, 1).len(), 2);
-        for histogram in [
-            population.histogram(verify::SUBMIT, &[verify::STAGED]),
-            population.histogram(verify::QUEUE_WAIT, &[verify::SUBMITTED]),
-        ] {
-            assert_eq!(verify::mean_ms(histogram).samples, Some(1));
-        }
-        assert_eq!(
-            verify::mean_ms(verify::acknowledgements(&population)).samples,
-            Some(2)
-        );
+        let queued = population.histogram(verify::QUEUE_WAIT, &[verify::SUBMITTED]);
+        assert_eq!(verify::mean_ms(queued).samples, Some(1));
         assert_eq!(verify::backlog(&last), 3.0, "two queued and one pending");
         assert_eq!(verify::lost_writes(&first, &last).value, Some(1.0));
 
@@ -3259,29 +2871,14 @@ mod tests {
     /// Every L1 repetition phase ([`Phase::label`]).
     const L1: &[&str] = &["warmup", "repetition-1", "repetition-2", "repetition-3"];
 
-    /// Every L2 admission phase.
-    const L2: &[&str] = &["capacity", "overload", "recovery"];
-
     /// The case label of each Bifrost read.
     const READS: &[&str] = &[
         "point-lookup",
         "small-aggregate",
-        "million-aggregate",
-        "table-aggregate",
         "full-scan",
         "trace-lookup",
         "shredded-filter",
         "long-tail-filter",
-    ];
-
-    /// The case label of each competing L2 read, its probe included.
-    const COMPETING_READS: &[&str] = &[
-        "point-lookup",
-        "small-aggregate",
-        "million-aggregate",
-        "table-aggregate",
-        "full-scan",
-        "probe",
     ];
 
     /// One benchmark server process's reachable series: each labelled group
@@ -3289,10 +2886,8 @@ mod tests {
     /// unlabelled setup, fixture, and background work; and the cases whose
     /// queries record scan facts.
     struct Lifetime {
-        /// The engine, level, and experiment it serves.
+        /// The engine and experiment it serves.
         name: &'static str,
-        /// The phases its driver labels requests with.
-        phases: &'static [&'static str],
         /// Each group of cases and the boundaries they reach.
         labelled: Vec<(&'static [&'static str], Vec<Reach>)>,
         /// Boundaries unlabelled work reaches.
@@ -3331,7 +2926,7 @@ mod tests {
             for (cases, reaches) in &self.labelled {
                 let keys = keys(reaches);
                 for case in *cases {
-                    for phase in self.phases {
+                    for phase in L1 {
                         series.extend(
                             keys.iter()
                                 .map(|(boundary, outcome)| (*boundary, *outcome, *case, *phase)),
@@ -3372,7 +2967,7 @@ mod tests {
             for (cases, parts) in &self.parts {
                 let keys = keys(parts);
                 for case in *cases {
-                    for phase in self.phases {
+                    for phase in L1 {
                         series.extend(
                             keys.iter().map(|(boundary, component)| {
                                 (*boundary, *component, *case, *phase)
@@ -3400,7 +2995,7 @@ mod tests {
                 })
                 .collect();
             for case in self.scanned {
-                for phase in self.phases {
+                for phase in L1 {
                     scans.extend(SCANNED.iter().map(|outcome| (*outcome, *case, *phase)));
                 }
             }
@@ -3408,9 +3003,8 @@ mod tests {
         }
     }
 
-    /// Every declared engine and level's server process: each Bifrost L1
-    /// experiment starts its own server, as do Bifrost L2, each
-    /// Verification level, and each Gateway level.
+    /// Every declared experiment's server and driver process: each Bifrost
+    /// experiment starts its own server, as do Verification and Gateway.
     fn lifetimes() -> Vec<Lifetime> {
         let bifrost: Vec<Reach> = vec![QUERY, GATE, SCRIBE, TRACES, LOGS];
         let writes = || {
@@ -3420,20 +3014,16 @@ mod tests {
                 (&["otlp-logs"][..], vec![LOGS, SCRIBE]),
             ]
         };
-        let mut competing = writes();
-        competing.push((COMPETING_READS, vec![QUERY]));
-        let lifetime = |name, phases, labelled, unlabelled, scanned| Lifetime {
+        let lifetime = |name, labelled, unlabelled, scanned| Lifetime {
             name,
-            phases,
             labelled,
             unlabelled,
             scanned,
             parts: Vec::new(),
             unlabelled_parts: Vec::new(),
         };
-        let driver = |name, phases, labelled, unlabelled, parts| Lifetime {
+        let driver = |name, labelled, unlabelled, parts| Lifetime {
             name,
-            phases,
             labelled,
             unlabelled,
             scanned: &[],
@@ -3441,11 +3031,6 @@ mod tests {
             unlabelled_parts: vec![SDK_PARTS, FIXTURE_PARTS],
         };
         let reads = |cases: &'static [&'static str]| vec![(cases, vec![SDK])];
-        let mut writes_reads: Vec<(&'static [&'static str], Vec<Reach>)> = vec![(
-            &["native-write", "otlp-spans", "otlp-spans-1k", "otlp-logs"][..],
-            vec![SDK],
-        )];
-        writes_reads.push((COMPETING_READS, vec![SDK]));
         let verifications: &'static [&'static str] = &["direct-verify", "direct-verify-model"];
         let gateway_cases: &'static [&'static str] = &[
             "buffered-1kib-capture-metadata",
@@ -3453,10 +3038,9 @@ mod tests {
             "buffered-64kib-capture-payload",
         ];
         let streamed: &'static [&'static str] = &["streamed-1kib-capture-metadata"];
-        let gateway_driver = |name, phases, buffered: &'static [&'static str]| {
+        let gateway_driver = |name, buffered: &'static [&'static str]| {
             driver(
                 name,
-                phases,
                 vec![
                     (buffered, vec![GATEWAY_CALL, FIXTURE]),
                     (streamed, vec![GATEWAY_CALL, HEAD, FIXTURE]),
@@ -3471,7 +3055,6 @@ mod tests {
         let drivers = vec![
             driver(
                 "l1 bifrost writes-parquet driver",
-                L1,
                 reads(&["native-write", "otlp-spans", "otlp-spans-1k", "otlp-logs"]),
                 vec![SDK],
                 vec![(
@@ -3481,78 +3064,40 @@ mod tests {
             ),
             driver(
                 "l1 bifrost hot or parquet driver",
-                L1,
                 reads(READS),
                 vec![SDK],
                 vec![(READS, vec![SDK_PARTS])],
             ),
             driver(
-                "l2 bifrost driver",
-                L2,
-                writes_reads.clone(),
-                vec![SDK],
-                writes_reads
-                    .iter()
-                    .map(|(cases, _)| (*cases, vec![SDK_PARTS]))
-                    .collect(),
-            ),
-            driver(
                 "l1 verification driver",
-                L1,
                 vec![(verifications, vec![VERIFY, SDK, FIXTURE])],
                 vec![SDK, FIXTURE],
                 vec![(verifications, vec![VERIFY_PARTS, FIXTURE_PARTS])],
             ),
-            driver(
-                "l2 verification driver",
-                L2,
-                vec![(verifications, vec![VERIFY, SDK, FIXTURE])],
-                vec![SDK, FIXTURE],
-                vec![(verifications, vec![VERIFY_PARTS, FIXTURE_PARTS])],
-            ),
-            gateway_driver("l1 gateway driver", L1, gateway_cases),
-            gateway_driver("l2 gateway driver", L2, &["buffered-1kib-capture-metadata"]),
+            gateway_driver("l1 gateway driver", gateway_cases),
         ];
         let mut lifetimes = vec![
-            lifetime(
-                "l1 bifrost writes-parquet",
-                L1,
-                writes(),
-                bifrost.clone(),
-                &[],
-            ),
+            lifetime("l1 bifrost writes-parquet", writes(), bifrost.clone(), &[]),
             lifetime(
                 "l1 bifrost hot",
-                L1,
                 vec![(READS, vec![QUERY])],
                 bifrost.clone(),
                 READS,
             ),
             lifetime(
                 "l1 bifrost parquet",
-                L1,
                 vec![(READS, vec![QUERY])],
-                bifrost.clone(),
+                bifrost,
                 READS,
             ),
-            lifetime("l2 bifrost", L2, competing, bifrost, COMPETING_READS),
             lifetime(
                 "l1 verification",
-                L1,
-                vec![(verifications, vec![DIRECT])],
-                vec![DIRECT, QUERY, SCRIBE],
-                &[],
-            ),
-            lifetime(
-                "l2 verification",
-                L2,
                 vec![(verifications, vec![DIRECT])],
                 vec![DIRECT, QUERY, SCRIBE],
                 &[],
             ),
             lifetime(
                 "l1 gateway",
-                L1,
                 vec![
                     (
                         &[
@@ -3567,22 +3112,12 @@ mod tests {
                 vec![BUFFERED, STREAMED, QUERY, SCRIBE],
                 &[],
             ),
-            lifetime(
-                "l2 gateway",
-                L2,
-                vec![
-                    (&["buffered-1kib-capture-metadata"][..], vec![BUFFERED]),
-                    (&["streamed-1kib-capture-metadata"][..], vec![STREAMED]),
-                ],
-                vec![BUFFERED, STREAMED, QUERY, SCRIBE],
-                &[],
-            ),
         ];
         lifetimes.extend(drivers);
         lifetimes
     }
 
-    /// Every declared engine and level's server and driver process fits the
+    /// Every declared experiment's server and driver process fits the
     /// timing, scan, and component series bounds: each lifetime's reachable
     /// cases, phases, outcomes, parts, and root components, setup and
     /// background work included, are at most the bound, and the largest are

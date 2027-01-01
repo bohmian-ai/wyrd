@@ -1,7 +1,7 @@
 //! The Verification engine's experiments (REQ-015, AC-009), run through
-//! `mise run benchmark:l1:verification` and `mise run bench:l2:verification`.
+//! `mise run benchmark:l1:verification`.
 //!
-//! Both read as the production journey they measure. One release
+//! Each reads as the production journey it measures. One release
 //! `wyrd-server` starts through the local-development guide (`migrate`,
 //! serve, `setup`). One tenant registers an assertion Verifier, a Model, and
 //! one Service per application, and each application loads its pulled Service
@@ -10,7 +10,7 @@
 //! production makes it. Evidence comes from client timings, the benchmark snapshot, and
 //! the OS's readings of the server process.
 //!
-//! - **L1, `direct-verify`:** direct `verify` of the canonical Verifier (one
+//! - **`direct-verify`:** direct `verify` of the canonical Verifier (one
 //!   Assert and two Agent checks, each Agent running one `code.run` between
 //!   two model exchanges with a local provider) through the Rust, Python and
 //!   TypeScript SDKs: closed loop at 1 and 64 clients, and paced at
@@ -26,15 +26,10 @@
 //!   Verifier whose one Agent check calls a local Gateway deployment backed
 //!   by a local provider; they share the correctness criteria and are never
 //!   judged by the overhead objective.
-//! - **L1, `engine-verify`:** the engine alone in its own process, with no
+//! - **`engine-verify`:** the engine alone in its own process, with no
 //!   server ([`engine`]).
-//! - **L1, [`MIXED`]:** direct and queued single-Assert calls on one server,
+//! - **[`MIXED`]:** direct and queued single-Assert calls on one server,
 //!   the queued ones at a rate a saved solo run fixed ([`reference`]).
-//! - **L2, `competing`:** one stateful step whose every repetition runs open
-//!   loop capacity → overload → recovery ([`Schedule`]) with direct `verify`
-//!   and background `submit` together; every verification stages its result
-//!   through Scribe into Bifrost, so evidence writes and the queued backlog
-//!   progress in the same window.
 
 mod driver;
 pub(crate) mod engine;
@@ -47,12 +42,11 @@ use driver::Language;
 pub(crate) mod workload;
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use wyrd_capacity::capacity::Population;
 use wyrd_capacity::experiment::{
-    Criterion, Declaration, Derive, Direction, Engine, Level, Metric, Op, Reading, Role, Step,
+    Criterion, Declaration, Derive, Direction, Engine, Metric, Op, Role, Step,
 };
 
 use crate::levels::{Context, Plan};
@@ -152,136 +146,7 @@ pub const OVERHEAD_TAILS: [(&str, u64); 4] = [
     ("overhead_over_10ms", 10_000_000),
 ];
 
-/// The L2 stateful step.
-pub const COMPETING: &str = "competing";
-
-/// Applications the L2 open-loop arrivals rotate through.
-pub const APPLICATIONS: u64 = 64;
-
-/// Declared default direct `verify` arrivals per second at capacity.
-pub const DIRECT_RATE: f64 = 400.0;
-
-/// Declared default background `submit` arrivals per second at capacity.
-pub const SUBMIT_RATE: f64 = 100.0;
-
-/// Declared default overload multiple of both capacity rates.
-pub const OVERLOAD_FACTOR: f64 = 4.0;
-
-/// Most backlog growth, in seconds of offered capacity work, a capacity or
-/// recovery phase may add.
-pub const BACKLOG_LIMIT_SECONDS: f64 = 1.0;
-
-/// Longest drain after load stops, seconds.
-pub const DRAIN_LIMIT_SECONDS: f64 = 60.0;
-
-/// Longest time after overload ends before the SLOs hold again, seconds;
-/// recovery's overhead p99 is read only after it.
-pub const RECOVERY_LIMIT: Duration = Duration::from_secs(30);
-
-/// The refusal a deliberate overload may answer with; anywhere else it is an
-/// unexpected error.
-pub const ADMISSION_REFUSAL: &str = "WYRD_VERIFICATION_429_STAGING_FULL";
-
-/// The L2 rate flags, each a positive number recorded in the controls.
-const RATE_FLAGS: [&str; 3] = ["--direct-rate", "--submit-rate", "--overload-factor"];
-
-/// The phases of one L2 repetition, in order.
-pub const STAGES: [&str; 3] = ["capacity", "overload", "recovery"];
-
-/// One phase of an L2 repetition: when it starts, how long it runs, and the
-/// arrival rates it offers.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Stage {
-    /// The phase's name, one of [`STAGES`].
-    pub name: &'static str,
-    /// Offset from the repetition's start.
-    pub start: Duration,
-    /// Length.
-    pub length: Duration,
-    /// Direct `verify` arrivals per second.
-    pub direct_rate: f64,
-    /// Background `submit` arrivals per second.
-    pub submit_rate: f64,
-}
-
-/// The capacity → overload → recovery sequence one L2 repetition (or its
-/// warmup) runs over its window: capacity 5/12, overload 2/12 at
-/// `overload_factor` times both rates, recovery 5/12. The phases tile the
-/// window, so a warmup of any length runs the whole sequence.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Schedule {
-    /// The repetition's window.
-    pub window: Duration,
-    /// Direct arrivals per second at capacity.
-    pub direct_rate: f64,
-    /// Background arrivals per second at capacity.
-    pub submit_rate: f64,
-    /// Overload multiple of both rates.
-    pub overload_factor: f64,
-}
-
-impl Schedule {
-    /// The schedule a declared L2 step runs over `window`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when the step lacks a positive declared rate.
-    pub fn of(step: &Step, window: Duration) -> std::result::Result<Self, String> {
-        let rate = |name: &str| {
-            step.params
-                .get(name)
-                .and_then(Value::as_f64)
-                .filter(|rate| rate.is_finite() && *rate > 0.0)
-                .ok_or_else(|| format!("step `{}` declares no positive `{name}`", step.id))
-        };
-        Ok(Self {
-            window,
-            direct_rate: rate("direct_rate")?,
-            submit_rate: rate("submit_rate")?,
-            overload_factor: rate("overload_factor")?,
-        })
-    }
-
-    /// The three phases, tiling the window in [`STAGES`] order.
-    #[must_use]
-    pub fn stages(&self) -> [Stage; 3] {
-        let twelfth = self.window / 12;
-        let capacity = twelfth * 5;
-        let overload = twelfth * 2;
-        let stage = |index: usize, start: Duration, length: Duration, factor: f64| Stage {
-            name: STAGES[index],
-            start,
-            length,
-            direct_rate: self.direct_rate * factor,
-            submit_rate: self.submit_rate * factor,
-        };
-        [
-            stage(0, Duration::ZERO, capacity, 1.0),
-            stage(1, capacity, overload, self.overload_factor),
-            stage(
-                2,
-                capacity + overload,
-                self.window.saturating_sub(capacity + overload),
-                1.0,
-            ),
-        ]
-    }
-
-    /// Arrivals per second offered at capacity, the unit backlog is counted
-    /// in.
-    #[must_use]
-    pub fn offered(&self) -> f64 {
-        self.direct_rate + self.submit_rate
-    }
-
-    /// Backlog `items` as seconds of offered capacity work.
-    #[must_use]
-    pub fn backlog_seconds(&self, items: f64) -> Reading {
-        Reading::exact(items / self.offered())
-    }
-}
-
-/// Plans the Verification experiment at the context's level: refuses unknown
+/// Plans the Verification experiment: refuses unknown
 /// flags, declares it, and prepares the workload, which starts the server
 /// only once the run admits it and, under `--profile`, the drivers of the
 /// languages its selected steps use. A [`MIXED`] run submits at the rate the
@@ -293,7 +158,7 @@ impl Schedule {
 /// Returns a message for an unknown flag, an invalid rate, a malformed
 /// `--profile`, or a mixed run without a matching queue reference.
 pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Plan, String> {
-    if context.level == Level::One && engine::selected(context.arguments)? {
+    if engine::selected(context.arguments)? {
         return engine::plan(context, base);
     }
     let (declaration, bench) = hosted(context, base)?;
@@ -314,13 +179,9 @@ fn hosted(
     base: Declaration,
 ) -> std::result::Result<(Declaration, run::Bench), String> {
     let mixed = named(context.arguments, MIXED)?;
-    let valued: &[&str] = match context.level {
-        Level::One if mixed => &[REFERENCE_FLAG],
-        Level::One => &[],
-        Level::Two => &RATE_FLAGS,
-    };
+    let valued: &[&str] = if mixed { &[REFERENCE_FLAG] } else { &[] };
     context.known(valued, &[])?;
-    let mut declaration = declare(context.level, context.arguments, base)?;
+    let mut declaration = declare(context.arguments, base)?;
     if mixed {
         let path = crate::flags::value(context.arguments, REFERENCE_FLAG)?.ok_or_else(|| {
             format!(
@@ -344,7 +205,6 @@ fn hosted(
         single: checked("assert"),
     };
     let bench = run::Bench::new(
-        context.level,
         logs,
         bound,
         crate::levels::profile(context.arguments)?,
@@ -398,37 +258,36 @@ fn languages(
     Ok(languages)
 }
 
-/// The Verification declaration at `level` over `base`, reading the L2 rate
-/// flags from `arguments` (program name first): the engine's own when they
-/// name engine steps ([`engine::selected`]). Pure: it starts nothing.
+/// The Verification declaration over `base` of the steps `arguments`
+/// (program name first) name: the engine's own when they name engine steps
+/// ([`engine::selected`]). It starts nothing and reads only the server's
+/// verification limits from the environment.
 ///
 /// # Errors
 ///
-/// Returns a message for an L2 rate flag that is not a positive number, or
-/// for engine and hosted steps named together.
+/// Returns a message for an unusable `--steps`, engine and hosted steps
+/// named together, or a limit variable that is not a whole number.
 pub fn declare(
-    level: Level,
     arguments: &[String],
     base: Declaration,
 ) -> std::result::Result<Declaration, String> {
-    if level == Level::One && engine::selected(arguments)? {
+    if engine::selected(arguments)? {
         return Ok(engine::declare(base));
     }
-    let mut declaration = match level {
-        Level::One => direct(
-            base,
-            models(arguments)?,
-            &sweeps(arguments)?,
-            asserts(arguments)?,
-            queues(arguments)?,
-            named(arguments, MIXED)?,
-        ),
-        Level::Two => competing(base, arguments)?,
-    };
-    let fixture = match level {
-        Level::One => format!("one tenant: canonical Verifier `{}` of one Assert and two Agent checks over one 2 KiB `context` slot, all three eligible at once; each Agent, routed through local Gateway deployment `{}` with `code.run` granted by tenant Role `bench_code`, makes one model exchange that asks for one `code.run` of a fixed program reading `/inputs/context.json`, then a second whose cited Verdict carries that output as data, so a verification is four governed provider exchanges and two `code.run` operations; the loopback provider answers each conversation from its own messages and keeps a bounded per-arrival ledger the driver reconciles; a Model and one Service per application with its own Card-bound family runtime key; every odd arrival answers the Assert wrong, so both verdicts stay in every window; L2 keeps the Assert-only Verifier", workload::CANONICAL_VERIFIER, workload::JUDGE_DEPLOYMENT),
-        Level::Two => "one tenant: an assertion Verifier of four `equals` checks over one 2 KiB `context` slot, a Model, and one Service per application with its own Card-bound family runtime key; every odd arrival answers check `d` wrong, so both verdicts stay in every window".to_owned(),
-    };
+    let mut declaration = direct(
+        base,
+        models(arguments)?,
+        &sweeps(arguments)?,
+        asserts(arguments)?,
+        queues(arguments)?,
+        named(arguments, MIXED)?,
+    );
+    // Saved records compare by this control, so its text stays as written.
+    let fixture = format!(
+        "one tenant: canonical Verifier `{}` of one Assert and two Agent checks over one 2 KiB `context` slot, all three eligible at once; each Agent, routed through local Gateway deployment `{}` with `code.run` granted by tenant Role `bench_code`, makes one model exchange that asks for one `code.run` of a fixed program reading `/inputs/context.json`, then a second whose cited Verdict carries that output as data, so a verification is four governed provider exchanges and two `code.run` operations; the loopback provider answers each conversation from its own messages and keeps a bounded per-arrival ledger the driver reconciles; a Model and one Service per application with its own Card-bound family runtime key; every odd arrival answers the Assert wrong, so both verdicts stay in every window; L2 keeps the Assert-only Verifier",
+        workload::CANONICAL_VERIFIER,
+        workload::JUDGE_DEPLOYMENT
+    );
     declaration
         .controls
         .insert("fixture".to_owned(), json!(fixture));
@@ -453,7 +312,7 @@ pub fn declare(
     Ok(declaration)
 }
 
-/// The metrics both levels read for direct `verify` and its work.
+/// The metrics every step reads for direct `verify` and its work.
 fn work_metrics() -> Vec<Metric> {
     vec![
         Metric::cores(),
@@ -1113,212 +972,15 @@ fn direct(
     base
 }
 
-/// The L2 declaration: one [`COMPETING`] step at the declared rates, with
-/// every phase's metrics flattened as `<phase>.<metric>`.
-///
-/// # Errors
-///
-/// Returns a message for a rate flag that is not a positive number.
-fn competing(
-    mut base: Declaration,
-    arguments: &[String],
-) -> std::result::Result<Declaration, String> {
-    let rate = |flag: &str, default: f64| -> std::result::Result<f64, String> {
-        crate::flags::value(arguments, flag)?.map_or(Ok(default), |value| {
-            value
-                .parse::<f64>()
-                .ok()
-                .filter(|rate| rate.is_finite() && *rate > 0.0)
-                .ok_or_else(|| format!("{flag} takes a positive number, got `{value}`"))
-        })
-    };
-    let direct_rate = rate("--direct-rate", DIRECT_RATE)?;
-    let submit_rate = rate("--submit-rate", SUBMIT_RATE)?;
-    let overload_factor = rate("--overload-factor", OVERLOAD_FACTOR)?;
-    let rates = json!({
-        "direct_rate": direct_rate,
-        "submit_rate": submit_rate,
-        "overload_factor": overload_factor,
-        "applications": APPLICATIONS,
-    });
-    let step = vec![COMPETING.to_owned()];
-    base.experiment = String::from(COMPETING);
-    base.question = String::from(
-        "Under open-loop direct `verify` and background `submit` together, with their evidence written through Scribe into Bifrost, does Verification keep direct overhead p99 under 0.5 ms at capacity, bound backlog growth to one second of offered work, drain within 60 s after load stops, and meet its SLOs again within 30 s of a deliberate overload, with no unexpected refusal or wrong verdict?",
-    );
-    base.variables.insert("rates".to_owned(), rates.clone());
-    base.controls.insert("rates".to_owned(), rates.clone());
-    base.controls.insert(
-        "workload".to_owned(),
-        json!(format!(
-            "open-loop public-client `observe().verify` and `observe().submit` rotating across {APPLICATIONS} applications; each repetition and its warmup run capacity (5/12 of the window) → overload (2/12, both rates × overload_factor) → recovery (5/12) from a drained queue; every result is staged through Scribe into Bifrost; `{ADMISSION_REFUSAL}` is the declared overload admission refusal"
-        )),
-    );
-    base.steps = vec![Step::measured(COMPETING, rates)];
-    base.metrics = work_metrics();
-    base.metrics.extend(latency_metrics(
-        "executions that ended in the capacity phase",
-        "diagnostic only: public-client `verify` call until its judged result; never judged",
-    ));
-    base.metrics.extend([
-        Metric::raw(
-            "verifications_after_window",
-            "verifications",
-            "calls in flight at the window end, acknowledged after it and outside every work-per-CPU metric",
-        ),
-        Metric::raw(
-            "drain_seconds",
-            "s",
-            "load stopping until the verification queue and the Scribe and Verifier submission outboxes are empty",
-        ),
-        Metric::raw(
-            "evidence_acks",
-            "acks",
-            "Scribe acknowledgements of staged evidence in the window (bifrost_scribe_ack_seconds count)",
-        ),
-        Metric::raw(
-            "evidence_ack_mean_ms",
-            "ms",
-            "diagnostic only: exact mean of bifrost_scribe_ack_seconds over the window",
-        ),
-        Metric::raw(
-            "capacity.backlog_growth_seconds",
-            "s",
-            "queued backlog growth over the capacity phase, in seconds of offered capacity work",
-        ),
-        Metric::raw(
-            "recovery.backlog_growth_seconds",
-            "s",
-            "queued backlog at the end of recovery less at the repetition's start, in seconds of offered capacity work",
-        ),
-        Metric::raw(
-            "overload.admission_refusals",
-            "calls",
-            "declared admission refusals during the deliberate overload",
-        ),
-        Metric::raw(
-            "recovery.seconds",
-            "s",
-            "overload ending until backlog is within one second of offered work of capacity's and the exact direct overhead p99 of the executions that ended in the second before a read is under 0.5 ms",
-        ),
-    ]);
-    for stage in STAGES {
-        let overhead = if stage == "recovery" {
-            "from 30 s after overload ends to the window's end"
-        } else {
-            "over the phase"
-        };
-        base.metrics.extend([
-            Metric::raw(
-                &format!("{stage}.direct_overhead_p99_ms"),
-                "ms",
-                &format!(
-                    "server: per direct execution that ended {overhead}, `verification.direct` elapsed less the union of its own Verifier blocks; nearest-rank bucket bounds of the server's timing histograms"
-                ),
-            ),
-            Metric::raw(
-                &format!("{stage}.direct_p99_ms"),
-                "ms",
-                "diagnostic only: public-client direct `verify` roundtrip p99 over the phase; never judged",
-            ),
-            Metric::raw(
-                &format!("{stage}.submit_mean_ms"),
-                "ms",
-                "diagnostic only: exact mean of server `submit` arrival until staged over the phase",
-            ),
-            Metric::raw(
-                &format!("{stage}.queue_wait_mean_ms"),
-                "ms",
-                "diagnostic only: exact mean of a queued run's wait from claimable until claimed over the phase",
-            ),
-            Metric::raw(
-                &format!("{stage}.backlog_seconds"),
-                "s",
-                "queued backlog at the phase's end, in seconds of offered capacity work",
-            ),
-            Metric::raw(
-                &format!("{stage}.errors"),
-                "calls",
-                "refusals over the phase outside the declared overload admission refusal",
-            ),
-            Metric::raw(
-                &format!("{stage}.wrong"),
-                "verifications",
-                "direct results over the phase whose verdict was not the expected one",
-            ),
-        ]);
-    }
-    base.criteria = vec![
-        Criterion::limit(
-            "capacity-overhead-p99",
-            "capacity.direct_overhead_p99_ms",
-            &step,
-            Op::Lt,
-            OVERHEAD_LIMIT_MS,
-        )
-        .percentile(99),
-        Criterion::limit(
-            "recovery-overhead-p99",
-            "recovery.direct_overhead_p99_ms",
-            &step,
-            Op::Lt,
-            OVERHEAD_LIMIT_MS,
-        )
-        .percentile(99),
-        Criterion::limit(
-            "capacity-backlog",
-            "capacity.backlog_growth_seconds",
-            &step,
-            Op::Le,
-            BACKLOG_LIMIT_SECONDS,
-        ),
-        Criterion::limit(
-            "recovery-backlog",
-            "recovery.backlog_growth_seconds",
-            &step,
-            Op::Le,
-            BACKLOG_LIMIT_SECONDS,
-        ),
-        Criterion::limit("drain", "drain_seconds", &step, Op::Le, DRAIN_LIMIT_SECONDS),
-        Criterion::limit(
-            "recovery-time",
-            "recovery.seconds",
-            &step,
-            Op::Le,
-            RECOVERY_LIMIT.as_secs_f64(),
-        ),
-    ];
-    for stage in STAGES {
-        base.criteria.extend([
-            Criterion::every(
-                &format!("{stage}-no-errors"),
-                &format!("{stage}.errors"),
-                &step,
-                Op::Le,
-                0.0,
-            ),
-            Criterion::every(
-                &format!("{stage}-correct-verdicts"),
-                &format!("{stage}.wrong"),
-                &step,
-                Op::Le,
-                0.0,
-            ),
-        ]);
-    }
-    Ok(base)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::Duration;
 
     use wyrd_capacity::experiment::{
         Declaration, Engine, HostRecord, Invocation, Level, Mode, Rule, Source, Validity,
     };
 
-    use super::{COMPETING, OVERHEAD_LIMIT_MS, STAGES, Schedule, declare};
+    use super::{OVERHEAD_LIMIT_MS, declare};
 
     /// The default L1 populations: Rust, Python, and TypeScript at 1 and
     /// 64 clients.
@@ -1334,14 +996,14 @@ mod tests {
         "direct-verify-typescript-r3000",
     ];
 
-    /// A clean base declaration at `level` with no release binary.
-    pub(super) fn base(level: Level) -> Declaration {
+    /// A clean base declaration with no release binary.
+    pub(super) fn base() -> Declaration {
         Declaration {
             engine: Engine::Verification,
             experiment: String::new(),
-            level,
+            level: Level::One,
             question: String::new(),
-            timing: level.timing(),
+            timing: Level::timing(),
             validity: Validity::default(),
             variables: BTreeMap::new(),
             controls: BTreeMap::new(),
@@ -1362,7 +1024,6 @@ mod tests {
                 storage: "file://".to_owned(),
                 fingerprint: "test".to_owned(),
             },
-            refusals: Vec::new(),
             mode: Mode::Full,
         }
     }
@@ -1384,8 +1045,7 @@ mod tests {
     /// Panics when the declaration drifts from the approved L1 matrix.
     #[test]
     fn level_one_declares_direct_sweep_and_strict_objective() {
-        let declaration =
-            declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares without flags");
+        let declaration = declare(&line(&[]), base()).expect("L1 declares without flags");
         let steps: Vec<&str> = declaration
             .steps
             .iter()
@@ -1562,8 +1222,7 @@ mod tests {
     #[test]
     fn sweep_steps_are_rust_only_and_declared_when_named() {
         let selected = line(&["--steps", "direct-verify-c16,direct-verify-c4"]);
-        let declaration =
-            declare(Level::One, &selected, base(Level::One)).expect("L1 declares sweep steps");
+        let declaration = declare(&selected, base()).expect("L1 declares sweep steps");
         let ids: Vec<&str> = declaration
             .steps
             .iter()
@@ -1597,7 +1256,7 @@ mod tests {
     /// step, or leaves the workload's identity unchanged.
     #[test]
     fn assert_rates_are_selectable_for_every_sdk() {
-        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        let routine = declare(&line(&[]), base()).expect("L1 declares");
         assert_eq!(
             routine.controls["workload_version"],
             super::CANONICAL_VERSION
@@ -1610,8 +1269,8 @@ mod tests {
             for rate in [2_000, 3_000, 4_000] {
                 let id = format!("{prefix}-r{rate}");
                 assert!(routine.steps.iter().all(|step| step.id != id));
-                let declaration = declare(Level::One, &line(&["--steps", &id]), base(Level::One))
-                    .expect("a named rate is declared");
+                let declaration =
+                    declare(&line(&["--steps", &id]), base()).expect("a named rate is declared");
                 let step = declaration.steps.last().expect("it is declared last");
                 assert_eq!(step.id, id);
                 assert_eq!(declaration.steps.len(), STEPS.len() + 1);
@@ -1670,7 +1329,7 @@ mod tests {
     /// or workload, or escapes its ledger.
     #[test]
     fn queued_steps_are_selectable_and_reconcile_their_agents() {
-        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        let routine = declare(&line(&[]), base()).expect("L1 declares");
         for (id, check, depth) in [
             ("queued-verify-assert-d32", "assert", 32),
             ("queued-verify-assert-d64", "assert", 64),
@@ -1678,8 +1337,8 @@ mod tests {
             ("queued-verify-d64", "canonical", 64),
         ] {
             assert!(routine.steps.iter().all(|step| step.id != id));
-            let declaration = declare(Level::One, &line(&["--steps", id]), base(Level::One))
-                .expect("a named depth is declared");
+            let declaration =
+                declare(&line(&["--steps", id]), base()).expect("a named depth is declared");
             assert_eq!(declaration.steps.len(), STEPS.len() + 1);
             let step = declaration.steps.last().expect("it is declared last");
             assert_eq!(step.id, id);
@@ -1726,11 +1385,10 @@ mod tests {
     /// leaks into the routine run.
     #[test]
     fn the_mixed_step_judges_both_streams() {
-        let routine = declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares");
+        let routine = declare(&line(&[]), base()).expect("L1 declares");
         assert!(routine.steps.iter().all(|step| step.id != super::MIXED));
         let arguments = line(&["--steps", super::MIXED]);
-        let mut declaration =
-            declare(Level::One, &arguments, base(Level::One)).expect("the mixed step is declared");
+        let mut declaration = declare(&arguments, base()).expect("the mixed step is declared");
         assert_eq!(declaration.refusals(), Vec::new());
         let judged: Vec<(&str, bool)> = declaration
             .criteria
@@ -1798,8 +1456,7 @@ mod tests {
             ("direct-verify-c1, direct-verify-python-c1", &[Rust, Python]),
         ] {
             let arguments = line(&["--steps", steps]);
-            let declaration =
-                declare(Level::One, &arguments, base(Level::One)).expect("the steps declare");
+            let declaration = declare(&arguments, base()).expect("the steps declare");
             let used = super::languages(&declaration, &arguments).expect("declared languages");
             assert_eq!(used.into_iter().collect::<Vec<_>>(), expected, "{steps}");
         }
@@ -1818,11 +1475,9 @@ mod tests {
     /// the overhead objective.
     #[test]
     fn model_steps_declare_the_existing_sdk_flow_and_local_fixture() {
-        let default =
-            declare(Level::One, &line(&[]), base(Level::One)).expect("L1 declares by default");
+        let default = declare(&line(&[]), base()).expect("L1 declares by default");
         let selected = line(&["--steps", "direct-verify-c1,direct-verify-model-c64"]);
-        let mut model =
-            declare(Level::One, &selected, base(Level::One)).expect("L1 declares model steps");
+        let mut model = declare(&selected, base()).expect("L1 declares model steps");
         let ids = |declaration: &Declaration| -> Vec<String> {
             declaration
                 .steps
@@ -1890,98 +1545,7 @@ mod tests {
             )
         );
         let unknown = line(&["--steps", "direct-verify-model-c2"]);
-        let mut refused = declare(Level::One, &unknown, base(Level::One)).expect("declares");
+        let mut refused = declare(&unknown, base()).expect("declares");
         assert!(crate::levels::select(&mut refused, &unknown).is_err());
-    }
-
-    /// L2 declares one stateful step with every phase's metrics, judges
-    /// overhead in capacity and recovery only, bounds backlog, drain, and
-    /// recovery, keeps correctness in every phase and repetition, records
-    /// rate overrides before execution, and refuses a malformed rate.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the declaration drifts from the approved L2 contract.
-    #[test]
-    fn level_two_declares_phases_and_records_rate_overrides() {
-        let declaration = declare(
-            Level::Two,
-            &line(&["--direct-rate", "250", "--overload-factor", "3"]),
-            base(Level::Two),
-        )
-        .expect("L2 declares with valid rates");
-        assert_eq!(declaration.steps.len(), 1);
-        assert_eq!(declaration.steps[0].id, COMPETING);
-        assert_eq!(declaration.controls["rates"]["direct_rate"], 250.0);
-        assert_eq!(declaration.controls["rates"]["submit_rate"], 100.0);
-        assert_eq!(declaration.controls["rates"]["overload_factor"], 3.0);
-        let ids: Vec<&str> = declaration.criteria.iter().map(|c| c.id.as_str()).collect();
-        for id in [
-            "capacity-overhead-p99",
-            "recovery-overhead-p99",
-            "capacity-backlog",
-            "recovery-backlog",
-            "drain",
-            "recovery-time",
-        ] {
-            assert!(ids.contains(&id), "{id} is declared");
-        }
-        assert!(!ids.iter().any(|id| id.starts_with("overload-overhead")));
-        for stage in STAGES {
-            for suffix in [
-                "errors",
-                "wrong",
-                "direct_overhead_p99_ms",
-                "backlog_seconds",
-            ] {
-                assert!(declaration.metric(&format!("{stage}.{suffix}")).is_some());
-            }
-            assert!(ids.contains(&format!("{stage}-no-errors").as_str()));
-        }
-        assert_eq!(declaration.refusals(), Vec::new());
-        for bad in [
-            &["--submit-rate", "0"][..],
-            &["--direct-rate", "fast"],
-            &["--overload-factor", "NaN"],
-        ] {
-            assert!(
-                declare(Level::Two, &line(bad), base(Level::Two)).is_err(),
-                "{bad:?}"
-            );
-        }
-    }
-
-    /// The schedule's phases tile any window in order, overload scales both
-    /// rates, and backlog counts in seconds of offered capacity work.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the phase arithmetic drifts.
-    #[test]
-    fn schedule_tiles_the_window_and_counts_backlog_in_offered_seconds() {
-        let declaration =
-            declare(Level::Two, &line(&[]), base(Level::Two)).expect("L2 declares by default");
-        for seconds in [120, 360] {
-            let schedule = Schedule::of(&declaration.steps[0], Duration::from_secs(seconds))
-                .expect("the step declares its rates");
-            let stages = schedule.stages();
-            assert_eq!(stages.map(|stage| stage.name), STAGES);
-            assert_eq!(stages[0].start, Duration::ZERO);
-            for pair in stages.windows(2) {
-                assert_eq!(pair[0].start + pair[0].length, pair[1].start);
-            }
-            assert_eq!(
-                stages[2].start + stages[2].length,
-                Duration::from_secs(seconds)
-            );
-            assert!(stages[2].length >= super::RECOVERY_LIMIT);
-            assert!((stages[1].direct_rate - 1_600.0).abs() < f64::EPSILON);
-            assert!((stages[1].submit_rate - 400.0).abs() < f64::EPSILON);
-            assert!((stages[2].direct_rate - 400.0).abs() < f64::EPSILON);
-            assert_eq!(schedule.backlog_seconds(500.0).value, Some(1.0));
-        }
-        let mut step = declaration.steps[0].clone();
-        step.params.remove("submit_rate");
-        assert!(Schedule::of(&step, Duration::from_secs(360)).is_err());
     }
 }

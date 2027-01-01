@@ -23,9 +23,6 @@ pub const INGEST_TABLE: &str = "bifrost.datasets.events_ingest";
 /// Rows in the standard fixture.
 pub const STANDARD_ROWS: i64 = 10_000_000;
 
-/// Rows in the separate heavy-scan fixture.
-pub const HEAVY_ROWS: i64 = 100_000_000;
-
 /// Rows per public ingest request: bounded well below the wire limit.
 pub const REQUEST_ROWS: i64 = 16_384;
 
@@ -46,9 +43,6 @@ pub const DAY_HOURS: i64 = 24;
 
 /// Rows each small aggregate groups.
 pub const SMALL_ROWS: i64 = 100_000;
-
-/// Rows each medium aggregate groups.
-pub const MILLION_ROWS: i64 = 1_000_000;
 
 /// Expected or returned rows, every column cast to `i64`.
 pub type Rows = Vec<Vec<i64>>;
@@ -174,10 +168,6 @@ pub enum Case {
     Selective,
     /// Q2: `GROUP BY service_id` over about 100,000 events.
     SmallAggregate,
-    /// Q3a: the same `GROUP BY` over 1,000,000 events.
-    MillionAggregate,
-    /// Q3b: the same `GROUP BY` over every event.
-    TableAggregate,
     /// Q4: aggregate every event, reading the varying payload.
     FullScan,
 }
@@ -190,8 +180,6 @@ impl Case {
         match self {
             Self::Selective => "point-lookup",
             Self::SmallAggregate => "small-aggregate",
-            Self::MillionAggregate => "million-aggregate",
-            Self::TableAggregate => "table-aggregate",
             Self::FullScan => "full-scan",
         }
     }
@@ -204,8 +192,7 @@ impl Case {
     pub const fn variants(self) -> u64 {
         match self {
             Self::SmallAggregate => 64,
-            Self::MillionAggregate => 8,
-            Self::Selective | Self::TableAggregate | Self::FullScan => 1,
+            Self::Selective | Self::FullScan => 1,
         }
     }
 
@@ -217,7 +204,7 @@ impl Case {
                 "SELECT event_id, service_id, duration_ms FROM {TABLE} WHERE event_id = {}",
                 selective_id(fixture, sequence)
             ),
-            Self::SmallAggregate | Self::MillionAggregate | Self::TableAggregate => {
+            Self::SmallAggregate => {
                 let (first, last) = self.range(fixture, sequence);
                 format!(
                     "SELECT service_id, COUNT(*) AS events, SUM(duration_ms) AS total_ms \
@@ -243,7 +230,7 @@ impl Case {
                 let id = selective_id(fixture, sequence);
                 vec![vec![id, service(id), duration(id)]]
             }
-            Self::SmallAggregate | Self::MillionAggregate | Self::TableAggregate => {
+            Self::SmallAggregate => {
                 let (first, last) = self.range(fixture, sequence);
                 let mut groups = vec![[0_i64; 2]; SERVICES.to_usize().unwrap_or(0)];
                 for id in first..last {
@@ -274,7 +261,6 @@ impl Case {
     fn range(self, fixture: Fixture, sequence: u64) -> (i64, i64) {
         let (rows, variants) = match self {
             Self::SmallAggregate => (SMALL_ROWS.min(fixture.rows / 64), 64),
-            Self::MillionAggregate => (MILLION_ROWS.min(fixture.rows / 8), 8),
             _ => return (fixture.first, fixture.first + fixture.rows),
         };
         let first = fixture.first

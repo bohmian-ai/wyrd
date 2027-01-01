@@ -86,7 +86,7 @@ impl Arm {
 /// `metrics` and the server's `limits`, naming the arm's journey and
 /// layout among its fixture controls: one step per residence and [`CLIENTS`] count, in
 /// residence order, each running every page in the same fixed cycle with
-/// the level's standard windows and budget, judged on errors, exact typed
+/// the standard windows and budget, judged on errors, exact typed
 /// answers and the pooled p95 sample floor. Each page and each page
 /// statement also reports its own client latency and sample count.
 #[must_use]

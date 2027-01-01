@@ -14,10 +14,6 @@ mise run benchmark:l1:bifrost-writes # L1: the 8 routine Bifrost write cases
 mise run benchmark:l1:bifrost-reads  # L1: the 12 routine Bifrost read cases
 mise run benchmark:l1:bifrost-reads -- --list-cases
 mise run benchmark:l1:verification -- --cases direct-verify-c64 --profile cpu
-mise run bench:l2:bifrost            # Level 2, one engine
-mise run bench:l2:verification
-mise run bench:l2:gateway
-mise run bench:smoke                 # every L2 plan at smoke scale
 mise run test:benchmark:l1           # one L1 smoke case per category
 mise run bench:results               # every history record as one HTML page
 ```
@@ -297,10 +293,7 @@ configuration declares server limits.
   loopback metrics port. A window is the bucket difference of two snapshots;
   its counts must match the work it sent. Each percentile is the
   nearest-rank bucket, and a limit passes or fails only when the whole
-  bucket is on one side of it. L2 takes a snapshot at every phase boundary
-  and keeps interleaved query classes apart by a closed benchmark case
-  label; native writes cannot carry one, so L2 write latency includes the
-  client-queue lanes' writes. Client round-trip times are recorded as
+  bucket is on one side of it. Client round-trip times are recorded as
   diagnostics and never judged.
 - **Overhead is per request.** It is the request's elapsed time minus the
   union of its own provider or Verifier waits, recorded into its own
@@ -312,8 +305,7 @@ configuration declares server limits.
   per operation. The report's server CPU column reads `C s / C/T cores used /
   P vCPU`: cores used is measured, P is what the pod was given. Only work
   completed before the window end counts as W, and later completions are
-  reported apart. In L2, C is the server's total CPU, so every class's `W/C`
-  also pays for the competing work. Each report row stands on its own:
+  reported apart. Each report row stands on its own:
   its rate cell carries every `(W/T)/P`, `W/C`, and `C/W` metric, and its
   latency cell the server and client p50/p95/p99.
 - **Bytes have declared sources.** An OTLP write's headline is
@@ -355,14 +347,14 @@ running. The run samples the whole host for 10 s before and after. If
 processes outside the experiment use more than 10% of the logical CPUs, the
 run is discarded.
 
-## Levels
+## What each engine covers
 
 | Level | Shape | Windows | Budget |
 |---|---|---|---|
 | L1 | One isolated case per process, closed loop or paced | 30 s warmup, then 3 × 30 s per case; Gateway and Verification without `--soak` 10 s, then 3 × 10 s; Bifrost writes 180 s, then 3 × 60 s | 590 s per case, 510 s on the fast clock, 1,100 s for Bifrost writes, in the [case clock](#the-case-clock)'s phase allowances |
-| L2 | Competing open-loop work: every repetition runs capacity → overload → recovery from equivalent state | 120 s warmup, then 3 × 360 s | 1,800 s, at least 1,200 s |
 
-What each engine covers:
+L1 is the only level that runs. Saved L2 records of the retired competing
+experiments stay readable: see [Records and reports](#records-and-reports).
 
 - **Bifrost.**
   - L1 is three experiments at 1 and 64 clients, each with its own record:
@@ -405,18 +397,6 @@ What each engine covers:
   - L1 sanity floors are the only absolute throughput limits: the native
     peak must reach at least 200k rows/s, and the OTLP peak at least 30 input
     MiB per server CPU-second.
-  - L2 `competing` runs the 100M-row fixture with Forge compaction on:
-    - open-loop ingest split 50% spans, 30% logs, 20% native;
-    - mixed queries offered open loop at 12/s with at most 32 in flight
-      (60% point, 25% dashboard, 10% table aggregate, 5% scan);
-    - a full query queue, and three client-queue lanes.
-  - L2 heavy scans must hold a server p95 below 2 s, with at least 200
-    samples per repetition.
-  - The L2 ingest rate is 70% of the mixed capacity `1/Σ(f_i/r_i)` times
-    `--server-cores` (default 8). It is calibrated from the newest valid
-    `writes-parquet` record with the same host, build, fixture, and
-    limits.
-    Without such a record, L2 is INVALID before any work.
 - **Verification.** L1 `direct-verify` asks one question: how much time
   does the server add to a direct `verify`, apart from the Verifier's own
   work?
@@ -598,10 +578,6 @@ What each engine covers:
   - **Driver budget.** The driver may use at most 80% of its 8-core
     budget. For a Python or TypeScript step that budget covers the
     controller's CPU plus the child's, since both generate load.
-  - L2 `competing` overlaps direct and background verification with their
-    evidence writes. Submission, queue-wait and durable-ack means and the
-    component breakdown come from the same benchmark histograms. Means
-    retain bucket bounds rather than claiming exact precision.
 - **Gateway.**
   - L1 `overhead` runs buffered, streamed, and 64 KiB capture calls at
     1 and 64 clients. It has no latency target. Every window of every case
@@ -616,18 +592,6 @@ What each engine covers:
     makes the case INVALID. The case record keeps the expected and matched
     counts, warmup apart from measured calls, the bytes read and the time
     taken, all within the case's one drain and capture allowance.
-  - L2 `capacity` runs four contending tenants. Default p99 limits:
-    completion ≤ 200 ms, first token ≤ 350 ms, full stream ≤ 1,100 ms.
-    Override them with `--max-*-ms`. Inter-chunk lag is diagnostic only.
-
-In every L2 run, three limits apply to each phase:
-
-- backlog may grow by at most one second of offered work;
-- drain may take at most 60 s;
-- recovery must restore the SLOs within 30 s.
-
-Declared admission refusals are allowed only during overload. A lost capture
-always fails, and accounted shedding fails outside overload.
 
 Flags:
 
@@ -637,14 +601,12 @@ Flags:
 | `--allow-dirty` | every command | Records a dirty source (see [Source](#source)). |
 | `--list-cases`, `--cases a,b` | `benchmark:l1:*` | Lists the category's selectors, or runs exactly the selected cases in order (see [L1 cases and sweeps](#l1-cases-and-sweeps)). |
 | `--soak` | `benchmark:l1:gateway`, `benchmark:l1:verification` | Runs the full case clock instead of the fast one, and adds Verification's soak cases (see [The case clock](#the-case-clock)). |
-| `--steps a,b` | `bench:l2:*` | Runs a declared subset; the record lists every omitted step and never claims full coverage. |
-| `--smoke` | `bench:l2:*` | Runs the plan at smoke scale; the L1 smoke is `test:benchmark:l1`. |
 | `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, and one missed or capped arrival, or a start-lateness p99 over 5 ms, makes the case INVALID. Lateness runs from the scheduled arrival to the start of its request. It is a matched-load diagnostic: the record names the rate in its `workload` control, keeps each window's missed and capped counts and its lateness histogram, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
 
 The Bifrost experiments' server inherits `WYRD_SCRIBE_SHARD_COUNT` from the
 command's environment (default 1 shard). A set value is named in the record's
-`limits` control, so L2 calibration reads only records run at the same shard
-count. For example,
+`limits` control, so a comparison shows which shard count each ran at. For
+example,
 `WYRD_SCRIBE_SHARD_COUNT=4 mise run benchmark:l1:bifrost-writes -- --cases native-write-c64`.
 
 ## Verdicts
@@ -669,8 +631,9 @@ failure. Every run ends with one verdict and exit code:
   - a dirty source without `--allow-dirty`.
 
 Nothing exits 1. A performance target (an SLO, a sanity floor, a backlog or
-byte bound) judges an L2 run's median repetition; an L1 goal judges every
-window (see [Aggregates and validity](#aggregates-and-validity)).
+byte bound) of an earlier experiment record judged its median repetition; an
+L1 goal judges every window (see
+[Aggregates and validity](#aggregates-and-validity)).
 A target is reported as
 `met`, `missed`, or `unsettled` when a reading's precision cannot decide it;
 a target never changes the verdict or the exit code. Strict targets (`<`)
@@ -701,25 +664,21 @@ Neither record holds the window histograms the aggregate was pooled from or
 the raw timing snapshots. Those snapshots are local diagnostics, kept
 gzipped under the case's directory,
 `NN-<family>-<case>/timings/<step>/repetition-N.json.gz`, beside its
-server log and any profiles; they never enter history. L2 calibration
-refuses a case record, and a case record compares only with another, so
-new-protocol evidence never enters a reader that assumes the earlier
-protocol. Earlier schema-3 L1 records keep their original interpretation.
+server log and any profiles; they never enter history. A case record
+compares only with another, so new-protocol evidence never enters a reader
+that assumes the earlier protocol. Earlier schema-3 L1 records keep their original interpretation.
 
-Each L2 run appends one JSON record, schema version 3; a reader refuses any
-other version. A clean, unprofiled full run of the whole plan, VALID or
-INVALID, appends to history:
+Earlier L1 and L2 experiments each appended one JSON record, schema version
+3, which `capacity report`, `capacity compare` and `bench:results` still read
+with its own level, timing and verdict; a reader refuses any other version.
+A clean, unprofiled full run of the whole plan, VALID or INVALID, entered
+history:
 
 ```text
 benchmarks/history/<engine>/<experiment>/YYYYMMDDTHHMMSSZ-<sha9>.json
 ```
 
-A `--steps`, `--profile` or dirty `--allow-dirty` L2 run writes the same record under
-`target/benchmarks/<engine>/<experiment>/` and a smoke under
-`target/benchmarks/smoke/`; neither ever enters history.
-
-The file is published atomically and never overwritten; a name collision gets
-a `-<n>` suffix. A record holds:
+A record holds:
 
 - the command and non-secret configuration;
 - the host, build, and source;
@@ -728,9 +687,7 @@ a `-<n>` suffix. A record holds:
   and the server's opening and peak resident memory;
 - every criterion's outcome, every reason, and the verdict.
 
-Raw evidence stays under `target/benchmarks/<engine>/<experiment>/<UTC
-start>/`: the server log sits beside any profiles. The report printed at the end is regenerated from the record alone, so it
-can be reproduced after `target/` is gone:
+Its report is regenerated from the record alone:
 
 ```bash
 target/profiling/release/capacity report benchmarks/history/bifrost/parquet/<record>.json
@@ -828,8 +785,7 @@ git worktree add benchmarks/history benchmark-records
 
 Git checks a branch out in one worktree at a time; to use history from
 another checkout, move it there with `git worktree move`. The recorder writes
-history and `bench:results` and the Bifrost L2 calibration read it only
-there; neither reads any other location.
+history and `bench:results` reads it only there.
 
 A clean, standard, routine L1 sweep on the full clock (no `--cases`,
 `--profile` or `--pace`, and Gateway and Verification with `--soak`) whose every case is VALID and was measured from one clean commit
@@ -886,8 +842,7 @@ mise run benchmark:l1:gateway -- --cases buffered-64kib-capture-metadata.c64 --p
 ```
 
 The captures land in the case's `profiles/` directory,
-`target/benchmarks/l1/<category>/<sweep start>/NN-<family>-<case>/profiles/`
-(an L2 run's under `target/benchmarks/<engine>/<experiment>/<UTC start>/profiles/`),
+`target/benchmarks/l1/<category>/<sweep start>/NN-<family>-<case>/profiles/`,
 and the case report lists each one. Read a CPU capture with the harness:
 
 ```bash

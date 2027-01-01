@@ -1,8 +1,8 @@
-//! The Bifrost engine's experiments, run through `mise run benchmark:l1:bifrost-writes`,
-//! `mise run benchmark:l1:bifrost-reads`
-//! and `mise run bench:l2:bifrost`.
+//! The Bifrost engine's experiments, run through
+//! `mise run benchmark:l1:bifrost-writes` and
+//! `mise run benchmark:l1:bifrost-reads`.
 //!
-//! Both read as the production journey they measure. One release
+//! Each reads as the production journey it measures. One release
 //! `wyrd-server` starts through the local-development guide (`migrate`,
 //! serve, `setup`) on the whole host; an application then uses the public
 //! Rust client exactly as the guide's `WYRD_SERVER_URL` and `WYRD_API_KEY`
@@ -10,21 +10,16 @@
 //! write resolves at its durable acknowledgement. Evidence comes from client
 //! timings, the benchmark snapshot, and the OS's readings of the server process.
 //!
-//! - **L1** ([`isolated`]), three experiments at 1 and 64 closed-loop
-//!   clients ([`Experiment`]): `writes-parquet` sweeps native Arrow, OTLP
-//!   spans, and OTLP logs writes under the Parquet Scribe settings, each
-//!   repetition a full window of fresh identities; `hot` reads 10M events and 1M spans held in memtables;
-//!   `parquet` reads them published as Parquet, with span Bloom, shredding,
-//!   and pruning checks and each write path's storage ratio; `production`
-//!   loads them and the UI journey once under production settings and reads
-//!   whatever layout that left, recording it before and after each query.
-//! - **L2, `competing`** ([`competing`]): the heavy 100M-row fixture with
-//!   Forge compaction on, one stateful step whose every repetition runs open
-//!   loop mixed ingest at a rate calibrated from the newest compatible L1
-//!   record, mixed queries open loop at 12/s with at most 32 in flight, and
-//!   three client-queue lanes, through capacity → overload → recovery.
+//! Four experiments ([`isolated`]) run at 1 and 64 closed-loop clients
+//! ([`Experiment`]): `writes-parquet` sweeps native Arrow, OTLP
+//! spans, and OTLP logs writes under the Parquet Scribe settings, each
+//! repetition a full window of fresh identities; `hot` reads 10M events and
+//! 1M spans held in memtables; `parquet` reads them published as Parquet,
+//! with span Bloom, shredding, and pruning checks and each write path's
+//! storage ratio; `production` loads them and the UI journey once under
+//! production settings and reads whatever layout that left, recording it
+//! before and after each query.
 
-mod competing;
 mod isolated;
 mod logs;
 mod run;
@@ -42,8 +37,8 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use wyrd_capacity::capacity::Population;
 use wyrd_capacity::experiment::{
-    Criterion, Declaration, Derive, Direction, Engine, HISTORY_DIRECTORY, Level, Metric, Mode, Op,
-    Reading, Reason, Record, Repetition, Role, Status, Step, Verdict, WINDOW_SECONDS,
+    Criterion, Declaration, Derive, Direction, Engine, Metric, Op, Reading, Repetition, Role, Step,
+    WINDOW_SECONDS,
 };
 use wyrd_capacity::release_server::{LocalServer, SERVER_URL};
 use wyrd_client::config::ClientConfig;
@@ -68,8 +63,6 @@ const ONE: [u64; 1] = [1];
 pub struct Scale {
     /// Rows of the standard events fixture the read experiments load.
     pub standard: i64,
-    /// Rows of the L2 heavy events fixture.
-    pub heavy: i64,
     /// Spans the `hot` and `parquet` read fixtures load through OTLP.
     pub spans: i64,
     /// Rows `parquet` loads into each native and logs storage sample.
@@ -88,7 +81,6 @@ impl Scale {
     /// The full experiment's fixtures.
     pub const FULL: Self = Self {
         standard: workload::STANDARD_ROWS,
-        heavy: workload::HEAVY_ROWS,
         spans: 1_000_000,
         storage: 200_000,
         production: 55_000_000,
@@ -99,7 +91,6 @@ impl Scale {
     /// so loading, publication, and pruning keep their shape.
     pub const SMOKE: Self = Self {
         standard: 640_000,
-        heavy: 1_280_000,
         spans: 64_000,
         storage: 32_768,
         production: 640_000,
@@ -112,10 +103,6 @@ impl Scale {
         if smoke { Self::SMOKE } else { Self::FULL }
     }
 }
-
-/// The fixed open-loop ingest rate a Bifrost L2 smoke declares, rows per
-/// second, in place of a calibration a smoke must never take or give.
-const SMOKE_INGEST_ROWS_PER_S: f64 = 20_000.0;
 
 /// Rows the read experiments' native and OTLP fixtures spread over their
 /// day of event time; rows past it continue into the following days.
@@ -158,22 +145,8 @@ pub const OTLP_PEAK_FLOOR: f64 = 30.0;
 /// experiment keeps.
 const WRITES_BUDGET_SECONDS: u64 = 480;
 
-/// The L2 experiment and step id.
-pub const COMPETING: &str = "competing";
-
-/// Fraction of calibrated mixed capacity the L2 open-loop ingest offers.
-pub const HEADROOM: f64 = 0.7;
-
-/// Declared server cores the L2 calibration scales by, unless
-/// `--server-cores` names another.
-pub const SERVER_CORES: f64 = 8.0;
-
-/// The L2 ingest split by rows, in [`WriteOp`] order of spans, logs, native.
-pub const SPLIT: [(WriteOp, f64); 3] = [
-    (WriteOp::Spans, 0.5),
-    (WriteOp::Logs, 0.3),
-    (WriteOp::Native, 0.2),
-];
+/// The paths whose storage the `parquet` experiment samples, in load order.
+pub const SAMPLED: [WriteOp; 3] = [WriteOp::Spans, WriteOp::Logs, WriteOp::Native];
 
 /// Scribe's operator settings that publish every row as Parquet: default
 /// sizes, so writes roll production-sized objects, and a 10 s retention so
@@ -441,7 +414,7 @@ pub enum WriteOp {
     /// OTLP spans of about 340 wire bytes into `bifrost.traces.spans`.
     Spans,
     /// OTLP spans of about 1 KiB of wire into `bifrost.traces.spans`, the
-    /// wide [`telemetry::Telemetry`] fixture; L1 only, never in [`SPLIT`].
+    /// wide [`telemetry::Telemetry`] fixture; never in [`SAMPLED`].
     WideSpans,
     /// OTLP bulky Kubernetes logs into `bifrost.logs.records`.
     Logs,
@@ -615,39 +588,29 @@ pub fn experiment(arguments: &[String]) -> std::result::Result<Experiment, Strin
         })
 }
 
-/// Plans the Bifrost experiment at the context's level, at L1 the one its
-/// first argument names: refuses unknown flags, declares it, and builds the
+/// Plans the Bifrost experiment the context's first argument names: refuses
+/// unknown flags, declares it, and builds the
 /// workload, which starts the server only once the run admits it.
 ///
 /// # Errors
 ///
-/// Returns a message for a missing or unknown L1 experiment, an unknown
-/// flag, or an invalid `--server-cores`.
+/// Returns a message for a missing or unknown experiment, an unknown flag,
+/// or an invalid `--tenants` or `--steps`.
 pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Plan, String> {
-    let (experiment, flags) = match context.level {
-        Level::One => {
-            let experiment = experiment(context.arguments)?;
-            let flags: Vec<String> = context
-                .arguments
-                .iter()
-                .take(1)
-                .chain(context.arguments.iter().skip(2))
-                .cloned()
-                .collect();
-            (Some(experiment), flags)
-        }
-        Level::Two => (None, context.arguments.to_vec()),
-    };
-    let valued: &[&str] = match context.level {
-        Level::One => &["--tenants"],
-        Level::Two => &["--server-cores"],
-    };
+    let experiment = experiment(context.arguments)?;
+    let flags: Vec<String> = context
+        .arguments
+        .iter()
+        .take(1)
+        .chain(context.arguments.iter().skip(2))
+        .cloned()
+        .collect();
     Context {
         arguments: &flags,
         ..*context
     }
-    .known(valued, &[])?;
-    let mut declaration = declare(experiment, &flags, base, context.root)?;
+    .known(&["--tenants"], &[])?;
+    let mut declaration = declare(experiment, &flags, base)?;
     let logs = context.output(Engine::Bifrost, &declaration.experiment);
     let scale = Scale::of(context.smoke());
     if context.smoke()
@@ -656,21 +619,18 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
         fixture.insert("smoke_rows".to_owned(), json!(scale));
     }
     let workload: Box<dyn wyrd_capacity::experiment::Workload> =
-        match (experiment, experiment.and_then(Experiment::ui_arm)) {
-            (_, Some(arm)) => Box::new(ui::workload::Ui::new(logs, arm)),
-            (Some(experiment), None) => {
-                let steps = crate::flags::list(&flags, "--steps", "step ids", |step| {
-                    Some(step.to_owned())
-                })?;
-                Box::new(isolated::Isolated::new(
-                    logs,
-                    experiment,
-                    scale,
-                    WriteOp::selected(steps.as_deref()),
-                    write_tenants(&flags)?,
-                ))
-            }
-            (None, None) => Box::new(competing::Competing::new(logs, scale)),
+        if let Some(arm) = experiment.ui_arm() {
+            Box::new(ui::workload::Ui::new(logs, arm))
+        } else {
+            let steps =
+                crate::flags::list(&flags, "--steps", "step ids", |step| Some(step.to_owned()))?;
+            Box::new(isolated::Isolated::new(
+                logs,
+                experiment,
+                scale,
+                WriteOp::selected(steps.as_deref()),
+                write_tenants(&flags)?,
+            ))
         };
     Ok(Plan {
         declaration,
@@ -678,56 +638,18 @@ pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Pla
     })
 }
 
-/// The Bifrost declaration over `base`: the L1 `experiment`, or L2 when
-/// `None`, reading `--server-cores` and `--smoke` from `arguments` (program
-/// name first), and, at L2, the L1 records under
-/// `root/benchmarks/history/bifrost/writes-parquet/`. Pure otherwise: it starts
-/// nothing.
-///
-/// A missing or unusable calibration is a declaration refusal
-/// (`calibration.missing`), never a substituted rate; a smoke declares
-/// [`SMOKE_INGEST_ROWS_PER_S`] and reads no calibration.
+/// The declaration of `experiment` over `base`, reading `--tenants` from
+/// `arguments` (program name first). Pure: it starts nothing.
 ///
 /// # Errors
 ///
-/// Returns a message for a `--server-cores` that is not a positive number.
+/// Returns a message for a `--tenants` that is not a positive whole number.
 pub fn declare(
-    experiment: Option<Experiment>,
+    experiment: Experiment,
     arguments: &[String],
     base: Declaration,
-    root: &Path,
 ) -> std::result::Result<Declaration, String> {
-    let declaration = if let Some(experiment) = experiment {
-        l1_declaration(experiment, base, write_tenants(arguments)?)
-    } else {
-        let cores = server_cores(arguments)?;
-        let records = if arguments.iter().any(|argument| argument == "--smoke") {
-            None
-        } else {
-            Some(l1_records(root))
-        };
-        competing_declaration(base, cores, records.as_deref())
-    };
-    Ok(declaration)
-}
-
-/// The `--server-cores` value, or [`SERVER_CORES`].
-///
-/// # Errors
-///
-/// Returns a message when it is not a positive number.
-fn server_cores(arguments: &[String]) -> std::result::Result<f64, String> {
-    let Some(position) = arguments
-        .iter()
-        .position(|argument| argument == "--server-cores")
-    else {
-        return Ok(SERVER_CORES);
-    };
-    arguments
-        .get(position + 1)
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|cores| cores.is_finite() && *cores > 0.0)
-        .ok_or_else(|| "--server-cores takes a positive number of cores".to_owned())
+    Ok(l1_declaration(experiment, base, write_tenants(arguments)?))
 }
 
 /// The `--tenants` value, or [`DEFAULT_WRITE_TENANTS`].
@@ -749,29 +671,8 @@ fn write_tenants(arguments: &[String]) -> std::result::Result<usize, String> {
         .ok_or_else(|| "--tenants takes a positive whole number of tenants".to_owned())
 }
 
-/// Every readable record under
-/// `root/`[`HISTORY_DIRECTORY`]`/bifrost/writes-parquet/`; an unreadable
-/// one is skipped, since calibration only needs a valid one.
-fn l1_records(root: &Path) -> Vec<Record> {
-    let directory = root
-        .join(HISTORY_DIRECTORY)
-        .join(Engine::Bifrost.name())
-        .join(Experiment::WritesParquet.name());
-    std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .filter_map(|path| Record::read(&path).ok())
-        .collect()
-}
-
 /// The fixture control a write record over `tenants` spread tenants
-/// declares, which a calibrating L2 must match.
+/// declares, by which two records compare.
 fn write_fixture(tenants: usize) -> Value {
     json!({
         "native": format!("native-live: events rows into bifrost.datasets.events_ingest, {WRITE_EVENT_ROWS_PER_DAY} rows per day, fresh ids every window"),
@@ -817,8 +718,7 @@ fn shard_override() -> Option<String> {
 /// the inherited `shards` override.
 ///
 /// An unset override leaves the text a default-shard record has always
-/// carried, so calibration and comparison select only records run at the
-/// same shard count.
+/// carried, so comparison pairs only records run at the same shard count.
 fn limits(settings: &[(&str, &str)], shards: Option<&str>) -> Value {
     let settings: Vec<String> = settings
         .iter()
@@ -1522,397 +1422,6 @@ fn windowed(experiment: Experiment, id: &str, mut params: Value) -> Step {
     Step::measured(id, params)
 }
 
-/// The per-signal rows per server CPU-second an L2 rate is calibrated from,
-/// and the L1 record it came from.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Calibration {
-    /// The L1 record's start, RFC 3339, naming it.
-    pub record: String,
-    /// The L1 record's measured source commit.
-    pub commit: String,
-    /// Peak median rows per server CPU-second of each path, in [`SPLIT`]
-    /// order of spans, logs, native.
-    pub rows_per_cpu_s: [f64; 3],
-}
-
-impl Calibration {
-    /// Rows per server CPU-second of the [`SPLIT`] mix: the harmonic
-    /// combination `1 / Σ(f_i / r_i)`.
-    #[must_use]
-    pub fn mixed_capacity(&self) -> f64 {
-        1.0 / SPLIT
-            .iter()
-            .zip(self.rows_per_cpu_s)
-            .map(|((_, share), rate)| share / rate)
-            .sum::<f64>()
-    }
-
-    /// The L2 open-loop ingest rate, rows per second:
-    /// [`HEADROOM`] × [`Self::mixed_capacity`] × `cores`.
-    #[must_use]
-    pub fn initial_rate(&self, cores: f64) -> f64 {
-        HEADROOM * self.mixed_capacity() * cores
-    }
-}
-
-/// The calibration the newest compatible valid L1 record gives `base`: a
-/// Bifrost level-1 `writes-parquet` record from the same host fingerprint and
-/// build profile, flags, and compiler, with the current L1 fixture and
-/// limits controls, no validity reason, full (never smoke) mode wherever
-/// the record now lives, and a measured non-INVALID sweep step of every
-/// write path. Each path's rate is the highest median
-/// `rows_per_cpu_s` over its sweep.
-///
-/// # Errors
-///
-/// Returns a message naming why no record qualifies.
-pub fn calibrate(
-    records: &[Record],
-    base: &Declaration,
-) -> std::result::Result<Calibration, String> {
-    let build = |value: &Value, key: &str| value.get(key).cloned();
-    let mut compatible: Vec<&Record> = records
-        .iter()
-        .filter(|record| {
-            record.engine == Engine::Bifrost
-                && record.level == Level::One
-                && record.experiment == Experiment::WritesParquet.name()
-                && record.host.fingerprint == base.host.fingerprint
-                && ["profile", "rustflags", "compiler"]
-                    .iter()
-                    .all(|key| build(&record.build, key) == build(&base.build, key))
-                && record.controls.values.get("fixture")
-                    == Some(&write_fixture(DEFAULT_WRITE_TENANTS))
-                && record.controls.values.get("limits")
-                    == Some(&limits(&PARQUET_ENV, shard_override().as_deref()))
-                && record.validity.reasons.is_empty()
-                && record.mode == Mode::Full
-                && record.lifecycle.is_none()
-        })
-        .collect();
-    compatible.sort_by_key(|record| std::cmp::Reverse(record.started_at));
-    let rate = |record: &Record, op: WriteOp| {
-        record
-            .steps
-            .iter()
-            .filter(|step| {
-                step.status == Status::Measured
-                    && step.verdict != Verdict::Invalid
-                    && step.params.get("op").and_then(Value::as_str) == Some(op.name())
-            })
-            .filter_map(|step| step.summary.get("rows_per_cpu_s"))
-            .filter_map(|summary| {
-                summary
-                    .median
-                    .value
-                    .filter(|_| summary.median.above.is_none())
-            })
-            .filter(|rate| rate.is_finite() && *rate > 0.0)
-            .max_by(f64::total_cmp)
-    };
-    compatible
-        .iter()
-        .find_map(|record| {
-            let [spans, logs, native] = SPLIT.map(|(op, _)| rate(record, op));
-            Some(Calibration {
-                record: record.started_at.to_rfc3339(),
-                commit: record.commit.clone(),
-                rows_per_cpu_s: [spans?, logs?, native?],
-            })
-        })
-        .ok_or_else(|| {
-            format!(
-                "no compatible valid historical schema-3 L1 `writes-parquet` record measures every write path: {} records read, {} compatible; L1 case-protocol records never calibrate L2",
-                records.len(),
-                compatible.len()
-            )
-        })
-}
-
-/// The boundary of every judged L2 query time.
-const QUERY_TIME: &str = "server: handler entry until the complete query result is handed off (`bifrost.query`), each query class's own case; nearest-rank bucket bounds of the server's timing histograms";
-
-/// The L2 phase metrics of `phase`, with their criteria on the one step.
-fn phase_metrics(phase: &str, step: &[String]) -> (Vec<Metric>, Vec<Criterion>) {
-    let id = |name: &str| format!("{phase}.{name}");
-    let after = if phase == "recovery" {
-        ", read only from 30 s after overload ends, so meeting it means the SLOs were restored within 30 s"
-    } else {
-        ""
-    };
-    let metrics = vec![
-        Metric::raw(
-            &id("point_p99_ms"),
-            "ms",
-            &format!("{QUERY_TIME}: point lookups{after}"),
-        ),
-        Metric::raw(
-            &id("small_p95_ms"),
-            "ms",
-            &format!("{QUERY_TIME}: dashboard 100k-row aggregates{after}"),
-        ),
-        Metric::raw(
-            &id("million_p95_ms"),
-            "ms",
-            &format!("{QUERY_TIME}: dashboard 1M-row aggregates{after}"),
-        ),
-        Metric::raw(
-            &id("table_p95_ms"),
-            "ms",
-            &format!("{QUERY_TIME}: whole-table aggregates{after}; reported, not judged"),
-        ),
-        Metric::raw(
-            &id("scan_p95_ms"),
-            "ms",
-            &format!("{QUERY_TIME}: heavy full scans{after}"),
-        ),
-        Metric::raw(
-            &id("write_ack_p99_ms"),
-            "ms",
-            &format!(
-                "server: handler entry until the durable write acknowledgement (`bifrost.gate.write`) or OTLP export response (`bifrost.otlp.traces`, `bifrost.otlp.logs`), every successful write that ended in the phase, the client-queue lanes' included; nearest-rank bucket bounds of the server's timing histograms{after}"
-            ),
-        ),
-        Metric::raw(
-            &id("visibility_max_ms"),
-            "ms",
-            &format!(
-                "diagnostic only, client: slowest native acknowledgement until its last row is queryable, censored at the 30 s poll limit; never judged{after}"
-            ),
-        ),
-        Metric::raw(
-            &id("backlog_growth_s"),
-            "s",
-            "growth of unacknowledged offered rows over the phase, in seconds of offered ingest",
-        ),
-        Metric::raw(
-            &id("queries"),
-            "queries",
-            "exactly answered queries in the phase",
-        ),
-        Metric::raw(
-            &id("ingest_rows"),
-            "rows",
-            "durably acknowledged ingest rows in the phase",
-        ),
-    ];
-    let criteria = vec![
-        Criterion::limit(
-            &id("point-p99-slo"),
-            &id("point_p99_ms"),
-            step,
-            Op::Lt,
-            POINT_P99_MS,
-        )
-        .percentile(99),
-        Criterion::limit(
-            &id("small-p95-slo"),
-            &id("small_p95_ms"),
-            step,
-            Op::Lt,
-            100.0,
-        )
-        .percentile(95),
-        Criterion::limit(
-            &id("million-p95-slo"),
-            &id("million_p95_ms"),
-            step,
-            Op::Lt,
-            300.0,
-        )
-        .percentile(95),
-        Criterion::limit(
-            &id("scan-p95-slo"),
-            &id("scan_p95_ms"),
-            step,
-            Op::Lt,
-            2_000.0,
-        )
-        .percentile(95),
-        Criterion::limit(
-            &id("write-ack-p99-slo"),
-            &id("write_ack_p99_ms"),
-            step,
-            Op::Le,
-            100.0,
-        )
-        .percentile(99),
-        Criterion::limit(
-            &id("backlog-bounded"),
-            &id("backlog_growth_s"),
-            step,
-            Op::Le,
-            1.0,
-        ),
-    ];
-    (metrics, criteria)
-}
-
-/// The L2 `competing` declaration at `cores` declared server cores, its
-/// ingest rate calibrated from the newest compatible record in `records`,
-/// or a smoke's [`SMOKE_INGEST_ROWS_PER_S`] when `records` is `None`.
-fn competing_declaration(
-    mut base: Declaration,
-    cores: f64,
-    records: Option<&[Record]>,
-) -> Declaration {
-    let step = vec![COMPETING.to_owned()];
-    COMPETING.clone_into(&mut base.experiment);
-    base.question = String::from(
-        "With 100M events rows published as Parquet and Forge compaction on, does open-loop mixed ingest at 70% of calibrated capacity beside mixed queries offered open loop at 12/s with at most 32 in flight keep point p99 under 5 ms, dashboard p95 under 100/300 ms, heavy scan p95 under 2 s, server write acknowledgements p99 within 100 ms, with every answer exact, every client-queue row durable exactly once, a bounded backlog, a declared queue-full refusal only under overload, and the SLOs restored within 30 s after it?",
-    );
-    let calibration = records.map(|records| calibrate(records, &base));
-    let rate = match &calibration {
-        None => SMOKE_INGEST_ROWS_PER_S,
-        Some(Ok(calibration)) => calibration.initial_rate(cores),
-        Some(Err(message)) => {
-            base.refusals
-                .push(Reason::new("calibration.missing", message.clone()));
-            0.0
-        }
-    };
-    base.variables
-        .insert("ingest_rows_per_s".to_owned(), json!(rate));
-    base.controls
-        .insert("server_cores".to_owned(), json!(cores));
-    base.controls.insert(
-        "calibration".to_owned(),
-        match &calibration {
-            None => json!({ "smoke": "a fixed declared rate; a smoke neither takes nor gives a calibration" }),
-            Some(Ok(calibration)) => json!({
-                "record": calibration.record,
-                "commit": calibration.commit,
-                "rows_per_cpu_s": { "spans": calibration.rows_per_cpu_s[0], "logs": calibration.rows_per_cpu_s[1], "native": calibration.rows_per_cpu_s[2] },
-                "mixed_rows_per_cpu_s": calibration.mixed_capacity(),
-                "headroom": HEADROOM,
-            }),
-            Some(Err(message)) => json!({ "missing": message }),
-        },
-    );
-    base.controls
-        .insert("ingest_rows_per_s".to_owned(), json!(rate));
-    base.controls.insert(
-        "fixture".to_owned(),
-        json!({
-            "read": "heavy-100m-parquet: 100,000,000 events rows in bifrost.datasets.events, published as Parquet before the step",
-            "ingest": write_fixture(DEFAULT_WRITE_TENANTS),
-            "client_queue": "one Service tenant emitting Drift observations of 100 features (100 rows each) through `WyrdState`",
-        }),
-    );
-    base.controls.insert(
-        "limits".to_owned(),
-        limits(&PARQUET_ENV, shard_override().as_deref()),
-    );
-    base.controls.insert(
-        "workload".to_owned(),
-        json!({
-            "ingest": "open loop by rows: 50% OTLP spans, 30% OTLP logs, 20% native writes; Forge compaction enabled (trigger 2 snapshots) on every ingest table",
-            "queries": "open loop at 12 queries/s independent of answers, at most 32 in flight (a due query finding 32 unanswered is missed): 60% point lookup, 25% dashboard (15% 100k-row, 10% 1M-row aggregate), 10% whole-table aggregate, 5% full scan",
-            "dashboard_split": { "small": 0.6, "million": 0.4 },
-            "client_queue": "three lanes, each a fresh WyrdState per repetition: headroom 1,000 obs/s, ack-delay 500 obs/s behind a 50 ms acknowledgement proxy, in-flight 500 obs/s with max_in_flight 1",
-            "phases": "capacity 5/12 of the window; overload fills Oracle's 1,000 queue places behind held slots while ingest continues, then one more query; recovery to the window's end",
-            "admission_refusal": run::QUEUE_FULL,
-        }),
-    );
-    base.steps = vec![Step::measured(
-        COMPETING,
-        json!({ "op": "competing", "query_clients": competing::QUERY_CLIENTS, "query_rate": competing::QUERY_RATE, "ingest_rows_per_s": rate }),
-    )];
-    let mut metrics = Vec::new();
-    let mut criteria = Vec::new();
-    for phase in ["capacity", "recovery"] {
-        let (phase_metrics, phase_criteria) = phase_metrics(phase, &step);
-        metrics.extend(phase_metrics);
-        criteria.extend(phase_criteria);
-    }
-    metrics.extend([
-        Metric::raw("overload.queued", "queries", "highest `oracle_queries_queued` while filling"),
-        Metric::raw("overload.overflow_refused", "count", "1 when the query sent into the full queue was refused with the queue-full code"),
-        Metric::raw("overload.queue_drain_s", "s", "disconnecting the waiters until the queue is empty"),
-        Metric::raw("overload.queue_full", "refusals", "queue-full refusals mixed queries saw from overload start until 30 s after it"),
-        Metric::raw("errors", "errors", "failed requests of every code, except queue-full during overload and its 30 s grace"),
-        Metric::raw("wrong_results", "queries", "answered queries whose rows differ from the exact answer"),
-        Metric::raw("drain_s", "s", "window end until every in-flight ingest request is acknowledged"),
-        Metric::raw("queries", "queries", "exactly answered mixed queries in the window"),
-        Metric::raw("table_aggregates", "queries", "exactly answered whole-table aggregates in the window"),
-        Metric::raw("ingest_rows", "rows", "durably acknowledged ingest rows in the window"),
-        Metric::raw("queries_after_window", "queries", "exactly answered mixed queries in flight at the window end, answered after it and outside every work-per-CPU metric"),
-        Metric::raw("scanned_rows_per_query", "rows/query", "mean rows each in-window mixed query's own executed-plan file scans output (`bifrost.oracle.stream` `rows_scanned` on its trace)"),
-        Metric::raw("scanned_bytes_per_query", "B/query", "mean bytes each in-window mixed query's own executed plan scanned (`bifrost.oracle.stream` `bytes_scanned` on its trace)"),
-        Metric::raw("retained_mib", "MiB", "retained Arrow MiB the server inserted from the window open to its measured stop, the CPU interval, never during the drain (`bifrost_scribe_memtable_bytes_inserted_total`), including client-queue lanes and server-internal rows"),
-        Metric::raw("otlp_wire_mib", "MiB", "encoded OTLP protobuf MiB of ingest acknowledged before the window end, before framing and compression"),
-        Metric::raw("ingest_rows_after_window", "rows", "ingest rows in flight at the window end, acknowledged during the drain and outside every work-per-CPU metric"),
-        Metric::raw("p50_ms", "ms", "server: capacity-phase point lookup handler entry until its result handoff (`bifrost.query`), exact nanoseconds (12 queries/s, at most 32 in flight, not the L1 64-client objective)"),
-        Metric::raw("p95_ms", "ms", "server: capacity-phase point lookup handler entry until its result handoff (`bifrost.query`), exact nanoseconds (12 queries/s, at most 32 in flight)"),
-        Metric::raw("p99_ms", "ms", "server: capacity-phase point lookup handler entry until its result handoff (`bifrost.query`), exact nanoseconds (12 queries/s, at most 32 in flight)"),
-        Metric::derived("rate", "queries/s", "exactly answered mixed queries per wall second", Direction::Higher, Derive::Rate { work: "queries".to_owned(), scale: 1.0 }),
-        Metric::derived("queries_per_cpu_s", "queries/cpu-s", "mixed queries per server CPU-second; the denominator also pays for ingest", Direction::Higher, Derive::PerCpu { work: "queries".to_owned(), scale: 1.0 }),
-        Metric::derived("table_aggregates_per_cpu_s", "queries/cpu-s", "whole-table aggregates per server CPU-second; the denominator also pays for everything else", Direction::Higher, Derive::PerCpu { work: "table_aggregates".to_owned(), scale: 1.0 }),
-        Metric::derived("ingest_rows_per_cpu_s", "rows/cpu-s", "ingest rows per server CPU-second; the denominator also pays for queries", Direction::Higher, Derive::PerCpu { work: "ingest_rows".to_owned(), scale: 1.0 }),
-        Metric::derived("queries_per_s_per_vcpu", "queries/s/vCPU", "mixed queries per wall second per provisioned logical CPU, (W/T)/P", Direction::Higher, Derive::PerVcpu { work: "queries".to_owned(), scale: 1.0 }),
-        Metric::derived("stored_mib_per_s_per_vcpu", "MiB/s/vCPU", "(W/T)/P: retained Arrow MiB the server stored per wall second per provisioned logical CPU; not an ingest rate", Direction::Higher, Derive::PerVcpu { work: "retained_mib".to_owned(), scale: 1.0 }),
-        Metric::derived("stored_mib_per_cpu_s", "MiB/cpu-s", "W/C: retained Arrow MiB the server stored per server CPU-second; not an ingest rate; the denominator also pays for queries", Direction::Higher, Derive::PerCpu { work: "retained_mib".to_owned(), scale: 1.0 }),
-        Metric::derived("input_mib_per_s_per_vcpu", "MiB/s/vCPU", "(W/T)/P: the headline ingest rate: uncompressed OTLP protobuf MiB the clients sent and the server acknowledged, per wall second per provisioned logical CPU", Direction::Higher, Derive::PerVcpu { work: "otlp_wire_mib".to_owned(), scale: 1.0 }),
-        Metric::derived("input_mib_per_cpu_s", "MiB/cpu-s", "W/C: uncompressed OTLP protobuf MiB the clients sent and the server acknowledged, per server CPU-second; the denominator also pays for native ingest and queries", Direction::Higher, Derive::PerCpu { work: "otlp_wire_mib".to_owned(), scale: 1.0 }),
-        Metric::derived("cpu_ms_per_query", "cpu-ms/query", "server CPU per mixed query, C/W; the numerator also pays for ingest", Direction::Lower, Derive::CpuPer { work: "queries".to_owned(), scale: 1e3 }),
-        Metric::derived("ingest_rows_per_s_per_vcpu", "rows/s/vCPU", "ingest rows per wall second per provisioned logical CPU, (W/T)/P", Direction::Higher, Derive::PerVcpu { work: "ingest_rows".to_owned(), scale: 1.0 }),
-        Metric::derived("cpu_us_per_ingest_row", "cpu-µs/row", "server CPU per ingest row, C/W; the numerator also pays for queries", Direction::Lower, Derive::CpuPer { work: "ingest_rows".to_owned(), scale: 1e6 }),
-    ]);
-    criteria.extend([
-        Criterion::every(
-            "overload.queue-filled",
-            "overload.queued",
-            &step,
-            Op::Ge,
-            f64::from(u32::try_from(run::QUEUE_PLACES).unwrap_or(u32::MAX)),
-        ),
-        Criterion::every(
-            "overload.overflow-refused",
-            "overload.overflow_refused",
-            &step,
-            Op::Ge,
-            1.0,
-        ),
-        Criterion::every(
-            "overload.queue-drained",
-            "overload.queue_drain_s",
-            &step,
-            Op::Le,
-            60.0,
-        ),
-        Criterion::every("no-errors", "errors", &step, Op::Le, 0.0),
-        Criterion::every("exact-answers", "wrong_results", &step, Op::Le, 0.0),
-        Criterion::every("drained", "drain_s", &step, Op::Le, 60.0),
-    ]);
-    let message_bytes = wyrd_client::QueueConfig::default().max_message_bytes;
-    for lane in crate::client_queue::LANES {
-        let id = |name: &str| format!("queue.{}.{name}", lane.name);
-        metrics.extend([
-            Metric::raw(&id("refusals"), "observations", "client queue-full refusals outside overload and its 30 s grace"),
-            Metric::raw(&id("overload_refusals"), "observations", "client queue-full refusals during overload and its 30 s grace"),
-            Metric::raw(&id("row_mismatch"), "rows", "|durable − expected| rows under the lane's run_id, plus record_ids without exactly 100 rows"),
-            Metric::raw(&id("bytes_growth"), "B", "least-squares growth of client-owned bytes over the last 10 s of emission"),
-            Metric::raw(&id("drain_s"), "s", "`flush` once emission stops"),
-            Metric::raw(&id("achieved_rate"), "observations/s", "admitted observations per second of emission"),
-        ]);
-        criteria.extend([
-            Criterion::every(&id("no-refusals"), &id("refusals"), &step, Op::Le, 0.0),
-            Criterion::every(&id("exactly-once"), &id("row_mismatch"), &step, Op::Le, 0.0),
-            Criterion::limit(
-                &id("bytes-bounded"),
-                &id("bytes_growth"),
-                &step,
-                Op::Le,
-                message_bytes as f64,
-            ),
-            Criterion::every(&id("drained"), &id("drain_s"), &step, Op::Le, 60.0),
-        ]);
-    }
-    base.metrics = metrics;
-    base.criteria = criteria;
-    base
-}
-
 /// A tenant-scoped public client of the local server, presenting the
 /// server's setup credential as the guide's `WYRD_API_KEY`.
 ///
@@ -1998,8 +1507,8 @@ pub type Lane = (WriteOp, run::Sender, Arc<AtomicI64>);
 
 /// Every write path of `ops`, in that order, over the public `client`, each
 /// cursor at zero, spreading `rows_per_day` rows over each day of event time:
-/// [`WRITE_EVENT_ROWS_PER_DAY`] for measured ingest (the L1 write cases and
-/// L2 `competing`), [`WRITE_FIXTURE_ROWS`] for the storage samples read
+/// [`WRITE_EVENT_ROWS_PER_DAY`] for the measured write cases,
+/// [`WRITE_FIXTURE_ROWS`] for the storage samples read
 /// experiments load.
 ///
 /// # Errors
@@ -2424,47 +1933,5 @@ mod tests {
         }
         assert_eq!(parquet_bytes(root.path(), WriteOp::Spans.table()), 12);
         assert_eq!(parquet_bytes(root.path(), WriteOp::Native.table()), 0);
-    }
-
-    /// The harmonic mix weights each path by its share of rows, and the
-    /// initial rate is 70% of it per declared core.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the arithmetic drifts.
-    #[test]
-    fn calibration_mixes_harmonically() {
-        let calibration = Calibration {
-            record: String::new(),
-            commit: String::new(),
-            rows_per_cpu_s: [100_000.0, 30_000.0, 400_000.0],
-        };
-        let mixed = 1.0 / (0.5 / 100_000.0 + 0.3 / 30_000.0 + 0.2 / 400_000.0);
-        assert!((calibration.mixed_capacity() - mixed).abs() < 1e-6);
-        assert!((calibration.initial_rate(8.0) - 0.7 * mixed * 8.0).abs() < 1e-6);
-        let equal = Calibration {
-            rows_per_cpu_s: [1_000.0; 3],
-            ..calibration
-        };
-        assert!((equal.mixed_capacity() - 1_000.0).abs() < 1e-9);
-    }
-
-    /// `--server-cores` defaults to eight and refuses a non-positive value.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the flag is misread.
-    #[test]
-    fn server_cores_defaults_and_validates() {
-        let arguments = |rest: &[&str]| -> Vec<String> {
-            std::iter::once("capacity")
-                .chain(rest.iter().copied())
-                .map(str::to_owned)
-                .collect()
-        };
-        assert_eq!(server_cores(&arguments(&[])), Ok(SERVER_CORES));
-        assert_eq!(server_cores(&arguments(&["--server-cores", "4"])), Ok(4.0));
-        assert!(server_cores(&arguments(&["--server-cores", "0"])).is_err());
-        assert!(server_cores(&arguments(&["--server-cores"])).is_err());
     }
 }

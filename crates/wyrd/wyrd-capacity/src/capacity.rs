@@ -656,8 +656,7 @@ impl Population {
     }
 
     /// The observations of `case` admitted in `phase` alone, keeping every
-    /// invalid reason but not the window's snapshots; an L2 window judges
-    /// each class's admitted cohort this way.
+    /// invalid reason but not the window's snapshots.
     #[must_use]
     pub fn only(&self, case: &str, phase: &str) -> Self {
         Self {

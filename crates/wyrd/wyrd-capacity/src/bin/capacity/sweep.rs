@@ -1189,7 +1189,6 @@ async fn run_case(arguments: &[String], root: &Path) -> Result<u8, String> {
     let plan_arguments = Case::plan_arguments(&unit, &forwarded(category, &rest, profile)?);
     crate::start_benchmark()?;
     let context = Context {
-        level: Level::One,
         arguments: &plan_arguments,
         root,
     };

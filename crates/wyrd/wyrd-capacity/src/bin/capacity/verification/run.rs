@@ -3,25 +3,20 @@
 //! repetition measured.
 //!
 //! An L1 repetition is closed loop: N clients each send the next direct
-//! `verify` once the last answers, for the window. An L2 repetition is open
-//! loop: direct and background arrivals follow the [`Schedule`] through
-//! capacity, overload, and recovery while the benchmark snapshot is read at each phase
-//! boundary and every second of recovery, then the queue drains before the
-//! next repetition, so each starts from the same empty backlog.
+//! `verify` once the last answers, for the window; a paced step instead
+//! offers arrivals at its declared rate, and a queued step submits and
+//! drains its executions before the next window.
 //!
 //! Judged times are the server's `verification.direct` benchmark
 //! histograms: each execution's elapsed time and its residual after the
-//! union of its own Verifier blocks, in the cohort of the phase that
-//! admitted it, read once every request drained. Recovery's judged cohort
-//! is admitted after its grace (at most half of recovery); the grace's
-//! arrivals join overload's. The
-//! per-second recovery curve and the client round trips and remaining
-//! histograms are diagnostic.
+//! union of its own Verifier blocks, in the cohort of the window that
+//! admitted it, read once every request drained. The client round trips and
+//! remaining histograms are diagnostic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use wyrd_capacity::release_server::PEAK_SAMPLE_INTERVAL_MS;
 
@@ -31,12 +26,11 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use wyrd_benchmark::{BenchmarkSnapshot, Distribution, IntervalValue};
 use wyrd_capacity::capacity::{
-    Expected, NANOS_PER_MS, Population, RESPONSE_BYTE_STATS, ResourceWindow, Window,
-    binary_identity, driver_cpu_seconds, elapsed, process_cpu_seconds, reaped_worker_cpu,
-    release_binary,
+    Expected, NANOS_PER_MS, Population, RESPONSE_BYTE_STATS, Window, binary_identity, elapsed,
+    process_cpu_seconds, release_binary,
 };
 use wyrd_capacity::experiment::{
-    DRIVER_CORES, ExperimentError, Level, Phase, Reading, Repetition, Role, Step, Workload,
+    DRIVER_CORES, ExperimentError, Phase, Reading, Repetition, Role, Step, Workload,
 };
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing, Reply};
 use wyrd_capacity::profile::{ProfileMode, ProfileNote};
@@ -63,26 +57,16 @@ use crate::verification::workload::{
     AGENTS, ASSERT_VERIFIER, Application, Bound, CANONICAL_VERIFIER, Conversations, JUDGE_SLOT,
     JUDGE_VERIFIER, Ledger, SINGLE_VERIFIER, Tenant, canonical_context, connect, context, failing,
 };
-use crate::verification::{
-    ADMISSION_REFUSAL, APPLICATIONS, BACKLOG_LIMIT_SECONDS, CLIENTS, OVERHEAD_LIMIT_MS,
-    OVERHEAD_TAILS, PHASE_TIMINGS, RECOVERY_LIMIT, STAGES, Schedule,
-};
+use crate::verification::{CLIENTS, OVERHEAD_TAILS, PHASE_TIMINGS};
 
 /// The declared server process whose CPU each repetition sums.
 const PROCESS: &str = "wyrd-server";
-
-/// How often recovery reads the benchmark snapshot again.
-const POLL: Duration = Duration::from_secs(1);
 
 /// How often a drain reads the benchmark snapshot again.
 const DRAIN_POLL: Duration = Duration::from_millis(100);
 
 /// How long a drain is watched before it is recorded as unfinished.
 const DRAIN_WAIT: Duration = Duration::from_secs(90);
-
-/// Most open-loop arrivals in flight; a scheduled arrival beyond it is never
-/// sent and counts as missed, which invalidates the repetition.
-const MAX_IN_FLIGHT: usize = 8_192;
 
 /// The process outboxes a verification stages on: Scribe's and the Verifier
 /// submission outbox.
@@ -124,21 +108,8 @@ pub(crate) const MODEL_CASE: &str = "direct-verify-model";
 /// The benchmark case of a queued `submit`.
 const QUEUED_CASE: &str = "queued-verify";
 
-/// A `submit` request's arrival until it was staged.
-pub(crate) const SUBMIT: &str = "wyrd_verification_submit_seconds";
-
 /// A queued run's wait from claimable to claimed.
 pub(crate) const QUEUE_WAIT: &str = "wyrd_verification_queue_wait_seconds";
-
-/// Scribe's acknowledgement of a deduplicated retry; a benchmarked server
-/// records every other acknowledgement only as [`SCRIBE_WRITE`].
-pub(crate) const SCRIBE_ACK: &str = "bifrost_scribe_ack_seconds";
-
-/// Scribe's timing of one acknowledged append, its acknowledgement time.
-pub(crate) const SCRIBE_WRITE: &str = "bifrost.scribe.write";
-
-/// The series label of a staged submission.
-pub(crate) const STAGED: (&str, &str) = ("outcome", "staged");
 
 /// The series label of work that came from `submit`, which the server
 /// records as a `manual` execution origin.
@@ -301,8 +272,6 @@ pub(super) enum Op {
     /// Assert and two Agent checks, each Agent running one `code.run`
     /// between two model calls through the Gateway.
     Canonical,
-    /// `observe.submit`: staged for one queued execution.
-    Submit,
 }
 
 impl Op {
@@ -311,7 +280,6 @@ impl Op {
         match self {
             Self::Assert | Self::Verify | Self::Canonical => DIRECT_CASE,
             Self::Judge => MODEL_CASE,
-            Self::Submit => QUEUED_CASE,
         }
     }
 
@@ -330,7 +298,7 @@ impl Op {
     /// Governed provider exchanges one acknowledged call makes.
     const fn exchanges(self) -> u64 {
         match self {
-            Self::Assert | Self::Verify | Self::Submit => 0,
+            Self::Assert | Self::Verify => 0,
             Self::Judge => 1,
             Self::Canonical => 4,
         }
@@ -340,7 +308,7 @@ impl Op {
     /// the call.
     fn arrival(self, sequence: u64) -> (&'static str, serde_json::Value) {
         let inputs = match self {
-            Self::Verify | Self::Submit | Self::Judge => context(sequence),
+            Self::Verify | Self::Judge => context(sequence),
             Self::Assert | Self::Canonical => canonical_context(sequence),
         };
         (self.verifier(), inputs)
@@ -361,7 +329,7 @@ impl Op {
     /// The Verifier the call names.
     pub(super) const fn verifier(self) -> &'static str {
         match self {
-            Self::Verify | Self::Submit => ASSERT_VERIFIER,
+            Self::Verify => ASSERT_VERIFIER,
             Self::Judge => JUDGE_VERIFIER,
             Self::Assert => SINGLE_VERIFIER,
             Self::Canonical => CANONICAL_VERIFIER,
@@ -372,9 +340,7 @@ impl Op {
     /// judges it rather than an Assert.
     const fn requirements(self) -> &'static [(&'static str, bool)] {
         match self {
-            Self::Verify | Self::Submit => {
-                &[("a", false), ("b", false), ("c", false), ("d", false)]
-            }
+            Self::Verify => &[("a", false), ("b", false), ("c", false), ("d", false)],
             Self::Judge => &[("judged", true)],
             Self::Assert => &[("asserted", false)],
             Self::Canonical => &[("asserted", false), (AGENTS[0], true), (AGENTS[1], true)],
@@ -422,7 +388,7 @@ impl Op {
                 outcome.verdict == verdict
                     && matches!(&outcome.requirements[..], [only] if only.outcome == asserted)
             }
-            Self::Verify | Self::Submit => outcome.verdict == verdict,
+            Self::Verify => outcome.verdict == verdict,
             Self::Judge => {
                 let cited = outcome.requirements.iter().any(|requirement| {
                     requirement
@@ -666,16 +632,12 @@ impl Measured {
 
     /// Calls that answered, acknowledged or refused.
     fn answered(&self) -> u64 {
-        self.latencies_us.len() as u64 + self.errors.values().sum::<u64>()
+        self.latencies_us.len() as u64 + self.refused()
     }
 
-    /// Refusals other than `allowed`.
-    fn unexpected(&self, allowed: Option<&str>) -> u64 {
-        self.errors
-            .iter()
-            .filter(|(code, _)| Some(code.as_str()) != allowed)
-            .map(|(_, count)| count)
-            .sum()
+    /// Refused calls.
+    fn refused(&self) -> u64 {
+        self.errors.values().sum()
     }
 
     /// Client call-return percentile `q`, milliseconds.
@@ -710,17 +672,15 @@ impl Measured {
 }
 
 /// The Verification workload: one release server, one provisioned tenant,
-/// and the level's arrivals.
+/// and the run's arrivals.
 pub struct Bench {
-    /// The level, which picks closed- or open-loop work.
-    level: Level,
     /// Where the tenant's bundles and the server log land.
     logs: PathBuf,
     /// The running server, from `prepare` until `finish`.
     server: Option<LocalServer>,
     /// One application per client or rotation slot.
     states: Vec<WyrdState>,
-    /// The Verifiers the run's selected steps name beside the level's own.
+    /// The Verifiers the run's selected steps name beside the canonical one.
     bound: Bound,
     /// Every execution acknowledged so far, warmup included, which
     /// [`Workload::outstanding`] reads back.
@@ -803,20 +763,18 @@ impl Drop for Provider {
 }
 
 impl Bench {
-    /// A workload at `level` keeping its files under `logs`, binding the
+    /// A workload keeping its files under `logs`, binding the
     /// `bound` Verifiers, its language drivers profiled under `profile`;
     /// nothing starts until [`Workload::prepare`], which then starts only the
     /// drivers of the run's `languages`. Language drivers call the
     /// single-Assert Verifier when it is bound, else the canonical one.
     pub fn new(
-        level: Level,
         logs: PathBuf,
         bound: Bound,
         profile: Option<ProfileMode>,
         languages: BTreeSet<Language>,
     ) -> Self {
         Self {
-            level,
             logs,
             server: None,
             states: Vec::new(),
@@ -848,8 +806,8 @@ impl Bench {
     }
 
     /// Starts the release server through the guide and provisions the
-    /// tenant's applications for the level; L1 first starts the instant
-    /// local provider answering every conversation through
+    /// tenant's applications, after starting the instant local provider
+    /// that answers every conversation through
     /// [`Conversations::reply`].
     ///
     /// # Errors
@@ -858,14 +816,12 @@ impl Bench {
     /// failure.
     async fn start(&mut self) -> Result<(), ExperimentError> {
         std::fs::create_dir_all(&self.logs).map_err(ExperimentError::workload)?;
-        if self.level == Level::One {
-            let conversations = Arc::clone(&self.conversations);
-            self.provider = Some(
-                Provider::start(Arc::new(move |body: &[u8]| conversations.reply(body)))
-                    .await
-                    .map_err(ExperimentError::workload)?,
-            );
-        }
+        let conversations = Arc::clone(&self.conversations);
+        self.provider = Some(
+            Provider::start(Arc::new(move |body: &[u8]| conversations.reply(body)))
+                .await
+                .map_err(ExperimentError::workload)?,
+        );
         let binary = release_binary().map_err(ExperimentError::workload)?;
         let server = LocalServer::start(
             &binary,
@@ -877,10 +833,7 @@ impl Bench {
         let [setup] = server.tenants() else {
             return Err(ExperimentError::workload("setup provisioned one tenant"));
         };
-        let applications = match self.level {
-            Level::One => CLIENTS.iter().copied().max().unwrap_or(0),
-            Level::Two => APPLICATIONS,
-        };
+        let applications = CLIENTS.iter().copied().max().unwrap_or(0);
         let applications = usize::try_from(applications).map_err(ExperimentError::workload)?;
         let tenant = Box::pin(Tenant::provision(
             Some(&server),
@@ -1246,11 +1199,8 @@ impl Bench {
         );
         let refused = streamed
             .as_ref()
-            .map_or(0, |streamed| streamed.measured.unexpected(None));
-        repetition.set(
-            "errors",
-            Reading::count(measured.unexpected(None) + refused),
-        );
+            .map_or(0, |streamed| streamed.measured.refused());
+        repetition.set("errors", Reading::count(measured.refused() + refused));
         repetition.set("wrong", Reading::count(measured.wrong));
         repetition.set("lost_writes", lost_writes(&first, &last));
         if !observed_components(&population) {
@@ -1410,7 +1360,7 @@ impl Bench {
             );
         }
         repetition.set("wrong", Reading::missing(READ_BACK));
-        repetition.set("errors", Reading::count(measured.unexpected(None)));
+        repetition.set("errors", Reading::count(measured.refused()));
         repetition.set("lost_writes", lost_writes(&first, &last));
         repetition.set("drain_seconds", drained);
         repetition
@@ -1424,266 +1374,32 @@ impl Bench {
         self.owed.extend(measured.executions);
         Ok(repetition)
     }
-
-    /// One L2 repetition (or warmup): the [`Schedule`] of `step` over
-    /// `window`, open loop, then the drain that returns the queue to empty
-    /// and the window's direct server timings.
-    ///
-    /// # Errors
-    ///
-    /// Returns a workload error for an undeclared rate or a failed scrape.
-    async fn competing(
-        &self,
-        step: &Step,
-        window: Duration,
-    ) -> Result<Repetition, ExperimentError> {
-        let server = self.server()?;
-        let schedule = Schedule::of(step, window).map_err(ExperimentError::workload)?;
-        let states = Arc::new(self.states.clone());
-        let tallies: Arc<[[Mutex<Measured>; 2]; 3]> = Arc::default();
-        let admitted: Arc<[AtomicU64; 3]> = Arc::default();
-        let sequence = Arc::new(AtomicU64::new(0));
-        let before = timings(server).await?;
-        let first = scrape(server).await?;
-        let start = Instant::now();
-        let driver_before = driver_cpu_seconds();
-        let resources = ResourceWindow::open(server);
-        let backlog_start = backlog(&first);
-        let send = |op| {
-            let states = Arc::clone(&states);
-            let launch = move |next: u64| {
-                let state = states
-                    .get(usize::try_from(next).unwrap_or(0) % states.len().max(1))?
-                    .clone();
-                Some(async move { call(&state, op, next).await })
-            };
-            arrivals(
-                op,
-                schedule,
-                start,
-                launch,
-                Arc::clone(&tallies),
-                Arc::clone(&admitted),
-                Arc::clone(&sequence),
-            )
-        };
-        let (sent, observed) = tokio::join!(
-            async { tokio::join!(send(Op::Verify), send(Op::Submit)) },
-            observe(
-                server,
-                &schedule,
-                start,
-                (&first, &before),
-                (resources, driver_before)
-            ),
-        );
-        let (direct, background) = sent;
-        let (observed, resources, driver) = observed?;
-        let drain = drain(server, start + window).await?;
-        let used = resources.finish(
-            server,
-            window.as_secs_f64(),
-            [reaped_worker_cpu(&first), observed.reaped],
-        );
-
-        let tallies: [[Measured; 2]; 3] = std::array::from_fn(|stage| {
-            std::array::from_fn(|slot| lock(&tallies[stage][slot]).clone())
-        });
-        let owed: Vec<Expected<'_>> = STAGES
-            .iter()
-            .zip(admitted.iter())
-            .map(|(phase, count)| Expected {
-                boundary: DIRECT_TIMING,
-                outcome: COMPLETED,
-                case: DIRECT_CASE,
-                phase,
-                count: count.load(Ordering::Relaxed),
-            })
-            .collect();
-        let population = Population::collect(server, &before, &owed).await;
-        let ended = Ended {
-            snapshots: &observed.timings,
-        };
-        let mut repetition = Repetition {
-            seconds: window.as_secs_f64(),
-            processes: vec![PROCESS.to_owned()],
-            server_cpu_seconds: used.cpu_seconds,
-            peak_memory_bytes: used.peak_memory,
-            opening_memory_bytes: used.opening_memory,
-            memory_interval_ms: PEAK_SAMPLE_INTERVAL_MS,
-            driver_cpu_seconds: driver,
-            ..Repetition::default()
-        };
-        set_workers(
-            &mut repetition,
-            used.worker_cpu_seconds,
-            used.worker_peak_memory,
-        );
-        set_worker_churn(
-            &mut repetition,
-            &worker_events(&first),
-            &observed.worker_events,
-        );
-        let mut lateness = direct.lateness_ns.clone();
-        lateness.extend(&background.lateness_ns);
-        let answered: u64 = tallies.iter().flatten().map(Measured::answered).sum();
-        repetition.arrivals = Some(wyrd_capacity::experiment::Arrivals {
-            scheduled: direct.scheduled + background.scheduled,
-            sent: direct.sent + background.sent,
-            completed: answered,
-            missed: direct.missed + background.missed,
-            capped: None,
-            lateness_p99_us: Reading::percentile(&lateness, 0.99, 1e3).value,
-        });
-        population.validate(&mut repetition, "measured");
-        if !observed_components(&observed.whole) {
-            repetition.invalid.push(
-                "the verification runtime recorded no component observation in the window"
-                    .to_owned(),
-            );
-        }
-        let panicked = direct.panicked + background.panicked;
-        if panicked > 0 {
-            repetition
-                .invalid
-                .push(format!("{panicked} arrivals panicked before answering"));
-        }
-        if backlog_start > 0.0 {
-            repetition.invalid.push(format!(
-                "the repetition started with {backlog_start} queued items, not the drained initial state"
-            ));
-        }
-        let mut errors = 0;
-        for ((name, [verify, submit]), telemetry) in
-            STAGES.iter().zip(&tallies).zip(&observed.stages)
-        {
-            let allowed = (*name == "overload").then_some(ADMISSION_REFUSAL);
-            let unexpected = verify.unexpected(allowed) + submit.unexpected(allowed);
-            errors += unexpected;
-            repetition.set(&format!("{name}.errors"), Reading::count(unexpected));
-            repetition.set(&format!("{name}.wrong"), Reading::count(verify.wrong));
-            repetition.set(&format!("{name}.direct_p99_ms"), verify.percentile(0.99));
-            repetition.set(
-                &format!("{name}.submit_mean_ms"),
-                mean_ms(telemetry.histogram(SUBMIT, &[STAGED])),
-            );
-            repetition.set(
-                &format!("{name}.queue_wait_mean_ms"),
-                mean_ms(telemetry.histogram(QUEUE_WAIT, &[SUBMITTED])),
-            );
-            for tally in [verify, submit] {
-                if !tally.errors.is_empty() {
-                    repetition
-                        .observations
-                        .push(format!("{name} refusals by code: {:?}", tally.errors));
-                }
-            }
-        }
-        let [_, _, recovery_stage] = schedule.stages();
-        for name in STAGES {
-            repetition.set(
-                &format!("{name}.direct_overhead_p99_ms"),
-                overhead_p99(&population.only(DIRECT_CASE, name)),
-            );
-        }
-        let mut low = Duration::ZERO;
-        let mut recovered = None;
-        for (since, items) in &observed.ticks {
-            let second =
-                ended.overhead_p99(recovery_stage.start + low, recovery_stage.start + *since);
-            if second.value.is_some_and(|p99| p99 < OVERHEAD_LIMIT_MS) && *items <= observed.bound {
-                recovered = Some(since.as_secs_f64());
-                break;
-            }
-            low = *since;
-        }
-        repetition.set(
-            "recovery.seconds",
-            recovered.map_or_else(
-                || Reading::above(recovery_stage.length.as_secs_f64()),
-                Reading::exact,
-            ),
-        );
-        population.only(DIRECT_CASE, STAGES[0]).percentiles(
-            &mut repetition,
-            DIRECT_TIMING,
-            COMPLETED,
-            false,
-            &[("p50_ms", 0.5), ("p95_ms", 0.95), ("p99_ms", 0.99)],
-        );
-        for (name, items) in STAGES.iter().zip(observed.backlog) {
-            repetition.set(
-                &format!("{name}.backlog_seconds"),
-                schedule.backlog_seconds(items),
-            );
-        }
-        let [capacity, overload, _] = &tallies;
-        set_client(&mut repetition, &capacity[0]);
-        repetition.set(
-            "overload.admission_refusals",
-            Reading::count(
-                overload
-                    .iter()
-                    .map(|tally| tally.errors.get(ADMISSION_REFUSAL).copied().unwrap_or(0))
-                    .sum(),
-            ),
-        );
-        repetition.set("errors", Reading::count(errors));
-        let late: u64 = tallies.iter().flatten().map(|tally| tally.late).sum();
-        let acknowledged: u64 = tallies
-            .iter()
-            .flatten()
-            .map(|tally| tally.latencies_us.len() as u64)
-            .sum();
-        repetition.set("verifications", Reading::count(acknowledged - late));
-        repetition.set("verifications_after_window", Reading::count(late));
-        repetition.set(
-            "capacity.backlog_growth_seconds",
-            schedule.backlog_seconds(observed.backlog[0] - backlog_start),
-        );
-        repetition.set(
-            "recovery.backlog_growth_seconds",
-            schedule.backlog_seconds(observed.backlog[2] - backlog_start),
-        );
-        repetition.set("drain_seconds", drain);
-        let acks = acknowledgements(&observed.whole);
-        repetition.set(
-            "evidence_acks",
-            acks.as_ref()
-                .map_or_else(Reading::missing, |acks| Reading::count(acks.len())),
-        );
-        repetition.set("evidence_ack_mean_ms", mean_ms(acks));
-        Ok(repetition)
-    }
 }
 
 #[async_trait]
 impl Workload for Bench {
     /// Starts the release server through the guide and provisions the
-    /// tenant's applications: one per L1 client at the largest declared
-    /// count, or [`APPLICATIONS`] for the L2 rotation.
+    /// tenant's applications: one per client at the largest declared count.
     ///
     /// # Errors
     ///
     /// Returns a workload error for a start or provisioning failure. A
     /// started server is kept even when provisioning fails, so
     /// [`Workload::finish`] stops it; nothing is retried. Setup's own records
-    /// drain before an L1 warmup opens, so its window starts empty; what
+    /// drain before the first warmup opens, so its window starts empty; what
     /// outlasts [`DRAIN_WAIT`] still makes that window invalid.
     async fn prepare(&mut self) -> Result<(), ExperimentError> {
         self.start().await?;
-        if self.level == Level::One {
-            drain(self.server()?, Instant::now()).await?;
-        }
-        if self.level == Level::One && self.profile.is_some() {
+        drain(self.server()?, Instant::now()).await?;
+        if self.profile.is_some() {
             for language in self.languages.clone() {
                 self.foreign(language, self.driven).await?;
             }
         }
         Ok(())
     }
-    /// Drains the queue and outboxes, reads back every execution L1 was
-    /// acknowledged for ([`reconcile`]) within `left`, and adds what it
+    /// Drains the queue and outboxes, reads back every execution the
+    /// driver was acknowledged for ([`reconcile`]) within `left`, and adds what it
     /// found as `reconciliation` to the server's outstanding publication and
     /// maintenance work ([`LocalServer::outstanding`]); none before the
     /// server started. Once the readback holds, it publishes the memtables
@@ -1779,9 +1495,8 @@ impl Workload for Bench {
         note
     }
 
-    /// Runs `step` for `window`: direct calls or refilled submissions at
-    /// L1, the whole open-loop
-    /// sequence and its drain at L2. A warmup runs the same work.
+    /// Runs `step` for `window`: direct calls or refilled submissions. A
+    /// warmup runs the same work.
     ///
     /// # Errors
     ///
@@ -1795,12 +1510,10 @@ impl Workload for Bench {
         phase: Phase,
         window: Duration,
     ) -> Result<Repetition, ExperimentError> {
-        let measured = match self.level {
-            Level::One if step.text("op") == Some("submit") => {
-                Box::pin(self.queued(step, phase, window)).await?
-            }
-            Level::One => Box::pin(self.closed(step, phase, window)).await?,
-            Level::Two => return Box::pin(self.competing(step, window)).await,
+        let measured = if step.text("op") == Some("submit") {
+            Box::pin(self.queued(step, phase, window)).await?
+        } else {
+            Box::pin(self.closed(step, phase, window)).await?
         };
         if phase == Phase::Warmup {
             warmed(measured)
@@ -1835,254 +1548,6 @@ impl Workload for Bench {
             .map(|_| ())
             .map_err(ExperimentError::workload)
             .and(stopped)
-    }
-}
-
-/// One L2 repetition's benchmark timings and resource observations.
-struct Observed {
-    /// Each phase's benchmark timing interval, in [`STAGES`] order.
-    stages: [Population; 3],
-    /// Queued backlog items at each phase's end.
-    backlog: [f64; 3],
-    /// Each recovery read: its offset from recovery's start and the queued
-    /// backlog items then.
-    ticks: Vec<(Duration, f64)>,
-    /// The recovered backlog bound: capacity's backlog plus
-    /// [`BACKLOG_LIMIT_SECONDS`] of offered work.
-    bound: f64,
-    /// The whole window's benchmark timing interval.
-    whole: Population,
-    /// The server's timing snapshot at each read, by its planned offset
-    /// from the schedule's start, the start itself first.
-    timings: Vec<(Duration, BenchmarkSnapshot)>,
-    /// The server's reaped worker CPU in the scrape started just after the
-    /// resource window froze.
-    reaped: Option<f64>,
-    /// The worker lifecycle event totals in that scrape ([`worker_events`]).
-    worker_events: BTreeMap<String, f64>,
-}
-
-/// A window's completed direct executions, placed by when they ended: by
-/// the timing snapshots taken at its phase boundaries and recovery reads.
-struct Ended<'a> {
-    /// Each snapshot by its offset from the schedule's start.
-    snapshots: &'a [(Duration, BenchmarkSnapshot)],
-}
-
-impl Ended<'_> {
-    /// The executions recorded between the snapshots at `low` and `high`
-    /// after the schedule's start.
-    ///
-    /// # Errors
-    ///
-    /// Returns why there is no such interval: no snapshot was taken at
-    /// either offset, or the two cannot be differenced.
-    fn between(&self, low: Duration, high: Duration) -> Result<Population, String> {
-        let at = |offset: Duration| {
-            self.snapshots
-                .iter()
-                .find(|(taken, _)| *taken == offset)
-                .map(|(_, snapshot)| snapshot)
-                .ok_or_else(|| format!("no timing snapshot was taken at {offset:?}"))
-        };
-        Ok(Population::from_interval(at(high)?.since(at(low)?)?))
-    }
-
-    /// The p99, milliseconds, of the residuals of the executions that ended
-    /// between `low` and `high`; missing when one has no residual or the
-    /// interval is invalid.
-    fn overhead_p99(&self, low: Duration, high: Duration) -> Reading {
-        match self.between(low, high) {
-            Ok(population) => overhead_p99(&population),
-            Err(reason) => Reading::missing(reason),
-        }
-    }
-}
-
-/// The p99, milliseconds, of `population`'s completed direct residuals;
-/// missing when one has no residual, none completed, or the population is
-/// invalid.
-fn overhead_p99(population: &Population) -> Reading {
-    if let Some(reason) = population.invalid.first() {
-        return Reading::missing(reason.clone());
-    }
-    population
-        .residuals(DIRECT_TIMING, COMPLETED)
-        .map_or_else(Reading::missing, |residual| {
-            Reading::quantile(&residual, 0.99, NANOS_PER_MS)
-        })
-}
-
-/// Reads the benchmark snapshot at each phase boundary of
-/// `schedule` from `start`, and every [`POLL`] through recovery, keeping
-/// each recovery read's backlog for the recovery judgment; `first` is the
-/// pair read at the start. Freezes server CPU and returns the driver CPU
-/// since `driver_before` at the window's end, before its closing scrape.
-///
-/// # Errors
-///
-/// Returns a workload error for a failed scrape.
-async fn observe(
-    server: &LocalServer,
-    schedule: &Schedule,
-    start: Instant,
-    (_first, opened_timings): (&Metrics, &BenchmarkSnapshot),
-    (mut resources, driver_before): (ResourceWindow, Option<f64>),
-) -> Result<(Observed, ResourceWindow, Option<f64>), ExperimentError> {
-    let [_, overload, recovery] = schedule.stages();
-    let mut snapshots = vec![(Duration::ZERO, opened_timings.clone())];
-    tokio::time::sleep_until(start + overload.start).await;
-    let at_overload = scrape(server).await?;
-    snapshots.push((overload.start, timings(server).await?));
-    tokio::time::sleep_until(start + recovery.start).await;
-    let at_recovery = scrape(server).await?;
-    snapshots.push((recovery.start, timings(server).await?));
-    let backlog_capacity = backlog(&at_overload);
-    let bound = backlog_capacity + BACKLOG_LIMIT_SECONDS * schedule.offered();
-    let mut ticks = Vec::new();
-    let mut offset = recovery.start;
-    let mut driver = None;
-    let last_metrics = loop {
-        offset = (offset + POLL).min(schedule.window);
-        tokio::time::sleep_until(start + offset).await;
-        if offset >= schedule.window {
-            resources.freeze(server);
-            driver = elapsed(driver_before, driver_cpu_seconds());
-        }
-        let metrics = scrape(server).await?;
-        snapshots.push((offset, timings(server).await?));
-        ticks.push((offset.saturating_sub(recovery.start), backlog(&metrics)));
-        if offset >= schedule.window {
-            break metrics;
-        }
-    };
-    let interval = |from: usize, to: usize| {
-        Population::between(&snapshots[from].1, snapshots[to].1.clone())
-            .map_err(ExperimentError::workload)
-    };
-    let stages = [
-        interval(0, 1)?,
-        interval(1, 2)?,
-        interval(2, snapshots.len() - 1)?,
-    ];
-    let whole = interval(0, snapshots.len() - 1)?;
-    let observed = Observed {
-        backlog: [
-            backlog_capacity,
-            backlog(&at_recovery),
-            backlog(&last_metrics),
-        ],
-        ticks,
-        bound,
-        stages,
-        whole,
-        timings: snapshots,
-        reaped: reaped_worker_cpu(&last_metrics),
-        worker_events: worker_events(&last_metrics),
-    };
-    Ok((observed, resources, driver))
-}
-
-/// What one open-loop sender scheduled and sent.
-#[derive(Debug, Default)]
-struct Offered {
-    /// Arrivals the schedule planned.
-    scheduled: u64,
-    /// Arrivals sent.
-    sent: u64,
-    /// Planned arrivals never sent because [`MAX_IN_FLIGHT`] were pending.
-    missed: u64,
-    /// Arrivals that panicked before answering.
-    panicked: u64,
-    /// Each sent arrival's lateness behind its schedule, nanoseconds.
-    lateness_ns: Vec<u64>,
-}
-
-/// Sends `op` arrivals at each phase's rate of `schedule` from `start`,
-/// each the call `launch` builds for its sequence number, labelled with its
-/// admission phase, recording each answer into its schedule phase's tally
-/// and marking one after the window end late, counting each acknowledged
-/// direct call in `admitted` by its admission phase, and waits for every
-/// sent arrival to answer. An arrival whose wake comes at or after the
-/// window end, or for which `launch` has no state to call, is missed:
-/// nothing is admitted once measurement stopped.
-async fn arrivals<Fut>(
-    op: Op,
-    schedule: Schedule,
-    start: Instant,
-    launch: impl Fn(u64) -> Option<Fut>,
-    tallies: Arc<[[Mutex<Measured>; 2]; 3]>,
-    admitted: Arc<[AtomicU64; 3]>,
-    sequence: Arc<AtomicU64>,
-) -> Offered
-where
-    Fut: Future<Output = Result<bool, WyrdError>> + Send + 'static,
-{
-    let mut offered = Offered::default();
-    let mut tasks = JoinSet::new();
-    let slot = usize::from(op == Op::Submit);
-    let end = start + schedule.window;
-    let [_, _, recovery] = schedule.stages();
-    for (index, stage) in schedule.stages().into_iter().enumerate() {
-        let rate = match op {
-            Op::Assert | Op::Verify | Op::Judge | Op::Canonical => stage.direct_rate,
-            Op::Submit => stage.submit_rate,
-        };
-        for arrival in 0u32.. {
-            let offset = Duration::from_secs_f64(f64::from(arrival) / rate);
-            if offset >= stage.length {
-                break;
-            }
-            let at = start + stage.start + offset;
-            let phase = admission(recovery.start, recovery.length, index, stage.start + offset);
-            tokio::time::sleep_until(at).await;
-            offered.scheduled += 1;
-            while let Some(joined) = tasks.try_join_next() {
-                offered.panicked += u64::from(joined.is_err());
-            }
-            if tasks.len() >= MAX_IN_FLIGHT || Instant::now() >= end {
-                offered.missed += 1;
-                continue;
-            }
-            let next = sequence.fetch_add(1, Ordering::Relaxed);
-            let Some(call) = launch(next) else {
-                offered.missed += 1;
-                continue;
-            };
-            offered.lateness_ns.push(nanos(at.elapsed()));
-            let (tallies, admitted) = (Arc::clone(&tallies), Arc::clone(&admitted));
-            tasks.spawn(async move {
-                let called = Instant::now();
-                let outcome = with_benchmark_labels(op.case(), STAGES[phase], call).await;
-                let late = Instant::now() >= end;
-                if op == Op::Verify && outcome.is_ok() {
-                    admitted[phase].fetch_add(1, Ordering::Relaxed);
-                }
-                lock(&tallies[index][slot]).record(
-                    micros(called),
-                    outcome.as_ref().copied().map_err(WyrdError::code),
-                    late,
-                );
-            });
-            offered.sent += 1;
-        }
-    }
-    while let Some(joined) = tasks.join_next().await {
-        offered.panicked += u64::from(joined.is_err());
-    }
-    offered
-}
-
-/// The [`STAGES`] index of the admission phase of an arrival due `offset`
-/// after the start in schedule phase `index`: recovery's arrivals within its
-/// grace of its start at `recovery`, [`RECOVERY_LIMIT`] or half its `length`
-/// when shorter, join overload's cohort, so a short smoke recovery still
-/// judges a cohort.
-fn admission(recovery: Duration, length: Duration, index: usize, offset: Duration) -> usize {
-    if index == 2 && offset < recovery + RECOVERY_LIMIT.min(length / 2) {
-        1
-    } else {
-        index
     }
 }
 
@@ -2401,26 +1866,6 @@ where
         measured.judged(op, next, sample, returned, started.late);
     }
     measured
-}
-
-/// Makes arrival `sequence` as `op` through `state`, the Service's
-/// application lifetime, as one L2 arrival times it: Run, call, and
-/// judgment together.
-///
-/// # Errors
-///
-/// Returns the client's or server's refusal; a direct verdict other than the
-/// expected one ([`Op::expected`]) is `Ok(false)`, not an error.
-async fn call(state: &WyrdState, op: Op, sequence: u64) -> Result<bool, WyrdError> {
-    let run = state.run_for_card("model")?;
-    let observe = run.observe();
-    let (verifier, inputs) = op.arrival(sequence);
-    match op {
-        Op::Submit => observe.submit(verifier, inputs).await.map(|_| true),
-        Op::Assert | Op::Verify | Op::Judge | Op::Canonical => {
-            Ok(op.expected(sequence, &observe.verify(verifier, inputs).await?.outcome))
-        }
-    }
 }
 
 /// The canonical Agents whose requirement in `requirements` does not record
@@ -3102,7 +2547,7 @@ fn set_stream(
         "queued_unsent",
         Reading::count(scheduled.saturating_sub(sent)),
     );
-    repetition.set("queued_errors", Reading::count(measured.unexpected(None)));
+    repetition.set("queued_errors", Reading::count(measured.refused()));
     let held = admitted.saturating_sub(measured.late + settled);
     repetition.set("queued_outstanding", Reading::count(held));
     repetition.set("queued_seconds", Reading::exact(seconds));
@@ -3301,23 +2746,6 @@ pub(crate) fn mean_ms(distribution: Result<Distribution, String>) -> Reading {
     }
 }
 
-/// Every Scribe acknowledgement in `population`: each timed append and
-/// each deduplicated retry's histogram observation.
-///
-/// # Errors
-///
-/// Returns why neither was recorded: no timed append and the retry
-/// histogram's [`Population::histogram`] refusal (absent, or it refused a
-/// value), or the merge's range refusal when both exist.
-pub(crate) fn acknowledgements(population: &Population) -> Result<Distribution, String> {
-    let retries = population.histogram(SCRIBE_ACK, &[]);
-    match (population.elapsed(SCRIBE_WRITE, "success"), retries) {
-        (Some(mut appends), Ok(retries)) => appends.add(&retries).map(|()| appends),
-        (Some(appends), Err(_)) => Ok(appends),
-        (None, retries) => retries,
-    }
-}
-
 /// The runtime's component times over a window, largest total first: each
 /// [`BREAKDOWN`] histogram series and each direct execution phase part,
 /// keyed `family{label=value}` with the `wyrd_verification_` prefix and the
@@ -3400,11 +2828,6 @@ pub(crate) fn components(population: &Population, acknowledged: usize) -> Vec<St
             )
         })
         .collect()
-}
-
-/// Locks a tally, recovering one a panicking arrival poisoned.
-fn lock(tally: &Mutex<Measured>) -> std::sync::MutexGuard<'_, Measured> {
-    tally.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The start lateness a paced arrival may show before it counts as late,
@@ -3545,7 +2968,6 @@ mod tests {
                 let id = format!("direct-verify-assert{language}-r{rate}");
                 let declaration = crate::tests::declare(
                     wyrd_capacity::experiment::Engine::Verification,
-                    wyrd_capacity::experiment::Level::One,
                     &["--steps", &id],
                     crate::tests::HOST,
                     std::path::Path::new("."),
@@ -3610,7 +3032,6 @@ mod tests {
             ] {
                 let declaration = crate::tests::declare(
                     wyrd_capacity::experiment::Engine::Verification,
-                    wyrd_capacity::experiment::Level::One,
                     &["--steps", id],
                     crate::tests::HOST,
                     std::path::Path::new("."),
@@ -3693,10 +3114,7 @@ mod tests {
     use wyrd_capacity::release_server::ReleaseServerError;
     use wyrd_spec::error::WyrdError;
 
-    use super::{
-        ADMISSION_REFUSAL, Measured, Op, Pace, Reading, Repetition, Sample, admission, arrivals,
-    };
-    use crate::verification::Schedule;
+    use super::{Measured, Op, Pace, Reading, Repetition, Sample};
 
     /// The answer the provider gave `conversations` for one turn of canonical
     /// Agent `agent` on arrival `sequence`, with the tool result `tool` when
@@ -3927,7 +3345,7 @@ mod tests {
     /// Panics when a role, capture, or note is wrong.
     #[tokio::test]
     async fn client_captures_name_their_gaps() {
-        use wyrd_capacity::experiment::{Level, Role, Workload};
+        use wyrd_capacity::experiment::{Role, Workload};
         use wyrd_capacity::profile::ProfileMode;
 
         use super::Bench;
@@ -3949,7 +3367,6 @@ mod tests {
         };
         let directory = tempfile::tempdir().expect("directory");
         let mut bench = Bench::new(
-            Level::One,
             directory.path().join("logs"),
             crate::verification::workload::Bound::default(),
             Some(ProfileMode::Both),
@@ -4303,11 +3720,10 @@ mod tests {
         }
     }
 
-    /// Diagnostic means, acknowledgements, and components come from the
-    /// benchmark recorder's snapshots: the production submission, queue-wait,
-    /// and component histograms through the standard `metrics` interface,
-    /// and the timed Scribe appends and direct phases through their timing
-    /// parts, each observation counted once.
+    /// Diagnostic means and components come from the benchmark recorder's
+    /// snapshots: the production queue-wait and component histograms through
+    /// the standard `metrics` interface, and the direct phases through their
+    /// timing parts, each observation counted once.
     ///
     /// # Panics
     /// Panics when a benchmark observation is missing, counted twice, or its
@@ -4316,21 +3732,12 @@ mod tests {
     fn diagnostics_use_benchmark_distributions() {
         wyrd_benchmark::install().expect("the benchmark recorder installs");
         let before = wyrd_benchmark::snapshot();
-        metrics::histogram!(super::SUBMIT, "outcome" => "staged").record(0.000_2);
-        metrics::histogram!(super::SUBMIT, "outcome" => "refused").record(9.0);
         metrics::histogram!(super::QUEUE_WAIT, "origin" => "manual").record(0.000_3);
-        metrics::histogram!(super::SCRIBE_ACK).record(0.000_4);
+        metrics::histogram!(super::QUEUE_WAIT, "origin" => "other").record(9.0);
         metrics::histogram!("outbox_write_seconds", "outbox" => "scribe").record(0.000_05);
         metrics::histogram!("wyrd_verification_agent_phase_duration_seconds", "phase" => "run")
             .record(0.000_3);
         let span = tracing::Span::none();
-        wyrd_benchmark::record_timing(
-            &span,
-            super::SCRIBE_WRITE,
-            "success",
-            Duration::from_micros(400),
-            None,
-        );
         wyrd_benchmark::record_timing_parts(
             &span,
             super::DIRECT_TIMING,
@@ -4342,26 +3749,10 @@ mod tests {
         let population =
             wyrd_capacity::capacity::Population::between(&before, wyrd_benchmark::snapshot())
                 .expect("one process");
-        let acks = super::acknowledgements(&population);
-        assert_eq!(acks.as_ref().map(wyrd_benchmark::Distribution::len), Ok(2));
-        for (distribution, expected, samples) in [
-            (
-                population.histogram(super::SUBMIT, &[super::STAGED]),
-                0.2,
-                1,
-            ),
-            (
-                population.histogram(super::QUEUE_WAIT, &[super::SUBMITTED]),
-                0.3,
-                1,
-            ),
-            (acks, 0.4, 2),
-        ] {
-            let reading = super::mean_ms(distribution);
-            assert!(reading.above.is_some_and(|low| low < expected));
-            assert!(reading.value.is_some_and(|high| expected <= high));
-            assert_eq!(reading.samples, Some(samples));
-        }
+        let reading = super::mean_ms(population.histogram(super::QUEUE_WAIT, &[super::SUBMITTED]));
+        assert!(reading.above.is_some_and(|low| low < 0.3));
+        assert!(reading.value.is_some_and(|high| 0.3 <= high));
+        assert_eq!(reading.samples, Some(1));
         assert!(super::observed_components(&population));
         let components = super::components(&population, 1);
         assert_eq!(components.len(), 3, "{components:?}");
@@ -4842,7 +4233,7 @@ mod tests {
     /// or another SDK's driver would be profiled.
     #[test]
     fn a_profiled_case_profiles_its_server_and_sdk() {
-        use super::{Language, Level};
+        use super::Language;
         for (case, language) in [
             ("direct-verify-assert-r3000", Language::Rust),
             ("direct-verify-assert-python-r3000", Language::Python),
@@ -4858,11 +4249,10 @@ mod tests {
                     profile,
                 );
                 let context = crate::levels::Context {
-                    level: Level::One,
                     arguments: &arguments,
                     root: std::path::Path::new("."),
                 };
-                let base = super::super::tests::base(Level::One);
+                let base = super::super::tests::base();
                 let (_, bench) = super::super::hosted(&context, base).expect("it plans");
                 assert_eq!(bench.profile, mode, "{case} {profile:?}");
                 assert_eq!(bench.languages, [language].into(), "{case}");
@@ -5105,139 +4495,24 @@ mod tests {
         assert!(residual.above.is_some_and(|low| low < 0.1));
     }
 
-    /// Once a stalled call carries the clock past the window end, every
-    /// remaining due arrival is missed rather than admitted after the
-    /// measurement stopped, the planned count is kept, and the earlier
-    /// admission still answers into its tally.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an arrival is admitted after the end or one is lost.
-    #[tokio::test(start_paused = true)]
-    async fn arrivals_waking_after_the_end_are_missed() {
-        let schedule = Schedule {
-            window: Duration::from_secs(12),
-            direct_rate: 1.0,
-            submit_rate: 1.0,
-            overload_factor: 2.0,
-        };
-        let tallies: Arc<[[std::sync::Mutex<Measured>; 2]; 3]> = Arc::default();
-        let admitted: Arc<[AtomicU64; 3]> = Arc::default();
-        let offered = arrivals(
-            Op::Verify,
-            schedule,
-            tokio::time::Instant::now(),
-            |next| {
-                Some(async move {
-                    if next == 0 {
-                        tokio::time::advance(Duration::from_secs(13)).await;
-                    }
-                    Ok(true)
-                })
-            },
-            Arc::clone(&tallies),
-            Arc::clone(&admitted),
-            Arc::new(AtomicU64::new(0)),
-        )
-        .await;
-        assert_eq!((offered.scheduled, offered.sent), (14, 1));
-        assert_eq!(offered.missed, 13);
-        let answered: u64 = admitted
-            .iter()
-            .map(|count| count.load(Ordering::SeqCst))
-            .sum();
-        assert_eq!(answered, 1);
-    }
-
-    /// Dropping the scheduler mid-window, as a budget overrun or an
-    /// interrupt drops a repetition, admits nothing more and aborts every
-    /// call it sent, so no tally changes after the stop.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an arrival is admitted after the stop or a call outlives
-    /// it.
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_arrivals_admit_nothing_and_abort_their_calls() {
-        let schedule = Schedule {
-            window: Duration::from_secs(12),
-            direct_rate: 1.0,
-            submit_rate: 1.0,
-            overload_factor: 2.0,
-        };
-        let sequence = Arc::new(AtomicU64::new(0));
-        let live = Arc::new(());
-        let driving = arrivals(
-            Op::Verify,
-            schedule,
-            tokio::time::Instant::now(),
-            |_| {
-                let held = Arc::clone(&live);
-                Some(async move {
-                    std::future::pending::<()>().await;
-                    drop(held);
-                    Ok(true)
-                })
-            },
-            Arc::default(),
-            Arc::default(),
-            Arc::clone(&sequence),
-        );
-        let cut = tokio::time::timeout(Duration::from_millis(2_500), driving).await;
-        assert!(cut.is_err(), "the schedule outlasts the cut");
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        assert_eq!(
-            sequence.load(Ordering::SeqCst),
-            3,
-            "arrivals at 0, 1, and 2 s only"
-        );
-        assert_eq!(Arc::strong_count(&live), 1, "no call outlives the stop");
-    }
-
-    /// Arrivals keep their schedule phase's cohort except recovery's first
-    /// 30 s (half of a recovery shorter than 60 s), which join overload's,
-    /// so recovery is judged after its grace however late each call
-    /// completes.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an arrival lands in the wrong cohort.
-    #[test]
-    fn recovery_grace_arrivals_join_overload() {
-        let recovery = Duration::from_secs(100);
-        let second = Duration::from_secs(1);
-        let length = second * 100;
-        assert_eq!(admission(recovery, length, 0, second), 0);
-        assert_eq!(admission(recovery, length, 1, second * 99), 1);
-        assert_eq!(admission(recovery, length, 2, recovery + second * 29), 1);
-        assert_eq!(admission(recovery, length, 2, recovery + second * 30), 2);
-        let short = second * 15;
-        assert_eq!(admission(recovery, short, 2, recovery + second * 7), 1);
-        assert_eq!(admission(recovery, short, 2, recovery + second * 8), 2);
-    }
-
-    /// Answers count acknowledged and refused calls, only undeclared
-    /// refusals are unexpected, and an acknowledgement after the window end
+    /// Answers count acknowledged and refused calls, every refusal
+    /// of every code counts, and an acknowledgement after the window end
     /// stays answered while it is counted late; merging keeps every count.
     ///
     /// # Panics
     ///
     /// Panics when a tally miscounts.
     #[test]
-    fn tallies_separate_declared_admission_refusals() {
+    fn tallies_count_every_refusal_and_late_answer() {
         let mut measured = Measured {
             latencies_us: vec![100, 200],
-            errors: BTreeMap::from([
-                (ADMISSION_REFUSAL.to_owned(), 3),
-                ("WYRD_OTHER".to_owned(), 1),
-            ]),
+            errors: BTreeMap::from([("WYRD_BUSY".to_owned(), 3), ("WYRD_OTHER".to_owned(), 1)]),
             wrong: 1,
             late: 0,
             ..Measured::default()
         };
         assert_eq!(measured.answered(), 6);
-        assert_eq!(measured.unexpected(Some(ADMISSION_REFUSAL)), 1);
-        assert_eq!(measured.unexpected(None), 4);
+        assert_eq!(measured.refused(), 4);
         measured.merge(Measured {
             latencies_us: vec![300],
             errors: BTreeMap::new(),
@@ -5250,7 +4525,7 @@ mod tests {
         assert_eq!(measured.wrong, 3);
         assert_eq!((measured.late, measured.answered()), (2, 9));
         assert_eq!(measured.percentile(0.5).value, Some(0.2));
-        assert_eq!(measured.unexpected(None), 4);
+        assert_eq!(measured.refused(), 4);
     }
 
     /// Worker CPU counts every worker child's CPU inside the window, whether
@@ -5354,8 +4629,8 @@ mod tests {
         use tokio_util::sync::CancellationToken;
         use wyrd_capacity::capacity::{ResourceWindow, release_binary};
         use wyrd_capacity::experiment::{
-            ExperimentError, Level, Options, Phase, Record, Repetition, Step, Timing, Verdict,
-            Workload, run,
+            ExperimentError, Options, Phase, Record, Repetition, Step, Timing, Verdict, Workload,
+            run,
         };
         use wyrd_capacity::release_server::HostLoad;
 
@@ -5484,7 +4759,7 @@ mod tests {
         async fn the_measurement_path_agrees_with_independent_references() {
             wyrd_benchmark::install().expect("the benchmark recorder installs");
             let directory = tempfile::tempdir().expect("directory");
-            let mut declaration = declare(Level::One, &[], base(Level::One)).expect("L1 declares");
+            let mut declaration = declare(&[], base()).expect("L1 declares");
             declaration.selection = Some(vec![STEP.to_owned()]);
             declaration.timing = Timing {
                 warmup_seconds: 1,
@@ -5502,7 +4777,6 @@ mod tests {
             };
             let mut workload = Calibration {
                 bench: Bench::new(
-                    Level::One,
                     directory.path().join("logs"),
                     crate::verification::workload::Bound::default(),
                     None,

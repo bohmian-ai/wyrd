@@ -125,14 +125,15 @@ impl Engine {
     }
 }
 
-/// The experiment level: L1 isolated closed-loop work, or L2 open-loop
-/// competing work. Persisted as the integer 1 or 2.
+/// The experiment level a record was measured at, persisted as the integer 1
+/// or 2. Only [`Level::One`] runs; [`Level::Two`] keeps saved records
+/// readable under their own meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "u8", try_from = "u8")]
 pub enum Level {
-    /// Fast isolated work: 5 s warmup, 3 × 5 s, at most 5 minutes.
+    /// Isolated work.
     One,
-    /// Competing workload: 2 min warmup, 3 × 6 min, 20 to 30 minutes.
+    /// The retired competing workload of earlier records.
     Two,
 }
 
@@ -164,52 +165,17 @@ impl TryFrom<u8> for Level {
 }
 
 impl Level {
-    /// The level's fixed warmup, repetition, budget, and minimum durations.
+    /// The L1 durations outside the case protocol: 5 s warmup and 3 × 5 s
+    /// repetitions within 5 minutes.
     #[must_use]
-    pub const fn timing(self) -> Timing {
-        match self {
-            Self::One => Timing {
-                warmup_seconds: 5,
-                repetition_seconds: 5,
-                repetitions: REPETITIONS,
-                budget_seconds: 5 * 60,
-                minimum_seconds: 0,
-                phases: None,
-            },
-            Self::Two => Timing {
-                warmup_seconds: 120,
-                repetition_seconds: 360,
-                repetitions: REPETITIONS,
-                budget_seconds: 30 * 60,
-                minimum_seconds: 20 * 60,
-                phases: None,
-            },
-        }
-    }
-
-    /// The level's reduced smoke durations: one short discarded warmup and
-    /// one short measured repetition per step, within a bounded smoke
-    /// budget and no minimum. L2 windows stay long enough for every
-    /// capacity, overload, and recovery phase to admit each declared case.
-    #[must_use]
-    pub const fn smoke_timing(self) -> Timing {
-        match self {
-            Self::One => Timing {
-                warmup_seconds: 1,
-                repetition_seconds: 3,
-                repetitions: 1,
-                budget_seconds: 10 * 60,
-                minimum_seconds: 0,
-                phases: None,
-            },
-            Self::Two => Timing {
-                warmup_seconds: 3,
-                repetition_seconds: 36,
-                repetitions: 1,
-                budget_seconds: 15 * 60,
-                minimum_seconds: 0,
-                phases: None,
-            },
+    pub const fn timing() -> Timing {
+        Timing {
+            warmup_seconds: 5,
+            repetition_seconds: 5,
+            repetitions: REPETITIONS,
+            budget_seconds: 5 * 60,
+            minimum_seconds: 0,
+            phases: None,
         }
     }
 
@@ -334,7 +300,7 @@ impl Allowances {
 ///
 /// A smoke runs the same declaration, fixtures, steps, phases,
 /// measurement, validity, and record as a full run with a smaller fixture
-/// and [`Level::smoke_timing`]. It only shows the workflow runs: it judges
+/// and shorter durations. It only shows the workflow runs: it judges
 /// no performance criterion, so it is VALID or INVALID, never qualifies
 /// performance, and its records stay under `target/benchmarks/smoke/`; an
 /// L1 case smoke still judges correctness and integrity per window. A
@@ -365,7 +331,7 @@ pub struct Timing {
     pub repetitions: u8,
     /// Hard budget from the start of the clock to the end of drain.
     pub budget_seconds: u64,
-    /// Least elapsed time a complete run must take; zero when unbounded.
+    /// Least elapsed time an earlier L2 run had to take; always zero now.
     pub minimum_seconds: u64,
     /// The L1 case protocol's phase allowances, which [`run`] enforces as
     /// absolute phase deadlines; `None` for a run outside the protocol,
@@ -1001,8 +967,6 @@ pub struct Declaration {
     pub command: Invocation,
     /// The host.
     pub host: HostRecord,
-    /// Declaration-time refusals, such as a missing calibration.
-    pub refusals: Vec<Reason>,
     /// Full or smoke.
     pub mode: Mode,
 }
@@ -1013,11 +977,10 @@ const REQUIRED_CONTROLS: [&str; 3] = ["fixture", "limits", "workload"];
 impl Declaration {
     /// The reasons this declaration cannot admit a workload: missing
     /// question, steps, controls, metrics, or source; criteria naming
-    /// undeclared metrics or steps; a dirty source without override; and
-    /// declaration-time refusals.
+    /// undeclared metrics or steps; and a dirty source without override.
     #[must_use]
     pub fn refusals(&self) -> Vec<Reason> {
-        let mut reasons = self.refusals.clone();
+        let mut reasons = Vec::new();
         let mut refuse = |code: &str, message: String| reasons.push(Reason::new(code, message));
         if self.question.trim().is_empty() {
             refuse("declaration.missing", "no question is declared".to_owned());
@@ -2969,27 +2932,6 @@ where
             ),
         ));
     }
-    let complete = admitted
-        && validity.is_empty()
-        && declaration
-            .steps
-            .iter()
-            .filter(|step| step.kind == StepKind::Measured && declaration.selected(&step.id))
-            .all(|step| {
-                measured
-                    .get(&step.id)
-                    .is_some_and(|(reps, _)| reps.len() == usize::from(timing.repetitions))
-            });
-    if complete && elapsed < Duration::from_secs(timing.minimum_seconds) {
-        validity.push(Reason::new(
-            "duration.short",
-            format!(
-                "the complete run took {:.1}s, under its {}s minimum",
-                elapsed.as_secs_f64(),
-                timing.minimum_seconds
-            ),
-        ));
-    }
     let finished_at = Utc::now();
     let mut steps = judge(&declaration, measured, admitted);
     if timing.phases.is_none() {
@@ -3471,14 +3413,14 @@ fn summarize(declaration: &Declaration, repetitions: &[Repetition]) -> BTreeMap<
 /// Judges one criterion over a step's repetitions. A target reports met,
 /// missed or unsettled from its median repetition. A correctness or
 /// integrity criterion is met only when every repetition meets it, and is
-/// otherwise [`Outcome::Invalid`]. An L2 smoke judges no criterion: once
-/// its evidence is present, every criterion is inapplicable, so a smoke is
-/// only VALID or INVALID; a missing reading or an empty percentile
-/// population is [`Outcome::Invalid`] in both modes. Under the L1 case
-/// protocol, marked by its case `aggregate`, previous performance targets
-/// do not apply: a target keeps the aggregate the summary displays as its
-/// observation and is inapplicable once its per-window evidence and sample
-/// floors hold, while correctness and integrity criteria are judged per
+/// otherwise [`Outcome::Invalid`]. A smoke outside the L1 case protocol
+/// judges no criterion: once its evidence is present, every criterion is
+/// inapplicable, so that smoke is only VALID or INVALID; a missing reading
+/// or an empty percentile population is [`Outcome::Invalid`] in both modes.
+/// Under the L1 case protocol, marked by its case `aggregate`, previous
+/// performance targets do not apply: a target keeps the aggregate the
+/// summary displays as its observation and is inapplicable once its
+/// per-window evidence and sample floors hold, while correctness and integrity criteria are judged per
 /// window, in a case smoke too. A goal ([`Over::Each`]) is a current target:
 /// it is judged per window under every protocol but a smoke's, met only when
 /// every window meets it, missed when any misses it, and unsettled when
@@ -4754,7 +4696,8 @@ mod tests {
     use super::{
         Arrivals, Criterion, Declaration, Derive, Direction, Engine, ExperimentError, HostRecord,
         Invocation, Level, Metric, Mode, Op, Options, Outcome, Phase, Profiling, REPORT_HEADER,
-        Reading, Record, Repetition, Role, Source, Status, Step, Validity, Verdict, Workload, run,
+        Reading, Record, Repetition, Role, Source, Status, Step, Timing, Validity, Verdict,
+        Workload, run,
     };
     use crate::capacity::{Population, UNLABELLED};
     use crate::profile::fixture::{Sidecar, profiler};
@@ -4790,7 +4733,7 @@ mod tests {
             experiment: "direct-verify".to_owned(),
             level: Level::One,
             question: "How much server CPU and latency does direct verification add?".to_owned(),
-            timing: Level::One.timing(),
+            timing: Level::timing(),
             validity: Validity::default(),
             variables: BTreeMap::from([("clients".to_owned(), json!([1, 64]))]),
             controls: BTreeMap::from([
@@ -4841,7 +4784,6 @@ mod tests {
                 storage: "file:// temporary directory".to_owned(),
                 fingerprint: "test cpu, 32 CPU / 16 GiB, linux".to_owned(),
             },
-            refusals: Vec::new(),
             mode: Mode::Full,
         }
     }
@@ -5543,7 +5485,7 @@ Overloaded: do not compare languages here.
     async fn l1_windows_preserve_floors_and_budget() {
         let directory = tempfile::tempdir().expect("artifacts");
         let options = options(directory.path());
-        let timing = Level::One.timing();
+        let timing = Level::timing();
         assert_eq!(
             (
                 timing.warmup_seconds,
@@ -5580,7 +5522,7 @@ Overloaded: do not compare languages here.
 
         let mut smoke = windowed;
         smoke.mode = Mode::Smoke;
-        smoke.timing = Level::One.smoke_timing();
+        smoke.timing = smoke_timing();
         let mut workload = Scripted::always(&good());
         execute(
             smoke,
@@ -5616,13 +5558,12 @@ Overloaded: do not compare languages here.
     /// V3: warmup is called but never recorded, three repetitions keep
     /// their own differing percentiles, the L1 budget stops an overrun with
     /// partial evidence and unmeasured steps, an interruption stops
-    /// admission, a workload failure marks the repetition missing, and L2
-    /// enforces both its hard budget and its minimum duration.
+    /// admission, and a workload failure marks the repetition missing.
     ///
     /// # Panics
     ///
     /// Panics when warmup leaks into evidence, repetitions merge, or a
-    /// budget, minimum, interruption, or failure is not recorded honestly.
+    /// budget, interruption, or failure is not recorded honestly.
     #[tokio::test(start_paused = true)]
     async fn repetitions_exclude_warmup_and_bound_execution() {
         let directory = tempfile::tempdir().expect("artifacts");
@@ -5754,26 +5695,17 @@ Overloaded: do not compare languages here.
             Verdict::Valid,
             "later steps still measure"
         );
+    }
 
-        let mut two = declaration();
-        two.level = Level::Two;
-        two.timing = Level::Two.timing();
-        let mut short_run = two.clone();
-        short_run.selection = Some(vec!["op-64".to_owned()]);
-        short_run.timing.repetition_seconds = 300;
-        let mut short = Scripted::always(&good());
-        let record = record_timed(short_run, &mut short, &options).await;
-        assert!(
-            codes(&record).contains(&"duration.short"),
-            "one step takes 17 minutes: {:?}",
-            record.reasons
-        );
-        assert_eq!(record.steps[0].status, Status::Omitted);
-        let mut long = Scripted::always(&good());
-        long.stall = Duration::from_secs(200);
-        let record = record_timed(two, &mut long, &options).await;
-        assert!(codes(&record).contains(&"budget.exceeded"));
-        assert!(!codes(&record).contains(&"duration.short"));
+    /// One short warmup and repetition per step, outside the case protocol.
+    const fn smoke_timing() -> Timing {
+        Timing {
+            warmup_seconds: 1,
+            repetition_seconds: 3,
+            repetitions: 1,
+            budget_seconds: 10 * 60,
+            ..Level::timing()
+        }
     }
 
     /// Runs `declaration` with quiet host samples.
@@ -6447,7 +6379,7 @@ Overloaded: do not compare languages here.
         let options = options(&root.path().join("target"));
         let mut smoke = declaration();
         smoke.mode = Mode::Smoke;
-        smoke.timing = Level::One.smoke_timing();
+        smoke.timing = smoke_timing();
         smoke.selection = Some(vec!["op-64".to_owned()]);
         let mut short = good();
         short.set("p99_ms", Reading::exact(0.3).with_samples(40));
@@ -6491,7 +6423,7 @@ Overloaded: do not compare languages here.
         );
         let mut full = smoke.clone();
         full.mode = Mode::Full;
-        full.timing = Level::One.timing();
+        full.timing = Level::timing();
         let floored = execute(
             full,
             &mut Scripted::always(&short),

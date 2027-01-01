@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wyrd_capacity::experiment::{
-    Engine, ExperimentError, Level, Options, Phase, Record, Repetition, Status, Step, StepRecord,
+    Engine, ExperimentError, Mode, Options, Phase, Record, Repetition, Status, Step, StepRecord,
     Timing, Verdict, Workload, run,
 };
 use wyrd_capacity::release_server::{HostLoad, METRICS_PORT, Metrics};
@@ -264,29 +264,23 @@ async fn fresh_database() {
     pool.close().await;
 }
 
-/// Runs `engine`'s smoke-scale plan at `level` from `rest` through the
-/// shared runner with the wrapper's controls, three [`WINDOW`]s per L1 step,
+/// Runs `engine`'s smoke-scale plan from `rest` through the
+/// shared runner with the wrapper's controls, three [`WINDOW`]s per step,
 /// publishes the record, and reads it back. Each run starts from a
-/// [`fresh_database`], with the driver's benchmark recorder started as
-/// `l1`/`l2` start it.
+/// [`fresh_database`], with the driver's benchmark recorder started as an
+/// L1 case process starts it.
 ///
 /// # Panics
 ///
 /// Panics when another recorder is installed, the plan cannot be declared,
 /// the record does not read back unchanged, or the smoke is not VALID.
-async fn measured(
-    engine: Engine,
-    level: Level,
-    rest: &[&str],
-    directory: &std::path::Path,
-) -> Measured {
+async fn measured(engine: Engine, rest: &[&str], directory: &std::path::Path) -> Measured {
     crate::start_benchmark().expect("the only recorder");
     fresh_database().await;
     let root = repository();
     let mut arguments = line(rest);
     arguments.extend(["--smoke".to_owned(), "--allow-dirty".to_owned()]);
     let context = Context {
-        level,
         arguments: &arguments,
         root: &root,
     };
@@ -300,17 +294,15 @@ async fn measured(
         Engine::Gateway => gateway::plan(&context, base),
     }
     .expect("plan");
-    levels::smoke(&mut declaration);
-    if level == Level::One {
-        declaration.timing = Timing {
-            warmup_seconds: 1,
-            repetition_seconds: WINDOW.as_secs(),
-            repetitions: 3,
-            budget_seconds: 1_200,
-            minimum_seconds: 0,
-            phases: None,
-        };
-    }
+    declaration.mode = Mode::Smoke;
+    declaration.timing = Timing {
+        warmup_seconds: 1,
+        repetition_seconds: WINDOW.as_secs(),
+        repetitions: 3,
+        budget_seconds: 1_200,
+        minimum_seconds: 0,
+        phases: None,
+    };
     let observed = Arc::new(Mutex::new(Vec::new()));
     let mut workload = Controlled {
         inner: workload,
@@ -613,7 +605,7 @@ async fn engine_measurements_keep_boundaries_processes_and_windows() {
     let mut failures = Vec::new();
     let mut kept = Vec::new();
     for (engine, rest) in runs {
-        let run = measured(engine, Level::One, &rest, directory.path()).await;
+        let run = measured(engine, &rest, directory.path()).await;
         // A writes-parquet window pays for the staging and publication it
         // causes, so its server CPU is not proportional to its own requests;
         // the read and other engines' runs prove server-process accounting.
@@ -939,6 +931,67 @@ async fn l1_smoke_queued_agent() {
 #[ignore = "needs the release server and driver from `mise run bench:build` and Docker"]
 async fn l1_smoke_gateway() {
     let case = SmokeCase::run(Category::Gateway, "buffered-1kib-capture-metadata.c1").await;
+    assert_eq!(case.status, CaseStatus::Valid, "{:?}", case.reasons);
+    assert!(
+        case.recorded(),
+        "{:?}\n{}",
+        case.record.as_ref().err(),
+        case.table
+    );
+    assert_eq!(case.left_behind(), Vec::<String>::new());
+}
+
+/// A direct judge case answers VALID with every Gateway controlled wait
+/// its in-process model calls record read from the server in every window,
+/// so the wait diagnostics still reach the Verification reader.
+///
+/// `mise run test:benchmark:l1` after `mise run bench:build`, with Docker.
+///
+/// # Panics
+///
+/// Panics when the case is not VALID, a record is missing, a window lacks a
+/// wait, or cleanup is not confirmed.
+#[tokio::test]
+#[ignore = "needs the release server and driver from `mise run bench:build` and Docker"]
+async fn l1_smoke_verification_model() {
+    let case = SmokeCase::run(Category::Verification, "direct-verify-model-c1").await;
+    assert_eq!(case.status, CaseStatus::Valid, "{:?}", case.reasons);
+    assert!(
+        case.recorded(),
+        "{:?}\n{}",
+        case.record.as_ref().err(),
+        case.table
+    );
+    let kept = case.record.as_ref().expect("the recorded case");
+    let record = kept.record.as_ref().expect("the engine record");
+    let windows = &record.steps[0].repetitions;
+    assert!(!windows.is_empty(), "a measured window");
+    for window in windows {
+        for wait in gateway::run::WAITS {
+            let count = value(window, &format!("diagnostic.gateway.wait.{wait}.count"));
+            assert!(
+                count.as_ref().is_ok_and(|count| *count > 0.0),
+                "{wait}: {count:?}"
+            );
+        }
+    }
+    assert_eq!(case.left_behind(), Vec::<String>::new());
+}
+
+/// A seeded page case answers VALID, which its load allows only when the
+/// real Gateway calls and verifications it seeds become visible and every
+/// catalog statement reads back their known answers.
+///
+/// `mise run test:benchmark:l1` after `mise run bench:build`, with Docker.
+///
+/// # Panics
+///
+/// Panics when the case is not VALID, a record is missing, or cleanup is
+/// not confirmed.
+#[tokio::test]
+#[ignore = "needs the release server and driver from `mise run bench:build` and Docker"]
+async fn l1_smoke_reads_ui() {
+    let case = SmokeCase::run(Category::BifrostReads, "ui-sql/memtable-ui-c1").await;
     assert_eq!(case.status, CaseStatus::Valid, "{:?}", case.reasons);
     assert!(
         case.recorded(),

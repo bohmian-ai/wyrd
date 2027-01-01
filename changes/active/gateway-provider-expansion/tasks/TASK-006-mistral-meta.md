@@ -51,17 +51,24 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 Base: `2d5fbc8abde94517d2393f17e4b20b42b0fed2a0`. Pinned reader:
 `25287f079e5e89c937bc017d795c652301a009ee`. Final code commit:
-`a59646734edc91a78d6b61d614c6a3279bbf3918`; later commits change this file only.
+`284d9ed5ee607a99599b3e2d4df00fd313eb1068`, which merges main at
+`173ff5397fceaaf54c0ae51a9bb236579544e84c` with Grok; later commits change this
+file only.
 
 - **Meta authorization is absent.** Meta's terms forbid access through a gateway
   or proxy unless Meta authorizes it in writing, also with a tenant's own key. No
   such authorization is held or recorded here, so external activation is not
   permitted. The setup guide says to get it first, the adapter's documentation
   repeats it, and `wyrd init` never offers Meta. Wyrd does not check for it.
-- **Design.** `mistral` and `meta` leave the list of read-only identities; only
-  Grok stays on it. Each has its own binding over the shared Chat owner, Chat
-  Completions only and bearer only. DeepSeek now shares their credential and
-  client helpers, unchanged in behaviour.
+- **Merge with Grok.** All four built-ins are enabled, so nothing is read-only any
+  more. The code that refused a known but disabled built-in could no longer be
+  reached and is removed with its tests, rather than kept over an empty list.
+  `identities_another_server_stored_load_beside_a_working_tenant` still covers
+  rows another server stored, now for all four adapters. Grok's `store=false`,
+  encrypted reasoning check and fallback rules are as on main.
+- **Design.** Each of `mistral` and `meta` has its own binding over the
+  shared Chat owner, Chat Completions only and bearer only. DeepSeek and Grok
+  share their credential and client helpers, unchanged in behaviour.
 - **Item 1, Mistral.** Its request schema is closed and has no `stream_options`,
   which stock clients send, so the binding withholds it and refuses any option
   other than `include_usage`. `test_openai_client_finishes_a_mistral_tool_turn`
@@ -90,17 +97,17 @@ Base: `2d5fbc8abde94517d2393f17e4b20b42b0fed2a0`. Pinned reader:
   fails without the fix.
   `test_a_mistral_stream_that_finishes_with_error_is_recorded_as_failed` checks
   the stored call and its one attempt while a fallback model stands ready.
-- **Served contract.** `deployment_writes_publish_the_mistral_and_meta_adapters`
-  reads the served OpenAPI document: both deployment writes admit the two adapters
-  by name alone, Meta's carries the authorization caveat, and Grok's still says it
-  is refused.
+- **Served contract.** `deployment_writes_publish_every_built_in_adapter` reads
+  the served OpenAPI document: both deployment writes admit all four adapters by
+  name alone, and Meta's carries the authorization caveat.
 - **Setup.** `mistral_and_meta_are_put_without_a_document` and
-  `test_installed_cli_gateway_setup` cover both adapters.
+  `test_installed_cli_gateway_setup` cover both adapters; the latter runs the
+  packaged CLI over all four built-ins.
 - **Cutover.**
-  `mise run test:gateway:cutover 25287f079e a59646734e --enabled deepseek,mistral,meta`
+  `mise run test:gateway:cutover 25287f079e 284d9ed5ee --enabled deepseek,grok,mistral,meta`
   passed. Record:
-  `target/cutover/record-25287f079e-a59646734e-deepseek+meta+mistral-passed.json`,
-  SHA-256 `93ab6fe00891204c63a1ec3e8975201f91f4e9c31d539d6e3e5581739fb518e6`.
+  `target/cutover/record-25287f079e-284d9ed5ee-deepseek+grok+meta+mistral-passed.json`,
+  SHA-256 `a026a92366bbc536d30d480b6fff5f7db42e9a200d25dfd22cb11927935a1d47`.
 
 ### Limitations
 
@@ -118,33 +125,30 @@ Base: `2d5fbc8abde94517d2393f17e4b20b42b0fed2a0`. Pinned reader:
 
 ### Checks
 
-On the final code commit, or for Clippy on the identical tree just before it was
-committed:
+All on the final code commit:
 
 | Check | Result |
 |---|---|
-| Library tests of `wyrd-gateway` | 170 passed |
-| Rust journeys `chat_suppliers::` | 3 passed |
-| `test_gateway_openai_client.py`, after `py:setup` | 92 passed |
-| `test:principals:integration`, with the served contract test | passed |
-| `test:gateway:cutover` | passed |
-| Clippy `-D warnings`, all features and targets, of `wyrd-gateway`, `wyrd-cli`, `wyrd-testing` | passed |
-| `fmt:check`, `py:format:check`, `py:lints`, `py:typecheck` | passed |
-| `lint:workspace:governance` (base `2d5fbc8abd`) | passed |
-| `git diff --check 2d5fbc8abd HEAD` | clean |
-
-On `a2f0719e71`, and not repeated because the review fixes do not change what they
-cover:
-
-| Check | Result |
-|---|---|
-| Library tests of `wyrd-spec` and `wyrd-server-gateway`, with PG | 852 and 118 passed |
-| Rust journeys `identities::`, `deepseek::`, `resilience::` | 13 passed |
+| Library tests of `wyrd-spec` and `wyrd-gateway` | 1026 passed |
+| Library tests of `wyrd-server-gateway`, with PG | 118 passed |
+| Library tests of `wyrd-cli` | 78 passed |
+| Rust journeys `built_in::`, `chat_suppliers::`, `identities::` | 10 passed |
+| Rust journeys `resilience::`, which the merge also touched | 9 passed |
+| Served contract `pg_openapi_contract::` | 32 passed |
 | CLI `gateway_server_journey` | 6 passed |
+| `test_gateway_openai_client.py`, after `py:setup` | 104 passed |
 | `test_gateway_admin.py` | 11 passed |
-| `test:local-dev:journey`, run because `init.rs` and installed CLI behaviour changed | passed |
-| Clippy of `wyrd-spec` and `wyrd-server-gateway` | passed |
-| `codegen:check`, `docs:check` | passed |
+| `test_installed_cli_gateway_setup`, on rebuilt binaries and package | passed |
+| `test:principals:integration` | passed |
+| `test:gateway:cutover`, all four built-ins enabled | passed |
+| Clippy `-D warnings`, all features and targets, of `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, `wyrd-cli`, `wyrd-testing` | passed |
+| `codegen:check`, `docs:check`, `fmt:check` | passed |
+| `py:format:check`, `py:lints`, `py:typecheck` | passed |
+| `lint:workspace:governance` (base `173ff5397f`) | passed |
+| `git diff --check 173ff5397f HEAD` | clean |
+
+The full `test:local-dev:journey` passed on `a2f0719e71`, before the merge, and
+was not repeated. Of its tests only `test_installed_cli_gateway_setup` was rerun.
 
 ### Baseline
 

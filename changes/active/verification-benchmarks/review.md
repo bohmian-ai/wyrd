@@ -167,3 +167,8 @@ Open blocking findings returned to the writer:
 
 - **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
 - **Verdict:** `PASS` — All 3 Round 2 findings (R2-1, R2-2, R2-3) and all 7 original findings closed; zero production server crate changes; 283 focused tests + Clippy + fmt + `git diff --check` clean; Linux deferral for optimized builds, live sweeps, and profiler captures honored under maintainer exception.
+
+### TASK-004 Round 1 — `PASS` (`7e4f7ef77..f94ae8123`)
+
+- **Reviewer:** Codex Astra 6.3 medium (`$wyrd-task-review`, read-only)
+- **Verdict:** `PASS` — Zero blocking findings. Live L2 tasks, CLI dispatch, workloads, client queue, competing query, calibration, and stale references removed with no executable L2 path remaining; historical L1/L2 readers, comparison, and history eligibility preserved; pre- and post-removal debug smokes verified both surviving consumer paths (`direct-verify-model-c1` Gateway wait metrics and `ui-sql/memtable-ui-c1` real Gateway seeding + query validation); zero production server crate changes; 261 focused tests + Clippy + fmt + `deps.sh` + `check:workspace-hack` clean; Linux deferral for optimized `dist` builds and live sweeps honored.

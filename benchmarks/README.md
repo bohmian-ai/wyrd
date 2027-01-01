@@ -311,14 +311,20 @@ answers do, and every time runs from the scheduled send.
 A path is deployed once from `benchmarks/leaderboard/<path>/`, with every
 secret generated for the run. A wrong key must get a 401 and a working key
 without access to the model a 403, both before the provider receives
-anything. Then buffered runs, its logs drain, streaming runs, its logs
-drain, and the stack is removed before the next starts.
+anything. Then buffered runs and its records are reconciled in full,
+streaming runs and is reconciled the same way, and the stack is removed
+before the next starts. Streaming never starts after a buffered run that did
+not reconcile, so neither mode's backlog reaches the other.
 
 Each call's request id joins four accounts of it: the schedule, the
 provider's receipt, the checked answer and the gateway's persisted record. A
 gateway must send the provider its own credential and never a caller's key,
-and within 60 s of the load ending must hold exactly one record per call with
-the right caller, model, outcome, duration and tokens and no message body.
+and within 60 s of the last scheduled send must hold exactly one record per
+call with the right caller, model, outcome, duration and tokens and no
+message body. Wyrd must also report no active call and empty outboxes. Every
+path, the control included, must have asked the same questions in the same
+order.
+
 Records are read from where an operator reads them: Wyrd's through an
 authorized `bifrost.gateway.calls` query, the others' from PostgreSQL or the
 collector's file, never from a counter.
@@ -341,12 +347,14 @@ streaming table by mean added time to first content. Added time is the
 gateway's mean less the control's mean in the same run. Client p50 and p99
 stand beside the control's and are never subtracted.
 
-Records that differ in method version, workload, rate or clock get separate
-boards. A gateway with any fault, or whose control has one, is listed
+Records that differ in method version, workload, rate, clock, build,
+deployment or hardware get separate boards. Only the approved clock and rates
+rank. A gateway with any fault, or whose control has one, is listed
 unranked with each reason. Smoke and pilot records never rank, and a pilot's
 times are hidden. Two gateways whose means differ by less than 0.25 ms or
-three standard errors are `inconclusive` until passes in both orders agree;
-run the second with `--reversed` and give `--report` both records.
+three standard errors are `inconclusive` until two passes that visited the
+paths in opposite orders agree; run the second with `--reversed` and give
+`--report` both records.
 
 Memory is the peak sampled PSS of the whole stack: every 500 ms the collector
 sums `/proc/<pid>/smaps_rollup` over the gateway, its workers, databases and
@@ -360,7 +368,9 @@ The driver runs where the command does and starts agents over `ssh` on the
 other two. Each host needs this checkout and its built binaries at the same
 path; build once with `mise run bench:build:leaderboard` and copy. The gateway
 host has 16 vCPUs and 32 GiB, Docker and `python3`, and its agent needs
-root to read other users' `smaps_rollup`.
+root to read other users' `smaps_rollup`. The driver and provider hosts need
+at least 8 CPUs each, and a run that uses over 80% of 8 cores on either never
+ranks.
 
 A pilot prints its decision, recomputed whenever its record is read:
 
@@ -372,7 +382,8 @@ A pilot prints its decision, recomputed whenever its record is read:
 | `stop` | Half the rate also exceeded capacity |
 
 An official run, and a halved pilot, refuse a product whose version, images
-or configuration differ from the pilot's.
+or configuration differ from the pilot's, and a pilot made by another method
+version, clock or set of questions.
 
 ## Prerequisites
 

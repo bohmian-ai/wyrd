@@ -24,18 +24,18 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::Instant;
 use uuid::Uuid;
-use wyrd_capacity::release_server::{LocalServer, SERVER_URL};
+use wyrd_capacity::release_server::{LocalServer, SERVER_URL, metrics_port};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::gateway_admin::GatewayCapturePolicyWrite;
 use wyrd_client::gateway_credential::CredentialWriter;
 use wyrd_client::{Bifrost, Gateway, GlobalConfig, Principals, WyrdClient};
 use wyrd_spec::auth::{CreateServicePrincipalRequest, PermissionScope, ScopedRoleAssignment};
 
-use crate::leaderboard::client::Endpoint;
-use crate::leaderboard::corpus::{CALLERS, Corpus};
-use crate::leaderboard::provider::MODEL;
-use crate::leaderboard::record::{Log, Product, caller};
-use crate::leaderboard::{Path, Result};
+use crate::client::Endpoint;
+use crate::corpus::{CALLERS, Corpus};
+use crate::provider::MODEL;
+use crate::record::{Log, Product, caller};
+use crate::{Path, Result};
 
 /// Where the product configurations live, under the repository root.
 pub const CONFIGURATION: &str = "benchmarks/leaderboard";
@@ -157,7 +157,8 @@ struct WyrdConfiguration {
 impl Stack {
     /// A stack for `path` whose gateway calls the provider at
     /// `provider_url` with `credential`. Nothing is started yet, so a
-    /// failed [`Self::up`] can still be taken [`down`](Self::down).
+    /// failed or cancelled [`Self::up`] can still be taken
+    /// [`down`](Self::down).
     ///
     /// # Errors
     ///
@@ -242,6 +243,11 @@ impl Stack {
     /// Starts every service, waits until the gateway takes calls, creates
     /// its callers, and returns where to call it.
     ///
+    /// Nothing is undone on the way out: a failed start, or a cancelled one,
+    /// can leave containers, volumes, a network and a native server running.
+    /// The caller keeps the stack and must take it [`down`](Self::down)
+    /// however this ends.
+    ///
     /// # Errors
     ///
     /// Returns an error, with every secret blanked, when a service does not
@@ -252,7 +258,8 @@ impl Stack {
             .map_err(|error| self.secrets.redact(&error.to_string()).into())
     }
 
-    /// [`Self::up`] before its errors are redacted.
+    /// [`Self::up`] before its errors are redacted, leaving the same partial
+    /// deployment behind: its message may hold a secret.
     ///
     /// # Errors
     ///
@@ -351,6 +358,9 @@ impl Stack {
 
     /// Migrates and serves the shipped `wyrd-server`, then configures its
     /// gateway through the public API as a tenant administrator does.
+    ///
+    /// The server is kept in the stack as soon as it runs, so a refused or
+    /// cancelled configuration leaves it for [`Self::down`] to stop.
     ///
     /// # Errors
     ///
@@ -538,6 +548,27 @@ impl Stack {
             .collect()
     }
 
+    /// Whether the gateway holds no call or record it has yet to write. Wyrd
+    /// says so itself: no gateway call is active and the outboxes that feed
+    /// Scribe are empty. The others expose no such reading, so only their
+    /// persisted records can show they are complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Wyrd's metrics cannot be read or lack either
+    /// reading.
+    pub async fn drained(&self) -> Result<bool> {
+        if self.path != Path::Wyrd {
+            return Ok(true);
+        }
+        let url = format!("http://127.0.0.1:{}/metrics", metrics_port());
+        let exposed = reqwest::get(url).await?.error_for_status()?.text().await?;
+        let held = |family: &str| {
+            total(&exposed, family).ok_or_else(|| format!("wyrd-server reports no {family}"))
+        };
+        Ok(held("wyrd_gateway_active_calls")? + held("outbox_pending")? <= 0.0)
+    }
+
     /// Wyrd's persisted calls, through the authorized query client.
     ///
     /// # Errors
@@ -646,7 +677,12 @@ impl Stack {
 
     /// Stops and removes the whole stack and returns what is still there:
     /// nothing, unless teardown failed.
-    pub async fn down(mut self) -> Vec<String> {
+    ///
+    /// It removes whatever part of the stack exists, so it also cleans up
+    /// after a start that failed or was cancelled. Dropping this future
+    /// leaves the rest deployed: the caller keeps the stack until it has
+    /// returned, and calls it again after an interruption.
+    pub async fn down(&mut self) -> Vec<String> {
         let mut left = Vec::new();
         if let Some(wyrd) = self.wyrd.take() {
             let log = self.scratch.path().join("wyrd-server.log");
@@ -749,6 +785,18 @@ const fn disclosures(path: Path) -> &'static [&'static str] {
              stream's tokens, so its records cannot be reconciled.",
         ],
     }
+}
+
+/// The sum of every series of `family` in the Prometheus text `exposed`, or
+/// `None` when it has none.
+fn total(exposed: &str, family: &str) -> Option<f64> {
+    let values: Vec<f64> = exposed
+        .lines()
+        .filter_map(|line| line.strip_prefix(family))
+        .filter(|rest| rest.starts_with(['{', ' ']))
+        .filter_map(|rest| rest.rsplit(' ').next()?.parse().ok())
+        .collect();
+    (!values.is_empty()).then(|| values.iter().sum())
 }
 
 /// The normalized form of one `stored` record of `path`.
@@ -946,7 +994,7 @@ mod tests {
     use serde_json::json;
 
     use super::{normalize, wyrd_log};
-    use crate::leaderboard::Path;
+    use crate::Path;
 
     /// Each product's stored record yields the same account of a call, and
     /// a stored body is seen in the column that would hold it.

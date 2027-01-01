@@ -19,12 +19,13 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
+use wyrd_capacity::capacity::schedule::{Driven, Schedule, open_loop};
 
-use crate::gateway::run::micros;
-use crate::gateway::schedule::{Driven, Schedule, open_loop};
-use crate::leaderboard::corpus::{ANSWER_TOKENS, Corpus, INPUT_TOKENS};
-use crate::leaderboard::record::{Call, Workload};
-use crate::leaderboard::{Mode, Result};
+#[cfg(doc)]
+use crate::corpus::QUESTIONS;
+use crate::corpus::{ANSWER_TOKENS, Corpus, INPUT_TOKENS};
+use crate::record::{Call, Workload};
+use crate::{Mode, Result};
 
 /// Calls that may be in flight at once: over four times the 236 a 200/s
 /// load holds open, so the schedule is never throttled by its answers.
@@ -32,6 +33,9 @@ pub const IN_FLIGHT: usize = 1_024;
 
 /// Longest one call may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a call that outlived [`TIMEOUT`] failed with.
+pub const TIMED_OUT: &str = "timed out";
 
 /// Where a path takes calls, and who may make them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +69,16 @@ pub struct Client {
     corpus: Arc<Corpus>,
 }
 
+/// One offered load.
+pub struct Loaded {
+    /// What the driver did with the schedule.
+    pub driven: Driven,
+    /// Every sent call, in schedule order.
+    pub calls: Vec<Call>,
+    /// When the schedule stopped sending, whatever was still unanswered.
+    pub stopped: Instant,
+}
+
 /// The time an answer's first content arrived and the time it completed,
 /// or why it was not usable.
 type Answered = std::result::Result<[Instant; 2], String>;
@@ -93,6 +107,10 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error when a key or header name cannot be sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `question` is not below [`QUESTIONS`].
     fn request(
         &self,
         mode: Mode,
@@ -135,8 +153,7 @@ impl Client {
     }
 
     /// Offers `workload` in `mode`, calling `measuring` as the measured
-    /// window opens, and returns what the driver did and every sent call.
-    /// Returns once every call ended.
+    /// window opens, and returns once every call ended.
     ///
     /// # Panics
     ///
@@ -146,7 +163,7 @@ impl Client {
         mode: Mode,
         workload: &Workload,
         measuring: impl Future<Output = ()>,
-    ) -> (Driven, Vec<Call>) {
+    ) -> Loaded {
         let schedule = Schedule::new(
             [workload.warmup_seconds, workload.measured_seconds]
                 .map(|seconds| (workload.rate, Duration::from_secs(seconds)))
@@ -154,6 +171,7 @@ impl Client {
         );
         let start = Instant::now() + Duration::from_millis(50);
         let warmup = Duration::from_secs(workload.warmup_seconds);
+        let stopped = start + warmup + Duration::from_secs(workload.measured_seconds);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let tasks = Mutex::new(JoinSet::new());
         let loading = open_loop(
@@ -173,7 +191,10 @@ impl Client {
                     let request = client.request(mode, question, id, key).ok()?;
                     let sent = Instant::now();
                     let answered = client.answer(mode, question, request).await;
-                    let after = |at: Instant| micros(at.saturating_duration_since(scheduled));
+                    let after = |at: Instant| {
+                        let elapsed = at.saturating_duration_since(scheduled);
+                        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+                    };
                     let ended = Instant::now();
                     let ([first, done], error) = match answered {
                         Ok(times) => (times, None),
@@ -184,11 +205,13 @@ impl Client {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(Call {
                             id,
+                            scheduled_index: planned.index,
+                            question_index: question,
                             caller,
                             warmup,
-                            late_us: after(sent),
-                            first_us: after(first),
-                            done_us: after(done),
+                            late_ns: after(sent),
+                            first_ns: after(first),
+                            done_ns: after(done),
                             error,
                         });
                     Some(sent)
@@ -201,8 +224,13 @@ impl Client {
         };
         // An arrival due as the window opens is launched before it is observed.
         let (driven, ()) = tokio::join!(biased; loading, observing);
-        let calls = std::mem::take(&mut *calls.lock().unwrap_or_else(PoisonError::into_inner));
-        (driven, calls)
+        let mut calls = std::mem::take(&mut *calls.lock().unwrap_or_else(PoisonError::into_inner));
+        calls.sort_unstable_by_key(|call| call.scheduled_index);
+        Loaded {
+            driven,
+            calls,
+            stopped,
+        }
     }
 
     /// Sends `request` and reads its whole answer to `question`.
@@ -210,6 +238,10 @@ impl Client {
     /// # Errors
     ///
     /// Returns what made the answer unusable.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `question` is not below [`QUESTIONS`].
     async fn answer(
         &self,
         mode: Mode,
@@ -249,7 +281,7 @@ impl Client {
 /// A transport failure without its URL.
 fn describe(error: reqwest::Error) -> String {
     if error.is_timeout() {
-        return "timed out".to_owned();
+        return TIMED_OUT.to_owned();
     }
     error.without_url().to_string()
 }
@@ -289,13 +321,16 @@ fn usage(usage: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// A streamed answer read so far, whatever pieces it arrives in. Gateways
-/// may merge chunks, add fields and send comments; the text, finish, usage
-/// and ending must still be exact.
+/// A streamed answer read so far, whatever pieces it arrives in. An event is
+/// everything up to a blank line, and its data lines joined by newlines are
+/// one payload. Gateways may merge chunks, add fields and send comments; the
+/// framing, text, finish, usage and ending must still be exact.
 #[derive(Default)]
 struct Events {
     /// Bytes of a line still arriving.
     partial: Vec<u8>,
+    /// Data of an event no blank line has ended yet.
+    pending: Option<Vec<u8>>,
     /// Content so far.
     text: String,
     /// Whether the answer finished with `stop`.
@@ -307,38 +342,68 @@ struct Events {
 }
 
 impl Events {
-    /// Reads `bytes` and returns whether they completed any content.
+    /// Reads `bytes` and returns whether they completed an event that holds
+    /// content.
     ///
     /// # Errors
     ///
-    /// Returns an error for an event that is not a chat completion chunk,
-    /// reports an error, repeats the finish, misstates usage, or follows
-    /// the ending.
+    /// Returns an error for a line that is neither data nor a comment, and
+    /// for an event that is not a chat completion chunk, reports an error,
+    /// repeats the finish, misstates usage, or follows the ending.
     fn read(&mut self, bytes: &Bytes) -> std::result::Result<bool, String> {
         let mut content = false;
         for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
             self.partial.extend_from_slice(piece);
             if piece.ends_with(b"\n") {
                 let line = std::mem::take(&mut self.partial);
-                content |= self.line(line.trim_ascii_end())?;
+                content |= self.line(&line)?;
             }
         }
         Ok(content)
     }
 
-    /// Reads one line and returns whether it held content.
+    /// Reads one line, with or without its ending, and returns whether it
+    /// ended an event that holds content.
     ///
     /// # Errors
     ///
     /// As [`Self::read`].
     fn line(&mut self, line: &[u8]) -> std::result::Result<bool, String> {
-        let Some(data) = line.strip_prefix(b"data:") else {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return match self.pending.take() {
+                Some(data) => self.event(&data),
+                None => Ok(false),
+            };
+        }
+        if line.starts_with(b":") {
             return Ok(false);
-        };
+        }
+        let data = line
+            .strip_prefix(b"data:")
+            .ok_or_else(|| "a stream line is neither data nor a comment".to_owned())?;
+        let data = data.strip_prefix(b" ").unwrap_or(data);
+        match &mut self.pending {
+            Some(pending) => {
+                pending.push(b'\n');
+                pending.extend_from_slice(data);
+            }
+            None => self.pending = Some(data.to_vec()),
+        }
+        Ok(false)
+    }
+
+    /// Reads the whole `data` of one event and returns whether it holds
+    /// content.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    fn event(&mut self, data: &[u8]) -> std::result::Result<bool, String> {
         if self.done {
             return Err("the stream continued after [DONE]".to_owned());
         }
-        let data = data.trim_ascii();
         if data == b"[DONE]" {
             self.done = true;
             return Ok(false);
@@ -366,16 +431,23 @@ impl Events {
         Ok(!content.is_empty())
     }
 
-    /// Checks the ended stream against the `expected` text. Its last line
-    /// counts without a newline, as OpenAI's own clients read it: Kong ends
-    /// with a bare `data: [DONE]`.
+    /// Checks the ended stream against the `expected` text. Only a closing
+    /// `data: [DONE]` counts without the blank line that ends every other
+    /// event, as OpenAI's own clients read it: Kong sends it bare.
     ///
     /// # Errors
     ///
     /// Returns what the stream lacked.
     fn finish(mut self, expected: &str) -> std::result::Result<(), String> {
         let last = std::mem::take(&mut self.partial);
-        self.line(last.trim_ascii_end())?;
+        if !last.is_empty() {
+            self.line(&last)?;
+        }
+        match self.pending.take() {
+            None => {}
+            Some(data) if data == b"[DONE]" => _ = self.event(&data)?,
+            Some(_) => return Err("the stream ended inside an event".to_owned()),
+        }
         let missing = [
             (self.text == expected, "the answer's text is wrong"),
             (self.stopped, "the stream never finished"),
@@ -422,8 +494,9 @@ mod tests {
         events.finish("The plan").map(|()| first)
     }
 
-    /// Content counts as arrived only once its whole event has, however the
-    /// stream is cut, and a merged finish and usage is accepted.
+    /// Content counts as arrived only once the blank line ending its event
+    /// has, however the stream is cut. Comments, a merged finish and usage,
+    /// and a bare closing `[DONE]` are accepted.
     ///
     /// # Panics
     ///
@@ -431,10 +504,48 @@ mod tests {
     #[test]
     fn partial_frames_are_read_whole() {
         let text = stream(8_000, "data: [DONE]\n\n");
-        let complete = text.find("null}]}\n").unwrap() + 7;
+        // The second newline after the first content's data.
+        let complete = text.find("null}]}\n\n").unwrap() + 8;
         for size in [1, 7, 64, text.len()] {
             assert_eq!(read(&text, size), Ok(Some(complete / size)), "{size}");
             assert!(read(text.trim_end(), size).is_ok(), "a bare [DONE]");
+        }
+    }
+
+    /// A stream that loses the blank line between any two events, every data
+    /// line kept in order, is refused, as is a line that is not data.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a misframed stream is accepted.
+    #[test]
+    fn a_misframed_stream_is_refused() {
+        let text = stream(8_000, "data: [DONE]\n\n").replace('\r', "");
+        assert!(read(&text, 16).is_ok());
+        let separators: Vec<usize> = text
+            .match_indices("\n\ndata: ")
+            .map(|(at, _)| at)
+            .skip(1)
+            .collect();
+        assert_eq!(separators.len(), 3);
+        for at in separators {
+            let mut merged = text.clone();
+            merged.remove(at);
+            assert_eq!(
+                read(&merged, 16),
+                Err("a stream event is not JSON".to_owned()),
+                "separator at byte {at}"
+            );
+        }
+        for line in ["garbage", "event: message", " data: {}"] {
+            assert_eq!(
+                read(
+                    &text.replacen("\n\ndata: ", &format!("\n\n{line}\ndata: "), 1),
+                    16
+                ),
+                Err("a stream line is neither data nor a comment".to_owned()),
+                "{line}"
+            );
         }
     }
 
@@ -456,7 +567,7 @@ mod tests {
         );
         assert_eq!(
             refused(&stream(8_000, "data: [DON")),
-            "a stream event is not JSON"
+            "the stream ended inside an event"
         );
         assert_eq!(
             refused(&stream(8_000, "data: [DONE]\n\ndata: {}\n\n")),

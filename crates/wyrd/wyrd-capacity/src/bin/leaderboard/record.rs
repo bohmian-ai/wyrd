@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wyrd_capacity::experiment::{DRIVER_CORES, HostRecord, Source};
 
-use crate::leaderboard::corpus::{ANSWER_TOKENS, INPUT_TOKENS};
-use crate::leaderboard::memory::Memory;
-use crate::leaderboard::{Mode, Path, provider};
+use crate::corpus::{ANSWER_TOKENS, Corpus, INPUT_TOKENS};
+use crate::memory::Memory;
+use crate::{Mode, Path, client, provider};
 
 /// Version of the measuring method. Records of different versions never
 /// share a table.
@@ -25,13 +25,22 @@ pub const METHOD: u32 = 1;
 /// Longest a gateway may take after load stops to persist every call.
 pub const LOGGED_WITHIN_SECONDS: f64 = 60.0;
 
-/// Lateness past which a send is off schedule, microseconds.
-pub const ON_TIME_US: u64 = 5_000;
+/// The warmup and measured seconds of every pilot and official run.
+pub const CLOCK: [u64; 2] = [10, 30];
 
-/// Smallest fraction of sends that must be on schedule.
-pub const ON_TIME: f64 = 0.99;
+/// Requests per second the first pilot offers every path.
+pub const STARTING_RATE: f64 = 200.0;
 
-/// Largest fraction of its cores the driver or provider may use.
+/// Requests per second of the one pilot allowed after capacity fell short.
+pub const RETRY_RATE: f64 = STARTING_RATE / 2.0;
+
+/// Lateness past which a send or release is off schedule, nanoseconds.
+pub const ON_TIME_NS: u64 = 5_000_000;
+
+/// Most sends, or releases, in a hundred that may be off schedule.
+const LATE_IN_A_HUNDRED: u64 = 1;
+
+/// Largest fraction of its CPUs the driver or provider may use.
 pub const HEADROOM: f64 = 0.8;
 
 /// Largest difference between the first and last third of a measured
@@ -61,7 +70,7 @@ pub struct Machine {
     pub name: String,
     /// Its hardware and operating system.
     pub host: HostRecord,
-    /// SHA-256 of the `capacity` binary it ran.
+    /// SHA-256 of the `leaderboard` binary it ran.
     pub binary_sha256: String,
 }
 
@@ -116,17 +125,17 @@ impl Workload {
 /// One whole run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
+    /// This pass's own id, which no other pass shares.
+    pub id: Uuid,
     /// Version of the method that measured it.
     pub method: u32,
     /// Why it was made.
     pub kind: Kind,
-    /// Whether the paths ran in reversed order.
-    pub reversed: bool,
     /// The command that reproduces it.
     pub command: String,
     /// When it started.
     pub started_at: chrono::DateTime<chrono::Utc>,
-    /// Seconds from start through the last teardown.
+    /// Seconds from start until the record and both tables were written.
     pub elapsed_seconds: f64,
     /// Seconds of scheduled traffic within that.
     pub traffic_seconds: u64,
@@ -144,6 +153,28 @@ pub struct Record {
     pub pilot: Option<Followed>,
     /// Every path, in the order it ran.
     pub paths: Vec<PathRecord>,
+}
+
+/// The order a run visited its paths in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// Every path, in the order of [`Path::ALL`].
+    Forward,
+    /// Every path, in the opposite order.
+    Reversed,
+    /// Anything else, such as a run that stopped early.
+    Irregular,
+}
+
+impl std::fmt::Display for Order {
+    /// Writes the order's lowercase name.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Forward => "forward",
+            Self::Reversed => "reversed",
+            Self::Irregular => "irregular",
+        })
+    }
 }
 
 /// The pilot a run follows.
@@ -234,8 +265,8 @@ pub struct Run {
     pub receipts: Vec<Receipt>,
     /// The gateway's persisted account of every call.
     pub logs: Vec<Log>,
-    /// Seconds after load stopped until every answered call was logged;
-    /// `None` when some never were.
+    /// Seconds from the scheduled end of sending until every answered call
+    /// was logged, however late; `None` when some never were.
     pub logged_seconds: Option<f64>,
     /// Mean cores the driver used while measuring.
     pub driver_cores: f64,
@@ -247,21 +278,26 @@ pub struct Run {
     pub memory: Memory,
 }
 
-/// The client's account of one call. Times run from its scheduled send.
+/// The client's account of one call. Times run from its scheduled send, in
+/// nanoseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     /// Its request id.
     pub id: Uuid,
+    /// Its place in the schedule, warmup included.
+    pub scheduled_index: u64,
+    /// The question it asked.
+    pub question_index: usize,
     /// The caller that made it.
     pub caller: usize,
     /// Whether the discarded warmup sent it.
     pub warmup: bool,
-    /// How late it was sent, microseconds.
-    pub late_us: u64,
-    /// When its first content arrived, microseconds.
-    pub first_us: u64,
-    /// When its answer was complete, microseconds.
-    pub done_us: u64,
+    /// How late it was sent.
+    pub late_ns: u64,
+    /// When its first content arrived.
+    pub first_ns: u64,
+    /// When its answer was complete.
+    pub done_ns: u64,
     /// Why its answer was not usable.
     pub error: Option<String>,
 }
@@ -277,10 +313,10 @@ pub struct Receipt {
     pub credential: bool,
     /// Whether any header or the body held a caller's key.
     pub caller_secret: bool,
-    /// Whether its model and messages were exactly those sent.
-    pub exact: bool,
-    /// The most any part of its answer was released late, microseconds.
-    pub late_us: u64,
+    /// The question its model and messages were exactly, when they were any.
+    pub question_index: Option<usize>,
+    /// The most any part of its answer was released late, nanoseconds.
+    pub late_ns: u64,
 }
 
 /// The gateway's persisted account of one call.
@@ -319,11 +355,11 @@ impl Run {
         self.measured()
             .filter(|call| call.error.is_none())
             .map(|call| {
-                let us = match self.mode {
-                    Mode::Buffered => call.done_us,
-                    Mode::Streaming => call.first_us,
+                let ns = match self.mode {
+                    Mode::Buffered => call.done_ns,
+                    Mode::Streaming => call.first_ns,
                 };
-                us as f64 / 1e3
+                ns as f64 / 1e6
             })
             .collect()
     }
@@ -333,7 +369,7 @@ impl Run {
     pub fn completion_ms(&self) -> Vec<f64> {
         self.measured()
             .filter(|call| call.error.is_none())
-            .map(|call| call.done_us as f64 / 1e3)
+            .map(|call| call.done_ns as f64 / 1e6)
             .collect()
     }
 
@@ -356,40 +392,47 @@ impl Run {
         once as f64 / answered.len().max(1) as f64
     }
 
-    /// What kept the driver or provider from offering the schedule with
-    /// room to spare. These are the fixture's faults, never the product's.
+    /// What kept the driver or provider from offering the measured window of
+    /// `workload` on `machines` with room to spare. These are the fixture's
+    /// faults, never the product's. A measured call that was never sent
+    /// counts as late.
     #[must_use]
-    pub fn fixture_faults(&self) -> Vec<String> {
+    pub fn fixture_faults(&self, workload: &Workload, machines: &Machines) -> Vec<String> {
         let mut faults = Vec::new();
+        let owed = workload.calls()[1];
+        let measured: BTreeSet<Uuid> = self.measured().map(|call| call.id).collect();
+        let too_many = |late: u64| late * 100 > owed * LATE_IN_A_HUNDRED;
         let on_time = self
-            .calls
-            .iter()
-            .filter(|call| call.late_us <= ON_TIME_US)
-            .count() as f64
-            / self.scheduled.max(1) as f64;
-        if on_time < ON_TIME {
+            .measured()
+            .filter(|call| call.late_ns <= ON_TIME_NS)
+            .count() as u64;
+        let late = owed.saturating_sub(on_time);
+        if too_many(late) {
             faults.push(format!(
-                "{:.1}% of sends were within 5 ms of schedule",
-                on_time * 100.0
+                "{late} of {owed} sends were not within 5 ms of schedule"
             ));
-        }
-        for (role, cores) in [
-            ("driver", self.driver_cores),
-            ("provider", self.provider_cores),
-        ] {
-            if cores > HEADROOM * f64::from(DRIVER_CORES) {
-                faults.push(format!(
-                    "the {role} used {cores:.1} of its {DRIVER_CORES} cores"
-                ));
-            }
         }
         let late = self
             .receipts
             .iter()
-            .filter(|receipt| receipt.late_us > ON_TIME_US)
-            .count() as f64;
-        if late > (1.0 - ON_TIME) * self.receipts.len() as f64 {
-            faults.push(format!("the provider released {late} answers late"));
+            .filter(|receipt| receipt.id.is_some_and(|id| measured.contains(&id)))
+            .filter(|receipt| receipt.late_ns > ON_TIME_NS)
+            .count() as u64;
+        if too_many(late) {
+            faults.push(format!(
+                "the provider released {late} of {owed} answers over 5 ms late"
+            ));
+        }
+        for (role, cores, machine) in [
+            ("driver", self.driver_cores, &machines.driver),
+            ("provider", self.provider_cores, &machines.provider),
+        ] {
+            let usable = machine.usable_cores();
+            if cores > HEADROOM * usable as f64 {
+                faults.push(format!(
+                    "the {role} used {cores:.1} of the {usable} cores it can"
+                ));
+            }
         }
         faults
     }
@@ -408,14 +451,26 @@ impl Run {
 
     /// What is wrong with this load's calls and receipts, and with its logs
     /// when it went through a gateway.
-    fn faults(&self, path: Path, workload: &Workload) -> Vec<String> {
+    #[must_use]
+    pub fn faults(&self, path: Path, workload: &Workload) -> Vec<Fault> {
         let mut faults = Faults::default();
-        let owed: u64 = workload.calls().iter().sum();
-        let warmup = self.calls.iter().filter(|call| call.warmup).count() as u64;
-        if self.scheduled != owed
-            || self.calls.len() as u64 != owed
-            || warmup != workload.calls()[0]
-        {
+        let calls = self.judge_calls(workload, &mut faults);
+        self.judge_receipts(&calls, &mut faults);
+        if path != Path::Control {
+            self.judge_logs(&calls, workload, &mut faults);
+        }
+        faults.named()
+    }
+
+    /// Holds the sent calls to the schedule of `workload` and returns them by
+    /// request id. Every path, the control included, is held to the one
+    /// sequence [`Corpus::sequence`] fixes, so a gateway and a control that
+    /// both hold asked the same questions as the same callers in the same
+    /// order.
+    fn judge_calls(&self, workload: &Workload, faults: &mut Faults) -> BTreeMap<Uuid, &Call> {
+        let [warmup, measured] = workload.calls();
+        let owed = warmup + measured;
+        if self.scheduled != owed || self.calls.len() as u64 != owed {
             faults.add(format!(
                 "{} of {owed} scheduled calls were sent ({} missed, {} over the in-flight limit)",
                 self.calls.len(),
@@ -424,42 +479,61 @@ impl Run {
             ));
         }
         let mut calls: BTreeMap<Uuid, &Call> = BTreeMap::new();
+        let mut places = BTreeSet::new();
         for call in &self.calls {
             if calls.insert(call.id, call).is_some() {
                 faults.add("a request id was sent twice");
             }
+            let index = call.scheduled_index;
+            if index >= owed || !places.insert(index) || call.warmup != (index < warmup) {
+                faults.add("a call has no place of its own in the schedule");
+            }
+            if (call.question_index, call.caller) != Corpus::sequence(index) {
+                faults.add("a call left the scheduled sequence of questions and callers");
+            }
             if let Some(error) = &call.error {
-                faults.add(format!("a call failed: {error}"));
+                let fault = format!("a call failed: {error}");
+                if call.turned_away() {
+                    faults.strained(fault);
+                } else {
+                    faults.add(fault);
+                }
             }
         }
-        self.judge_receipts(&calls, &mut faults);
-        if path != Path::Control {
-            self.judge_logs(&calls, workload, &mut faults);
-        }
-        faults.named()
+        calls
     }
 
     /// Joins the provider's receipts to `calls`.
     fn judge_receipts(&self, calls: &BTreeMap<Uuid, &Call>, faults: &mut Faults) {
         let mut received: BTreeMap<Uuid, u64> = BTreeMap::new();
         for receipt in &self.receipts {
-            match receipt.id.filter(|id| calls.contains_key(id)) {
-                Some(id) => *received.entry(id).or_default() += 1,
-                None => faults.add("the provider received a call nobody scheduled"),
-            }
             if !receipt.credential {
                 faults.add("the provider received a call without its credential");
             }
             if receipt.caller_secret {
                 faults.add("a caller's key reached the provider");
             }
-            if !receipt.exact || receipt.mode != self.mode {
+            if receipt.question_index.is_none() || receipt.mode != self.mode {
                 faults.add("the provider received a changed request");
             }
+            let Some(call) = receipt.id.and_then(|id| calls.get(&id)) else {
+                faults.add("the provider received a call nobody scheduled");
+                continue;
+            };
+            *received.entry(call.id).or_default() += 1;
+            if receipt
+                .question_index
+                .is_some_and(|question| question != call.question_index)
+            {
+                faults.add("the provider received another question than the call asked");
+            }
         }
-        for id in calls.keys() {
+        for (id, call) in calls {
             match received.get(id) {
                 Some(1) => {}
+                None if call.turned_away() => {
+                    faults.strained("the provider never received a call");
+                }
                 None => faults.add("the provider never received a call"),
                 Some(_) => faults.add("the provider received a call more than once"),
             }
@@ -467,7 +541,8 @@ impl Run {
     }
 
     /// Joins the gateway's logs to `calls`, and compares each caller's
-    /// token totals with what it was answered.
+    /// token totals with what it was answered. A gateway may have answered
+    /// and accounted a call whose client had already given up on it.
     fn judge_logs(&self, calls: &BTreeMap<Uuid, &Call>, workload: &Workload, faults: &mut Faults) {
         let mut logged: BTreeMap<Uuid, u64> = BTreeMap::new();
         let mut accounted: BTreeMap<&str, [u64; 2]> = BTreeMap::new();
@@ -485,36 +560,24 @@ impl Run {
                 continue;
             };
             *logged.entry(call.id).or_default() += 1;
-            let totals = accounted.entry(&log.caller).or_default();
-            totals[0] += log.input_tokens;
-            totals[1] += log.output_tokens;
-            if log.caller != caller(call.caller) {
-                faults.add("a log names the wrong caller");
-            }
-            if log.model != provider::MODEL {
-                faults.add("a log names the wrong model");
-            }
-            if log.succeeded != call.error.is_none() {
-                faults.add("a log records the wrong outcome");
-            }
-            let taken = (call.done_us.saturating_sub(call.late_us)) as f64 / 1e3;
-            let floor = provider::COMPLETE.as_secs_f64() * 1e3;
-            if call.error.is_none()
-                && !(floor - CLOCK_SLACK_MS..=taken + CLOCK_SLACK_MS).contains(&log.duration_ms)
-            {
-                faults.add(format!(
-                    "a log's duration is wrong ({:.0} ms for a {taken:.0} ms call)",
-                    log.duration_ms
-                ));
+            log.judge(call, faults);
+            if !call.timed_out() {
+                let totals = accounted.entry(&log.caller).or_default();
+                totals[0] += log.input_tokens;
+                totals[1] += log.output_tokens;
             }
         }
         let mut answered: BTreeMap<String, u64> = BTreeMap::new();
-        for call in calls.values().filter(|call| call.error.is_none()) {
-            *answered.entry(caller(call.caller)).or_default() += 1;
-            match logged.get(&call.id) {
-                Some(1) => {}
-                None => faults.add("an answered call has no log"),
-                Some(_) => faults.add("an answered call is logged more than once"),
+        for call in calls.values() {
+            let times = logged.get(&call.id).copied().unwrap_or_default();
+            if times > 1 {
+                faults.add("a call is logged more than once");
+            }
+            if call.error.is_none() {
+                *answered.entry(caller(call.caller)).or_default() += 1;
+                if times == 0 {
+                    faults.add("an answered call has no log");
+                }
             }
         }
         for (caller, calls) in &answered {
@@ -526,11 +589,51 @@ impl Run {
                 faults.add("a caller's token totals are wrong");
             }
         }
-        if self
-            .logged_seconds
-            .is_none_or(|seconds| seconds > LOGGED_WITHIN_SECONDS)
+        match self.logged_seconds {
+            Some(seconds) if seconds <= LOGGED_WITHIN_SECONDS => {}
+            Some(seconds) => faults.strained(format!(
+                "logs were not complete within 60 s of the load ending, but after {seconds:.0} s"
+            )),
+            None => faults.add("logs were never complete after the load ended"),
+        }
+    }
+}
+
+impl Call {
+    /// Whether the client gave up waiting for its answer.
+    fn timed_out(&self) -> bool {
+        self.error.as_deref() == Some(client::TIMED_OUT)
+    }
+
+    /// Whether it failed the way a path out of capacity fails a call: too
+    /// slow to answer, or refused as too much or as unavailable. Any other
+    /// failure, a plain 500 included, proves no such thing.
+    fn turned_away(&self) -> bool {
+        self.timed_out() || matches!(self.error.as_deref(), Some("status 429" | "status 503"))
+    }
+}
+
+impl Log {
+    /// Holds this record to `call`, which it accounts for.
+    fn judge(&self, call: &Call, faults: &mut Faults) {
+        if self.caller != caller(call.caller) {
+            faults.add("a log names the wrong caller");
+        }
+        if self.model != provider::MODEL {
+            faults.add("a log names the wrong model");
+        }
+        if self.succeeded != call.error.is_none() && !call.timed_out() {
+            faults.add("a log records the wrong outcome");
+        }
+        let taken = call.done_ns.saturating_sub(call.late_ns) as f64 / 1e6;
+        let floor = provider::COMPLETE.as_secs_f64() * 1e3;
+        if call.error.is_none()
+            && !(floor - CLOCK_SLACK_MS..=taken + CLOCK_SLACK_MS).contains(&self.duration_ms)
         {
-            faults.add("logs were not complete within 60 s of the load ending");
+            faults.add(format!(
+                "a log's duration is wrong ({:.0} ms for a {taken:.0} ms call)",
+                self.duration_ms
+            ));
         }
     }
 }
@@ -541,23 +644,50 @@ pub fn caller(index: usize) -> String {
     format!("caller-{index}")
 }
 
-/// Distinct faults and how often each occurred.
+/// One thing wrong with a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    /// What it is, with how often when more than once.
+    what: String,
+    /// Whether running out of capacity fully explains it. Every other fault
+    /// is one of parity, logging, configuration or implementation.
+    pub capacity: bool,
+}
+
+impl std::fmt::Display for Fault {
+    /// Writes what is wrong.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.what)
+    }
+}
+
+/// Distinct faults, each with whether capacity explains it, and how often
+/// each occurred.
 #[derive(Default)]
-struct Faults(BTreeMap<String, u64>);
+struct Faults(BTreeMap<(String, bool), u64>);
 
 impl Faults {
-    /// Counts one occurrence of `fault`.
+    /// Counts one occurrence of `fault`, which capacity does not explain.
     fn add(&mut self, fault: impl Into<String>) {
-        *self.0.entry(fault.into()).or_default() += 1;
+        *self.0.entry((fault.into(), false)).or_default() += 1;
+    }
+
+    /// Counts one occurrence of `fault`, which a path out of capacity
+    /// causes.
+    fn strained(&mut self, fault: impl Into<String>) {
+        *self.0.entry((fault.into(), true)).or_default() += 1;
     }
 
     /// Every fault, with its count when it occurred more than once.
-    fn named(self) -> Vec<String> {
+    fn named(self) -> Vec<Fault> {
         self.0
             .into_iter()
-            .map(|(fault, count)| match count {
-                1 => fault,
-                _ => format!("{fault} (×{count})"),
+            .map(|((what, capacity), count)| Fault {
+                what: match count {
+                    1 => what,
+                    _ => format!("{what} (×{count})"),
+                },
+                capacity,
             })
             .collect()
     }
@@ -575,43 +705,68 @@ impl PathRecord {
     /// receipt or log out of place, or cleanup nobody confirmed. Empty only
     /// when the path did all the work the comparison requires.
     #[must_use]
-    pub fn faults(&self, mode: Mode, workload: &Workload) -> Vec<String> {
-        let mut faults: Vec<String> = self
-            .failure
-            .iter()
-            .map(|failure| format!("the path stopped early: {failure}"))
-            .collect();
-        faults.extend(
-            self.product
-                .unsupported
-                .iter()
-                .map(|feature| format!("unsupported: {feature}")),
-        );
+    pub fn faults(&self, mode: Mode, workload: &Workload) -> Vec<Fault> {
+        let mut faults = Faults::default();
+        if let Some(failure) = &self.failure {
+            faults.add(format!("the path stopped early: {failure}"));
+        }
+        for feature in &self.product.unsupported {
+            faults.add(format!("unsupported: {feature}"));
+        }
         if self.path != Path::Control {
-            for (refused, status) in [(Refused::InvalidKey, 401), (Refused::NoModelAccess, 403)] {
+            for (refused, status, fault) in [
+                (Refused::InvalidKey, 401, "an invalid key was not refused"),
+                (
+                    Refused::NoModelAccess,
+                    403,
+                    "a key without model access was not refused",
+                ),
+            ] {
                 let held = self.denials.iter().any(|denial| {
                     denial.refused == refused && denial.status == status && denial.receipts == 0
                 });
                 if !held {
-                    faults.push(match refused {
-                        Refused::InvalidKey => "an invalid key was not refused".to_owned(),
-                        Refused::NoModelAccess => {
-                            "a key without model access was not refused".to_owned()
-                        }
-                    });
+                    faults.add(fault);
                 }
             }
         }
-        match self.run(mode) {
-            Some(run) => faults.extend(run.faults(self.path, workload)),
-            None => faults.push(format!("no {mode} run")),
-        }
         match self.left_behind.as_deref() {
             Some([]) => {}
-            Some(left) => faults.push(format!("teardown left {}", left.join(", "))),
-            None => faults.push("teardown was not confirmed".to_owned()),
+            Some(left) => faults.add(format!("teardown left {}", left.join(", "))),
+            None => faults.add("teardown was not confirmed"),
         }
+        let ran = self.run(mode);
+        if ran.is_none() {
+            self.never_ran(mode, workload, &mut faults);
+        }
+        let mut faults = faults.named();
+        faults.extend(
+            ran.into_iter()
+                .flat_map(|run| run.faults(self.path, workload)),
+        );
         faults
+    }
+
+    /// Adds why there is no run in `mode`. Streaming never starts on a
+    /// gateway whose buffered run does not reconcile, so then it is missing
+    /// for capacity alone exactly when that run failed for capacity alone.
+    fn never_ran(&self, mode: Mode, workload: &Workload, faults: &mut Faults) {
+        let unreconciled = self
+            .run(Mode::Buffered)
+            .filter(|_| mode == Mode::Streaming && self.failure.is_none())
+            .map(|run| run.faults(self.path, workload))
+            .filter(|held| !held.is_empty());
+        match unreconciled {
+            Some(held) => {
+                let fault = "no streaming run: the buffered run before it did not reconcile";
+                if held.iter().all(|fault| fault.capacity) {
+                    faults.strained(fault);
+                } else {
+                    faults.add(fault);
+                }
+            }
+            None => faults.add(format!("no {mode} run")),
+        }
     }
 }
 
@@ -631,7 +786,10 @@ impl Record {
             for mode in Mode::ALL {
                 let found = self.path(path).map_or_else(
                     || vec!["was skipped".to_owned()],
-                    |record| record.faults(mode, &self.workload),
+                    |record| {
+                        let faults = record.faults(mode, &self.workload);
+                        faults.iter().map(ToString::to_string).collect()
+                    },
                 );
                 faults.extend(
                     found
@@ -643,6 +801,70 @@ impl Record {
         faults.into_iter().collect()
     }
 
+    /// The order its recorded paths actually ran in.
+    #[must_use]
+    pub fn order(&self) -> Order {
+        let ran: Vec<Path> = self.paths.iter().map(|path| path.path).collect();
+        if ran == Path::ALL {
+            Order::Forward
+        } else if ran.iter().rev().eq(&Path::ALL) {
+            Order::Reversed
+        } else {
+            Order::Irregular
+        }
+    }
+
+    /// Whether `other` measured the same thing: the same method, workload,
+    /// rate and clock, on the same builds, deployments and hardware. Only
+    /// then may their times stand on one board or confirm each other.
+    #[must_use]
+    pub fn comparable(&self, other: &Self) -> bool {
+        /// What one machine contributes: its hardware and driver build.
+        fn hosts(machines: &Machines) -> [(&HostRecord, &str); 3] {
+            [&machines.driver, &machines.gateway, &machines.provider]
+                .map(|machine| (&machine.host, machine.binary_sha256.as_str()))
+        }
+        let product = |record: &Self, path| record.path(path).map(|ran| ran.product.clone());
+        self.method == other.method
+            && self.kind == other.kind
+            && self.workload == other.workload
+            && self.source == other.source
+            && self.profile == other.profile
+            && self.features == other.features
+            && hosts(&self.machines) == hosts(&other.machines)
+            && Path::ALL
+                .into_iter()
+                .all(|path| product(self, path) == product(other, path))
+    }
+
+    /// What about its method, clock or rate was never approved. The first
+    /// pilot runs at [`STARTING_RATE`] and only a retry at [`RETRY_RATE`];
+    /// an official run takes the rate its pilot froze.
+    fn unapproved(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.method != METHOD {
+            reasons.push(format!("measured by method {}, not {METHOD}", self.method));
+        }
+        let workload = &self.workload;
+        if [workload.warmup_seconds, workload.measured_seconds] != CLOCK {
+            reasons.push("its clock is not 10 s of warmup and 30 s measured".to_owned());
+        }
+        let followed = self.pilot.as_ref().map(|pilot| pilot.rate);
+        let retried = followed == Some(RETRY_RATE) && workload.rate == RETRY_RATE;
+        let approved = match self.kind {
+            // Never held to a rate: it never ranks.
+            Kind::Smoke => true,
+            Kind::Pilot => retried || (followed.is_none() && workload.rate == STARTING_RATE),
+            Kind::Official => {
+                retried || (followed == Some(STARTING_RATE) && workload.rate == STARTING_RATE)
+            }
+        };
+        if !approved {
+            reasons.push("no pilot validated this rate".to_owned());
+        }
+        reasons
+    }
+
     /// Why this run's setup may never rank, whatever it measured.
     #[must_use]
     pub fn ineligible(&self) -> Vec<String> {
@@ -650,14 +872,10 @@ impl Record {
         match self.kind {
             Kind::Smoke => reasons.push("smoke: local proof of the workflow".to_owned()),
             Kind::Pilot => reasons.push("pilot: rankings are hidden".to_owned()),
-            Kind::Official => {
-                let validated = self.pilot.as_ref().map(|pilot| pilot.rate);
-                if validated != Some(self.workload.rate) {
-                    reasons.push("no pilot validated this rate".to_owned());
-                }
-            }
+            Kind::Official => {}
         }
         if self.kind != Kind::Smoke {
+            reasons.extend(self.unapproved());
             reasons.extend(self.machines.unfit());
             if self.source.commit.is_empty() || self.source.dirty {
                 reasons.push("the source is not one clean commit".to_owned());
@@ -667,6 +885,14 @@ impl Record {
             }
         }
         reasons
+    }
+}
+
+impl Machine {
+    /// Cores the `leaderboard` process can use here: its worker threads, or
+    /// the host's CPUs when there are fewer.
+    fn usable_cores(&self) -> usize {
+        usize::from(DRIVER_CORES).min(self.host.logical_cpus)
     }
 }
 
@@ -704,11 +930,19 @@ impl Machines {
                 gateway.memory_bytes >> 30
             ));
         }
+        for (role, machine) in [("driver", &self.driver), ("provider", &self.provider)] {
+            if machine.host.logical_cpus < usize::from(DRIVER_CORES) {
+                unfit.push(format!(
+                    "the {role} host has {} CPUs, fewer than the {DRIVER_CORES} it needs",
+                    machine.host.logical_cpus
+                ));
+            }
+        }
         if all
             .iter()
             .any(|machine| machine.binary_sha256 != self.driver.binary_sha256)
         {
-            unfit.push("the hosts ran different capacity binaries".to_owned());
+            unfit.push("the hosts ran different leaderboard binaries".to_owned());
         }
         unfit
     }
@@ -733,11 +967,11 @@ pub fn percentile(values: &[f64], quantile: f64) -> f64 {
 
 /// The workload `corpus` offers at `rate`.
 pub fn workload(
-    corpus: &crate::leaderboard::corpus::Corpus,
+    corpus: &Corpus,
     rate: f64,
     [warmup_seconds, measured_seconds]: [u64; 2],
 ) -> Workload {
-    use crate::leaderboard::corpus::{CALLERS, QUESTIONS, TOKENIZER};
+    use crate::corpus::{CALLERS, QUESTIONS, TOKENIZER};
     let sizes: Vec<usize> = (0..QUESTIONS)
         .flat_map(|question| [Uuid::nil(), Uuid::max()].map(|id| corpus.messages(question, id)))
         .map(|messages| {

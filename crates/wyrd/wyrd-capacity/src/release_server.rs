@@ -870,13 +870,14 @@ impl LocalServer {
         result.map(|()| started.elapsed().as_secs_f64())
     }
 
-    /// Signals the process and reaps it.
+    /// Signals the process and reaps it. It stays owned until it is reaped,
+    /// so dropping this future, or a failure, leaves it to [`Drop`].
     ///
     /// # Errors
     ///
     /// Returns an error for an unsuccessful exit or a kill after the grace.
     async fn terminate(&mut self) -> Result<()> {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
         Command::new("kill")
@@ -885,6 +886,7 @@ impl LocalServer {
         let deadline = Instant::now() + STOP_GRACE;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
+                self.child = None;
                 return if status.success() {
                     Ok(())
                 } else {
@@ -895,6 +897,7 @@ impl LocalServer {
         }
         child.kill()?;
         child.wait()?;
+        self.child = None;
         Err(format!("wyrd-server did not exit within {}s", STOP_GRACE.as_secs()).into())
     }
 

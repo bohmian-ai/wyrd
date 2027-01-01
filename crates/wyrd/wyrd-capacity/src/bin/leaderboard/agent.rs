@@ -1,6 +1,6 @@
 //! The processes that run the gateway and the provider for the driver.
 //!
-//! Each is this same binary as `capacity leaderboard agent`, started here
+//! Each is this same binary as `leaderboard agent`, started here
 //! or over `ssh` on another host, taking one JSON [`Command`] a line on
 //! stdin and answering each with one JSON line on stdout. A smoke and a
 //! Linux run therefore differ only in where the agents start. An agent
@@ -9,6 +9,7 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path as FilePath, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,20 +18,22 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, Lines,
+};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::Instant;
 use uuid::Uuid;
 use wyrd_capacity::experiment::HostRecord;
 use wyrd_capacity::release_server::{Host, self_cpu_seconds};
 
-use crate::leaderboard::client::Endpoint;
-use crate::leaderboard::corpus::Corpus;
-use crate::leaderboard::memory::{self, Collector, Memory};
-use crate::leaderboard::provider::Provider;
-use crate::leaderboard::record::{LOGGED_WITHIN_SECONDS, Log, Machine, Product};
-use crate::leaderboard::stack::{Stack, sha256_file};
-use crate::leaderboard::{Path, Result};
+use crate::client::Endpoint;
+use crate::corpus::Corpus;
+use crate::memory::{self, Collector, Memory};
+use crate::provider::Provider;
+use crate::record::{LOGGED_WITHIN_SECONDS, Log, Machine, Product};
+use crate::stack::{Stack, sha256_file};
+use crate::{Path, Result};
 
 /// Longest any one command may take: a gateway's first start migrates its
 /// database.
@@ -39,6 +42,11 @@ const ANSWER_WITHIN: Duration = Duration::from_mins(8);
 /// Longest an agent may take to remove its stack and exit once its driver
 /// is done with it.
 const EXIT_WITHIN: Duration = Duration::from_mins(2);
+
+/// How long after load stops a gateway's records are still waited for. Past
+/// [`LOGGED_WITHIN_SECONDS`] they are late; only waiting on tells a backlog
+/// from records that were lost.
+const LOGS_GIVEN_UP_SECONDS: f64 = 2.0 * LOGGED_WITHIN_SECONDS;
 
 /// Pause between two reads of a gateway's persisted records.
 const LOG_POLL: Duration = Duration::from_millis(500);
@@ -79,14 +87,14 @@ pub enum Command {
         /// Its length.
         seconds: u64,
     },
-    /// Waits until each of `calls` is persisted; answers the seconds that
-    /// took, or null when they were not within the allowed time.
+    /// Waits until the gateway has nothing left to write and each of `calls`
+    /// is persisted; answers a [`Logged`].
     AwaitLogs {
         /// The request ids.
         calls: Vec<Uuid>,
+        /// Seconds since the load was scheduled to stop.
+        stopped_for: f64,
     },
-    /// Every persisted record.
-    Logs,
     /// Removes the gateway; answers what is left behind.
     Remove,
     /// Proves the memory collector on this host; answers the increases it
@@ -114,6 +122,16 @@ pub struct Observed {
     pub memory: Memory,
 }
 
+/// What a gateway persisted.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Logged {
+    /// Seconds from the scheduled end of sending until every awaited call
+    /// was persisted, or `None` when some never were.
+    pub seconds: Option<f64>,
+    /// Every record it then held, of this load and any earlier one.
+    pub logs: Vec<Log>,
+}
+
 /// This machine and binary.
 ///
 /// # Errors
@@ -133,12 +151,12 @@ struct Agent {
     root: PathBuf,
     /// The provider, once asked to serve.
     provider: Option<Provider>,
-    /// The deployed gateway.
+    /// The deployed gateway, until its teardown was carried out.
     stack: Option<Stack>,
 }
 
 /// Answers commands from stdin until it closes, then removes any stack
-/// still deployed.
+/// still deployed, one being started or removed included.
 ///
 /// # Errors
 ///
@@ -150,30 +168,9 @@ pub async fn serve(root: &FilePath) -> Result<()> {
         provider: None,
         stack: None,
     };
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    let served = loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break Ok(()),
-            Err(error) => break Err(error),
-        };
-        let answer = tokio::select! {
-            answered = agent.answer(&line) => match answered {
-                Ok(value) => json!({"ok": value}),
-                Err(error) => json!({"error": error.to_string()}),
-            },
-            // Stdin closing mid-command means the driver is gone.
-            _ = lines.next_line() => break Ok(()),
-        };
-        if let Err(error) = stdout.write_all(format!("{answer}\n").as_bytes()).await {
-            break Err(error);
-        }
-        if let Err(error) = stdout.flush().await {
-            break Err(error);
-        }
-    };
-    if let Some(stack) = agent.stack.take() {
+    let input = BufReader::new(tokio::io::stdin());
+    let served = agent.converse(input, tokio::io::stdout()).await;
+    if let Some(stack) = &mut agent.stack {
         let left = stack.down().await;
         if !left.is_empty() {
             return Err(format!("the interrupted stack left {}", left.join(", ")).into());
@@ -183,6 +180,50 @@ pub async fn serve(root: &FilePath) -> Result<()> {
 }
 
 impl Agent {
+    /// Answers each command line of `input` on `output`, in order, until
+    /// `input` closes. Lines arriving during a command wait their turn;
+    /// `input` closing during one means the driver is gone and abandons it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `input` or `output` fails.
+    async fn converse(
+        &mut self,
+        input: impl AsyncBufRead + Unpin,
+        mut output: impl AsyncWrite + Unpin,
+    ) -> std::io::Result<()> {
+        let mut lines = input.lines();
+        let mut queued = VecDeque::new();
+        loop {
+            let line = match queued.pop_front() {
+                Some(line) => line,
+                None => match lines.next_line().await? {
+                    Some(line) => line,
+                    None => return Ok(()),
+                },
+            };
+            let answer = {
+                let answering = self.answer(&line);
+                tokio::pin!(answering);
+                loop {
+                    tokio::select! {
+                        answer = &mut answering => break answer,
+                        arrived = lines.next_line() => match arrived? {
+                            Some(line) => queued.push_back(line),
+                            None => return Ok(()),
+                        },
+                    }
+                }
+            };
+            let answer = match answer {
+                Ok(value) => json!({"ok": value}),
+                Err(error) => json!({"error": error.to_string()}),
+            };
+            output.write_all(format!("{answer}\n").as_bytes()).await?;
+            output.flush().await?;
+        }
+    }
+
     /// Carries out the command `line` holds.
     ///
     /// # Errors
@@ -223,12 +264,19 @@ impl Agent {
                 json!(Deployed { endpoint, product })
             }
             Command::Observe { seconds } => json!(self.observe(seconds).await?),
-            Command::AwaitLogs { calls } => json!(self.await_logs(&calls).await?),
-            Command::Logs => json!(self.stack()?.logs().await?),
-            Command::Remove => match self.stack.take() {
-                Some(stack) => json!(stack.down().await),
-                None => json!([]),
-            },
+            Command::AwaitLogs { calls, stopped_for } => {
+                json!(self.await_logs(&calls, stopped_for).await?)
+            }
+            Command::Remove => {
+                let left = match &mut self.stack {
+                    Some(stack) => stack.down().await,
+                    None => Vec::new(),
+                };
+                // Kept until now, so a teardown cut short is carried out
+                // again as the agent exits.
+                self.stack = None;
+                json!(left)
+            }
             Command::CheckMemory => {
                 let checked = tokio::task::spawn_blocking(|| {
                     memory::check().map_err(|error| error.to_string())
@@ -308,28 +356,28 @@ impl Agent {
         })
     }
 
-    /// Reads the persisted records until each of `calls` is among them, and
-    /// returns how long that took.
+    /// Reads the persisted records until the gateway holds none back and each
+    /// of `calls` is among them, or [`LOGS_GIVEN_UP_SECONDS`] passed since
+    /// the load stopped, `stopped_for` seconds ago.
     ///
     /// # Errors
     ///
     /// Returns an error when the records cannot be read.
-    async fn await_logs(&self, calls: &[Uuid]) -> Result<Option<f64>> {
+    async fn await_logs(&self, calls: &[Uuid], stopped_for: f64) -> Result<Logged> {
         let stack = self.stack()?;
-        let started = Instant::now();
+        let asked = Instant::now();
         loop {
-            let logs: std::collections::HashSet<Uuid> = stack
-                .logs()
-                .await?
-                .into_iter()
-                .filter_map(|log: Log| log.id)
-                .collect();
-            let elapsed = started.elapsed().as_secs_f64();
-            if elapsed > LOGGED_WITHIN_SECONDS {
-                return Ok(None);
-            }
-            if calls.iter().all(|call| logs.contains(call)) {
-                return Ok(Some(elapsed));
+            // Read only after the drain, so the records hold all it wrote.
+            let drained = stack.drained().await?;
+            let logs = stack.logs().await?;
+            let seconds = stopped_for + asked.elapsed().as_secs_f64();
+            let held: HashSet<Uuid> = logs.iter().filter_map(|log| log.id).collect();
+            let complete = drained && calls.iter().all(|call| held.contains(call));
+            if complete || seconds > LOGS_GIVEN_UP_SECONDS {
+                return Ok(Logged {
+                    seconds: complete.then_some(seconds),
+                    logs,
+                });
             }
             tokio::time::sleep(LOG_POLL).await;
         }
@@ -369,7 +417,7 @@ impl Peer {
             None => {
                 let mut command = tokio::process::Command::new(&binary);
                 command
-                    .args(["leaderboard", "agent"])
+                    .arg("agent")
                     .current_dir(root)
                     // Ctrl-C reaches only the driver, which then lets the
                     // agent clean up.
@@ -381,7 +429,7 @@ impl Peer {
                 command
                     .args(["-T", "-o", "BatchMode=yes", "--", host])
                     .arg(format!(
-                        "cd {} && exec {} leaderboard agent",
+                        "cd {} && exec {} agent",
                         quoted(&root.canonicalize()?),
                         quoted(&binary)
                     ))
@@ -446,4 +494,50 @@ impl Peer {
 /// `path` as one word of a POSIX shell command.
 fn quoted(path: &FilePath) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, duplex, split};
+
+    use super::{Agent, Command};
+
+    /// A command arriving while another is carried out waits its turn
+    /// instead of ending it, and the driver going away ends one mid-way.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a command is lost, or outlives its driver.
+    #[tokio::test]
+    async fn a_command_is_abandoned_only_when_its_driver_goes() {
+        let (driver, agent) = duplex(4_096);
+        let serving = tokio::spawn(async move {
+            let (input, output) = split(agent);
+            let mut agent = Agent {
+                root: PathBuf::new(),
+                provider: None,
+                stack: None,
+            };
+            agent.converse(BufReader::new(input), output).await
+        });
+        let (answers, mut commands) = split(driver);
+        let line = |command: &Command| format!("{}\n", serde_json::to_string(command).unwrap());
+        let observe = line(&Command::Observe { seconds: 1 });
+        let both = format!("{observe}{}", line(&Command::Receipts));
+        commands.write_all(both.as_bytes()).await.unwrap();
+        let mut answers = BufReader::new(answers).lines();
+        let first = answers.next_line().await.unwrap().unwrap();
+        assert!(first.contains("own_cores"), "{first}");
+        let second = answers.next_line().await.unwrap().unwrap();
+        assert!(second.contains("no provider is serving"), "{second}");
+
+        let endless = line(&Command::Observe { seconds: 3_600 });
+        commands.write_all(endless.as_bytes()).await.unwrap();
+        commands.shutdown().await.unwrap();
+        let left = tokio::time::timeout(std::time::Duration::from_secs(30), serving).await;
+        assert!(left.unwrap().unwrap().is_ok());
+        assert!(answers.next_line().await.unwrap().is_none());
+    }
 }

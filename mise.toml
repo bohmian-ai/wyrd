@@ -958,11 +958,11 @@ cargo build --locked -p vala-verify-bench --bin verification-engine
 
 [tasks."bench:build:leaderboard"]
 hide = true
-description = "Builds what the Gateway leaderboard runs: the shipped wyrd-server through scripts/build.sh (`cloud` features, embedded SPA, never `bench`) staged at target/leaderboard/release, then the capacity driver in its own cargo build so its `bench` recorder never unifies into that server. WYRD_LEADERBOARD_BUILD_PROFILE names the Cargo profile of both: `dist`, the published one, by default; `release-fast`, without LTO, is what a local smoke uses."
+description = "Builds what the Gateway leaderboard runs: the shipped wyrd-server through scripts/build.sh (`cloud` features, embedded SPA, never `bench`) staged at target/leaderboard/release, then the leaderboard driver in its own cargo build so its `bench` recorder never unifies into that server. WYRD_LEADERBOARD_BUILD_PROFILE names the Cargo profile of both: `dist`, the published one, by default; `release-fast`, without LTO, is what a local smoke uses."
 run = """
 profile="${WYRD_LEADERBOARD_BUILD_PROFILE:-dist}"
 WYRD_PROFILE="$profile" WYRD_BUILD_STAGE_DIR=target/leaderboard scripts/build.sh bundle
-cargo build --locked --profile "$profile" -p wyrd-capacity --bin capacity
+cargo build --locked --profile "$profile" -p wyrd-capacity --bin leaderboard
 """
 
 [tasks."benchmark:gateway:leaderboard"]

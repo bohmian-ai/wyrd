@@ -1,12 +1,12 @@
-//! `leaderboard`: the same synthetic document questions through four
+//! The same synthetic document questions through four
 //! gateways and straight to the provider, buffered and streaming, run
 //! through `mise run benchmark:gateway:leaderboard`.
 //!
 //! Each path in turn is deployed with its required services, must refuse an
 //! invalid key and a key without model access, then takes the same
-//! open-loop schedule in both modes ([`client`]). Between modes its
-//! persisted records must account for every call, and it is removed before
-//! the next path starts ([`stack`]). The simulated provider ([`provider`])
+//! open-loop schedule in both modes ([`client`]). Streaming starts only once
+//! its persisted records account for every buffered call, and it is removed
+//! before the next path starts ([`stack`]). The simulated provider ([`provider`])
 //! and the gateways run under agents ([`agent`]) on this machine for
 //! `--smoke`, and on their own Linux hosts for a pilot or official run.
 //!
@@ -19,35 +19,36 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-pub mod agent;
-pub mod client;
-pub mod corpus;
-pub mod memory;
-pub mod pilot;
-pub mod provider;
-pub mod record;
-pub mod stack;
-pub mod table;
+mod agent;
+mod client;
+mod corpus;
+mod memory;
+mod pilot;
+mod provider;
+mod record;
+mod stack;
+mod table;
 
 use std::path::{Path as FilePath, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wyrd_capacity::experiment::Source;
+use wyrd_capacity::experiment::{DRIVER_CORES, Source};
 
-use crate::leaderboard::agent::{Command, Deployed, Observed, Peer, identify};
-use crate::leaderboard::client::{Client, Endpoint};
-use crate::leaderboard::corpus::{CALLERS, Corpus};
-use crate::leaderboard::pilot::{Decision, STARTING_RATE, decide};
-use crate::leaderboard::record::{
-    Denial, Followed, Kind, Log, METHOD, Machines, PathRecord, Product, Receipt, Record, Refused,
-    Run, Workload, workload,
+use crate::agent::{Command, Deployed, Logged, Observed, Peer, identify};
+use crate::client::{Client, Endpoint, Loaded};
+use crate::corpus::{CALLERS, Corpus};
+use crate::pilot::{Decision, decide};
+use crate::record::{
+    CLOCK, Denial, Followed, Kind, Log, METHOD, Machines, PathRecord, Product, Receipt, Record,
+    Refused, Run, STARTING_RATE, Workload, workload,
 };
-use crate::leaderboard::stack::{contained_loopback, sha256_file};
-use crate::leaderboard::table::Sort;
+use crate::stack::{contained_loopback, sha256_file};
+use crate::table::Sort;
 
 /// Every leaderboard step's result.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -57,9 +58,6 @@ pub const DIRECTORY: &str = "target/benchmarks/leaderboard";
 
 /// The smoke's requests per second, and warmup and measured seconds.
 const SMOKE: (f64, [u64; 2]) = (5.0, [2, 5]);
-
-/// The warmup and measured seconds of a pilot or official run.
-const CLOCK: [u64; 2] = [10, 30];
 
 /// Port the simulated provider listens on.
 const PROVIDER_PORT: u16 = 19_090;
@@ -147,7 +145,7 @@ impl std::fmt::Display for Mode {
 /// There is no option to change the rate or workload, or to select or tune
 /// one product: every path always gets the same.
 #[derive(Debug, clap::Parser)]
-#[command(name = "capacity leaderboard", group = clap::ArgGroup::new("what").required(true))]
+#[command(name = "leaderboard", group = clap::ArgGroup::new("what").required(true))]
 struct Arguments {
     /// Prove the whole workflow on this machine: 5 requests/s for 2 s of
     /// warmup and 5 s of measurement. Never ranks.
@@ -182,10 +180,35 @@ struct Arguments {
     sort: Sort,
 }
 
-/// Runs `leaderboard` with `arguments` (program name first) from `root` and
-/// returns its exit code: 0 when a run held everywhere, or a report was
-/// made; 2 otherwise.
-pub async fn command(arguments: &[String], root: &FilePath) -> u8 {
+/// Runs the command the arguments name from the repository root.
+///
+/// The runtime has one worker per core of [`DRIVER_CORES`] rather than one
+/// per host CPU, so the cores a run's driver and provider are judged against
+/// are also the most they can use.
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(usize::from(DRIVER_CORES))
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("leaderboard: cannot start the Tokio runtime: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = wyrd_capacity::capacity::install_tracing() {
+        eprintln!("leaderboard: cannot install the tracing registry: {error}");
+        return ExitCode::from(2);
+    }
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    ExitCode::from(runtime.block_on(Box::pin(command(&arguments, &root))))
+}
+
+/// Runs `arguments` (program name first) from `root` and returns the exit
+/// code: 0 when a run held everywhere, or a report was made; 2 otherwise.
+async fn command(arguments: &[String], root: &FilePath) -> u8 {
     if arguments.get(1).map(String::as_str) == Some("agent") {
         return report_failure(agent::serve(root).await.map(|()| 0));
     }
@@ -198,7 +221,7 @@ pub async fn command(arguments: &[String], root: &FilePath) -> u8 {
     };
     if !parsed.report.is_empty() {
         return report_failure(regenerate(&parsed.report, parsed.sort).map(|text| {
-            println!("{text}");
+            print!("{text}");
             0
         }));
     }
@@ -208,7 +231,7 @@ pub async fn command(arguments: &[String], root: &FilePath) -> u8 {
 /// The exit code of `result`, printing why it failed.
 fn report_failure(result: Result<u8>) -> u8 {
     result.unwrap_or_else(|error| {
-        eprintln!("capacity leaderboard: {error}");
+        eprintln!("leaderboard: {error}");
         2
     })
 }
@@ -349,10 +372,10 @@ async fn run(arguments: &Arguments, given: &[String], root: &FilePath) -> Result
     for closed in closed {
         closed?;
     }
-    let record = Record {
+    let mut record = Record {
+        id: Uuid::now_v7(),
         method: METHOD,
         kind,
-        reversed: arguments.reversed,
         command: format!(
             "mise run benchmark:gateway:leaderboard -- {}",
             given.get(1..).unwrap_or_default().join(" ")
@@ -371,29 +394,37 @@ async fn run(arguments: &Arguments, given: &[String], root: &FilePath) -> Result
         pilot: validated.map(|pilot| pilot.followed),
         paths,
     };
-    save(&record, &corpus, root)
+    save(&mut record, &corpus, root, started)
 }
 
 /// Saves `record` with its documents and tables, prints them, and returns
-/// the run's exit code.
+/// the run's exit code. The record's elapsed time runs from `started`
+/// through writing it and both tables once; both are then written again to
+/// state it.
 ///
 /// # Errors
 ///
 /// Returns an error when a file cannot be written.
-fn save(record: &Record, corpus: &Corpus, root: &FilePath) -> Result<u8> {
+fn save(record: &mut Record, corpus: &Corpus, root: &FilePath, started: Instant) -> Result<u8> {
     let directory = root
         .join(DIRECTORY)
         .join(record.started_at.format("%Y%m%dT%H%M%SZ").to_string());
     std::fs::create_dir_all(&directory)?;
-    let path = directory.join("record.json");
-    std::fs::write(&path, serde_json::to_vec(record)?)?;
     std::fs::write(
         directory.join("documents.json"),
         corpus.document().to_string(),
     )?;
-    // Read back, so what is shown is what was saved.
-    let text = regenerate(std::slice::from_ref(&path), Sort::Rank)?;
-    std::fs::write(directory.join("tables.md"), &text)?;
+    let write = |record: &Record| -> Result<String> {
+        let path = directory.join("record.json");
+        std::fs::write(&path, serde_json::to_vec(record)?)?;
+        // Read back, so what is shown is what was saved.
+        let text = regenerate(std::slice::from_ref(&path), Sort::Rank)?;
+        std::fs::write(directory.join("tables.md"), &text)?;
+        Ok(text)
+    };
+    write(record)?;
+    record.elapsed_seconds = started.elapsed().as_secs_f64();
+    let text = write(record)?;
     println!("{text}\nSaved {}", directory.display());
     let faults = record.faults();
     for fault in &faults {
@@ -512,7 +543,9 @@ impl Session {
     }
 
     /// Deploys `ran`'s path, checks its denials and loads both modes,
-    /// keeping everything observed even when a later step fails.
+    /// keeping everything observed even when a later step fails. A gateway
+    /// whose buffered run does not reconcile is never asked to stream, so
+    /// nothing it still holds can reach the streaming run.
     ///
     /// # Errors
     ///
@@ -562,12 +595,12 @@ impl Session {
         }
         for mode in Mode::ALL {
             eprintln!("{path}: {mode}");
-            let run = self.load(&client, path, mode).await?;
+            let (run, logs) = self.load(&client, path, mode).await?;
             ran.runs.push(run);
-        }
-        if path != Path::Control {
-            let logs: Vec<Log> = self.gateway.ask(&Command::Logs).await?;
-            file(logs, &mut ran.runs);
+            if path != Path::Control && !reconciled(ran, logs, &self.workload) {
+                eprintln!("{path}: {mode} did not reconcile");
+                break;
+            }
         }
         Ok(())
     }
@@ -596,13 +629,7 @@ impl Session {
         endpoint: &Endpoint,
         ran: &mut PathRecord,
     ) -> Result<()> {
-        // The working key with another ending: each product issues its own key
-        // format, and one it cannot parse would be refused as malformed.
-        let (stem, ending) = endpoint
-            .outsider
-            .split_at(endpoint.outsider.len().saturating_sub(16));
-        let mut invalid = format!("{stem}{}", Uuid::new_v4().simple());
-        invalid.truncate(stem.len() + ending.len());
+        let invalid = unissued(&endpoint.outsider);
         for (refused, key) in [
             (Refused::InvalidKey, invalid.as_str()),
             (Refused::NoModelAccess, endpoint.outsider.as_str()),
@@ -619,18 +646,23 @@ impl Session {
     }
 
     /// Offers one mode to `client`, then waits for every answered call to
-    /// be logged.
+    /// be logged. Returns the run with no logs yet, and every record the
+    /// gateway then held.
     ///
     /// # Errors
     ///
     /// Returns an error when an agent cannot observe, or its receipts or
     /// logs cannot be read.
-    async fn load(&mut self, client: &Client, path: Path, mode: Mode) -> Result<Run> {
+    async fn load(&mut self, client: &Client, path: Path, mode: Mode) -> Result<(Run, Vec<Log>)> {
         let workload = self.workload.clone();
         let seconds = workload.measured_seconds;
         let (gateway, provider) = (&mut self.gateway, &mut self.provider);
         let mut observed = None;
-        let (driven, calls) = client
+        let Loaded {
+            driven,
+            calls,
+            stopped,
+        } = client
             .load(mode, &workload, async {
                 let opened = (
                     Instant::now(),
@@ -650,8 +682,11 @@ impl Session {
             .await;
         let (stack, provider, driver) = observed.ok_or("the window was never observed")?;
         let (stack, provider) = (stack?, provider?);
-        let logged_seconds = if path == Path::Control {
-            None
+        let logged = if path == Path::Control {
+            Logged {
+                seconds: None,
+                logs: Vec::new(),
+            }
         } else {
             let answered = calls
                 .iter()
@@ -659,10 +694,13 @@ impl Session {
                 .map(|call| call.id)
                 .collect();
             self.gateway
-                .ask(&Command::AwaitLogs { calls: answered })
+                .ask(&Command::AwaitLogs {
+                    calls: answered,
+                    stopped_for: stopped.elapsed().as_secs_f64(),
+                })
                 .await?
         };
-        Ok(Run {
+        let run = Run {
             mode,
             scheduled: driven.scheduled,
             missed: driven.missed,
@@ -671,36 +709,70 @@ impl Session {
             calls,
             receipts: self.provider.ask(&Command::Receipts).await?,
             logs: Vec::new(),
-            logged_seconds,
+            logged_seconds: logged.seconds,
             driver_cores: driver.ok_or("the driver's CPU is unreadable")?,
             provider_cores: provider.own_cores,
             stack_cores: stack.stack_cores,
             memory: stack.memory,
-        })
+        };
+        Ok((run, logged.logs))
     }
 }
 
+/// A key no gateway issued: `key` with its last 16 characters replaced. Each
+/// product issues its own key format, and one it cannot parse would be
+/// refused as malformed.
+fn unissued(key: &str) -> String {
+    /// Characters replaced.
+    const ENDING: usize = 16;
+    let kept = key.chars().count().saturating_sub(ENDING);
+    let ending = Uuid::new_v4().simple().to_string();
+    key.chars()
+        .take(kept)
+        .chain(ending.chars().take(ENDING))
+        .collect()
+}
+
 /// Checks that `ran` deployed exactly what the pilot `reference` did, for
-/// the same questions, so no product is tuned after its results were seen.
+/// the same questions on the same clock by this method, so no product is
+/// tuned after its results were seen. Only the rate may differ: a retry
+/// halves it.
 ///
 /// # Errors
 ///
-/// Returns an error when its version, images, configuration or questions
-/// changed.
+/// Returns an error when its version, images or configuration, the method or
+/// anything else about the workload changed.
 fn unchanged(reference: &Record, ran: &PathRecord, workload: &Workload) -> Result<()> {
     let piloted = reference.path(ran.path).map(|piloted| &piloted.product);
-    if piloted != Some(&ran.product) || reference.workload.sha256 != workload.sha256 {
-        return Err("its deployment or workload changed since the pilot".into());
+    let offered = Workload {
+        rate: workload.rate,
+        ..reference.workload.clone()
+    };
+    if reference.method != METHOD || piloted != Some(&ran.product) || offered != *workload {
+        return Err("its method, deployment or workload changed since the pilot".into());
     }
     Ok(())
 }
 
-/// Gives each of a path's `runs` the `logs` of its own calls. A log of no
-/// scheduled call goes to both, so neither hides it.
+/// Files every record the gateway holds, `logs`, under `ran`'s runs, then
+/// says whether its latest run has nothing wrong with it. Records of an
+/// earlier run are filed again, so one duplicated since is still seen.
+fn reconciled(ran: &mut PathRecord, logs: Vec<Log>, workload: &Workload) -> bool {
+    file(logs, &mut ran.runs);
+    ran.runs
+        .last()
+        .is_some_and(|run| run.faults(ran.path, workload).is_empty())
+}
+
+/// Gives each of a path's `runs` the `logs` of its own calls, replacing any
+/// it had. A log of no scheduled call goes to both, so neither hides it.
 fn file(logs: Vec<Log>, runs: &mut [Run]) {
     let sent: Vec<std::collections::HashSet<Uuid>> = runs
-        .iter()
-        .map(|run| run.calls.iter().map(|call| call.id).collect())
+        .iter_mut()
+        .map(|run| {
+            run.logs.clear();
+            run.calls.iter().map(|call| call.id).collect()
+        })
         .collect();
     for log in logs {
         let owner = log

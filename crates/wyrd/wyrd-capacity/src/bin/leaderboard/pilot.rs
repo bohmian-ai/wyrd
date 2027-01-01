@@ -2,20 +2,18 @@
 //!
 //! A pilot starts at [`STARTING_RATE`]. Anything wrong with the hosts,
 //! driver, provider, control or a product's configuration must be repaired
-//! and piloted again at the same rate. Only a gateway running out of
-//! capacity halves the rate, once, for every gateway; a second shortfall
-//! ends the attempt. The decision is always recomputed from the pilot's
+//! and piloted again at the same rate, whatever else ran out of capacity.
+//! Only gateways running out of capacity, with nothing else wrong anywhere,
+//! halve the rate, once, for every gateway; a second shortfall ends the
+//! attempt. The decision is always recomputed from the pilot's
 //! saved observations.
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 use serde::Serialize;
 
-use crate::leaderboard::record::{Kind, PathRecord, Record, Run, STABLE_MS};
-use crate::leaderboard::{Mode, Path};
-
-/// Requests per second the first pilot offers every path.
-pub const STARTING_RATE: f64 = 200.0;
+use crate::record::{Kind, RETRY_RATE, Record, Run, STABLE_MS, STARTING_RATE};
+use crate::{Mode, Path};
 
 /// What a pilot established.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,19 +70,26 @@ pub fn decide(record: &Record) -> Decision {
         }
         for mode in Mode::ALL {
             let named = |reason: String| format!("{path}, {mode}: {reason}");
-            let driven = ran.run(mode).map(fixture).unwrap_or_default();
-            if !driven.is_empty() {
-                repair.extend(driven.into_iter().map(named));
-                continue;
+            let (strained, faulty): (Vec<_>, Vec<_>) = ran
+                .faults(mode, &record.workload)
+                .into_iter()
+                .partition(|fault| fault.capacity);
+            repair.extend(faulty.iter().map(|fault| named(fault.to_string())));
+            let mut strained: Vec<String> = strained.iter().map(ToString::to_string).collect();
+            if let Some(run) = ran.run(mode) {
+                repair.extend(fixture(run, record).into_iter().map(named));
+                let drift = run.drift_ms();
+                if drift > STABLE_MS {
+                    strained.push(format!("answers slowed by {drift:.1} ms while measuring"));
+                }
             }
-            let shortfall = overloaded(ran, mode);
-            if shortfall.is_empty() {
-                repair.extend(ran.faults(mode, &record.workload).into_iter().map(named));
-            } else if path == Path::Control {
-                repair.extend(shortfall.into_iter().map(named));
+            // The control has no gateway to run out of capacity.
+            let short = if path == Path::Control {
+                &mut repair
             } else {
-                short.extend(shortfall.into_iter().map(named));
-            }
+                &mut short
+            };
+            short.extend(strained.into_iter().map(named));
         }
     }
     let rate = record.workload.rate;
@@ -94,7 +99,7 @@ pub fn decide(record: &Record) -> Decision {
         Decision::Freeze { rate }
     } else if rate >= STARTING_RATE {
         Decision::Retry {
-            rate: STARTING_RATE / 2.0,
+            rate: RETRY_RATE,
             reasons: short,
         }
     } else {
@@ -102,10 +107,10 @@ pub fn decide(record: &Record) -> Decision {
     }
 }
 
-/// What the driver or provider did wrong in `run`, or a warmup too short to
-/// settle it.
-fn fixture(run: &Run) -> Vec<String> {
-    let mut faults = run.fixture_faults();
+/// What the driver or provider did wrong in `run` of `record`, or a warmup
+/// too short to settle it.
+fn fixture(run: &Run, record: &Record) -> Vec<String> {
+    let mut faults = run.fixture_faults(&record.workload, &record.machines);
     if run.missed + run.capped > 0 {
         faults.push(format!(
             "the driver missed {} arrivals",
@@ -120,33 +125,4 @@ fn fixture(run: &Run) -> Vec<String> {
         ));
     }
     faults
-}
-
-/// How `path` ran out of capacity in `mode`: calls timed out or were turned
-/// away, answers kept slowing, or logs arrived only after the allowed time.
-/// A log that never arrived is a fault, not a backlog.
-fn overloaded(path: &PathRecord, mode: Mode) -> Vec<String> {
-    let Some(run) = path.run(mode) else {
-        return Vec::new();
-    };
-    let mut short = Vec::new();
-    let refused = run
-        .calls
-        .iter()
-        .filter_map(|call| call.error.as_deref())
-        .filter(|error| {
-            *error == "timed out" || *error == "status 429" || error.starts_with("status 5")
-        })
-        .count();
-    if refused > 0 {
-        short.push(format!("{refused} calls timed out or were turned away"));
-    }
-    let drift = run.drift_ms();
-    if drift > STABLE_MS {
-        short.push(format!("answers slowed by {drift:.1} ms while measuring"));
-    }
-    if path.path != Path::Control && run.logged_seconds.is_none() && run.logged() >= 1.0 {
-        short.push("the logging backlog outlasted 60 s".to_owned());
-    }
-    short
 }

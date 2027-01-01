@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::leaderboard::Result;
+use crate::Result;
 
 /// Pause between two samples of a stack.
 pub const INTERVAL: Duration = Duration::from_millis(500);

@@ -253,7 +253,8 @@ impl Corpus {
     }
 
     /// Whether `text` quotes a message or an answer, found by the opening
-    /// words of each or by a request id spelled out.
+    /// words of each or by a request id spelled out. An answer opens with its
+    /// first two chunks, one being too short to tell apart.
     #[must_use]
     pub fn quoted(&self, text: &str) -> bool {
         /// Long enough to name one message, short enough to find a
@@ -272,7 +273,7 @@ impl Corpus {
                     .filter_map(|message| message["content"].as_str())
                     .chain([question.prompt.as_str()])
                     .any(opens)
-                    || opens(&question.answer[..2].concat())
+                    || opens(&question.answer.iter().take(2).cloned().collect::<String>())
             })
     }
 

@@ -24,7 +24,7 @@ whoever runs it.
   load; a **sweep** is one category invocation over selected cases; a
   **phase** is part of a case's lifecycle; a **window** is one measured
   admission interval. Find a selector with `--list-cases` before naming it.
-- NEVER start a run by invoking `capacity`, `wyrd-server`, or
+- NEVER start a run by invoking `capacity`, `leaderboard`, `wyrd-server`, or
   `benchmarks/clickbench/benchmark.sh` directly in local dev, set
   `CARGO_TARGET_DIR` manually, run ad hoc `cargo build --profile dist`, copy
   binaries into scratch directories, or wrap a run in your own script or loop.

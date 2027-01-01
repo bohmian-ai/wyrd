@@ -29,9 +29,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::leaderboard::corpus::{ANSWER_TOKENS, CHUNKS, Corpus, INPUT_TOKENS};
-use crate::leaderboard::record::Receipt;
-use crate::leaderboard::{Mode, Result};
+use crate::corpus::{ANSWER_TOKENS, CHUNKS, Corpus, INPUT_TOKENS};
+use crate::record::Receipt;
+use crate::{Mode, Result};
 
 /// The model every permitted call names.
 pub const MODEL: &str = "doc-model";
@@ -61,8 +61,8 @@ struct Ledger {
 struct Received {
     /// The receipt, its lateness still zero.
     receipt: Receipt,
-    /// Most any part was released late, microseconds.
-    late_us: AtomicU64,
+    /// Most any part was released late, nanoseconds.
+    late_ns: AtomicU64,
 }
 
 impl Received {
@@ -70,8 +70,8 @@ impl Received {
     async fn release_at(&self, deadline: Instant) {
         tokio::time::sleep_until(deadline).await;
         let late = Instant::now().saturating_duration_since(deadline);
-        let late = u64::try_from(late.as_micros()).unwrap_or(u64::MAX);
-        self.late_us.fetch_max(late, Ordering::Relaxed);
+        let late = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
+        self.late_ns.fetch_max(late, Ordering::Relaxed);
     }
 }
 
@@ -155,7 +155,7 @@ impl Provider {
         received
             .iter()
             .map(|call| Receipt {
-                late_us: call.late_us.load(Ordering::Relaxed),
+                late_ns: call.late_ns.load(Ordering::Relaxed),
                 ..call.receipt.clone()
             })
             .collect()
@@ -230,10 +230,10 @@ impl Ledger {
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .any(leaks),
-                exact: question.is_some(),
-                late_us: 0,
+                question_index: question,
+                late_ns: 0,
             },
-            late_us: AtomicU64::new(0),
+            late_ns: AtomicU64::new(0),
         });
         let mut all = self.received.lock().unwrap_or_else(PoisonError::into_inner);
         all.push(Arc::clone(&received));

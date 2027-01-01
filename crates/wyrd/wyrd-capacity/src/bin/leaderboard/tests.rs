@@ -9,34 +9,34 @@ use std::time::Duration;
 
 use clap::Parser as _;
 use uuid::Uuid;
-use wyrd_capacity::experiment::{HostRecord, Source};
+use wyrd_capacity::experiment::{self, HostRecord, Source};
 
-use super::client::{Client, Endpoint};
-use super::corpus::{ANSWER_TOKENS, CALLERS, Corpus, INPUT_TOKENS};
+use super::client::{Client, Endpoint, Loaded};
+use super::corpus::{ANSWER_TOKENS, CALLERS, Corpus, INPUT_TOKENS, QUESTIONS};
 use super::memory::{Memory, Peak};
-use super::pilot::{Decision, STARTING_RATE, decide};
+use super::pilot::{Decision, decide};
 use super::provider::{MODEL, Provider};
 use super::record::{
-    Call, Denial, Followed, Kind, Log, METHOD, Machine, Machines, PathRecord, Product, Receipt,
-    Record, Refused, Run, Workload, caller, workload,
+    CLOCK, Call, Denial, Followed, Kind, Log, METHOD, Machine, Machines, PathRecord, Product,
+    RETRY_RATE, Receipt, Record, Refused, Run, STARTING_RATE, Workload, caller, workload,
 };
 use super::table::{Sort, render};
-use super::{Arguments, Mode, Path, file, unchanged};
+use super::{Arguments, Mode, Path, file, reconciled, unchanged, unissued};
 
 /// One injected defect.
 type Mutation = fn(&mut Record);
 
-/// Microseconds the synthetic control takes to answer whole.
-const CONTROL_US: u64 = 1_181_000;
+/// Nanoseconds the synthetic control takes to answer whole.
+const CONTROL_NS: u64 = 1_181_000_000;
 
-/// Microseconds `path` adds to the control's times.
+/// Nanoseconds `path` adds to the control's times.
 fn added(path: Path) -> u64 {
     match path {
         Path::Control => 0,
-        Path::Wyrd => 2_000,
-        Path::LiteLlm => 20_000,
-        Path::MaximBifrost => 4_000,
-        Path::Kong => 8_000,
+        Path::Wyrd => 2_000_000,
+        Path::LiteLlm => 20_000_000,
+        Path::MaximBifrost => 4_000_000,
+        Path::Kong => 8_000_000,
     }
 }
 
@@ -63,17 +63,20 @@ fn run(path: Path, mode: Mode, workload: &Workload) -> Run {
     let [warmup, measured] = workload.calls();
     let calls: Vec<Call> = (0..warmup + measured)
         .map(|index| {
-            let done_us = CONTROL_US + added(path) + index % 3 * 10;
+            let done_ns = CONTROL_NS + added(path) + index % 3 * 10_000;
+            let (question_index, caller) = Corpus::sequence(index);
             Call {
                 id: Uuid::new_v4(),
-                caller: Corpus::sequence(index).1,
+                scheduled_index: index,
+                question_index,
+                caller,
                 warmup: index < warmup,
-                late_us: 100,
-                first_us: match mode {
-                    Mode::Buffered => done_us,
-                    Mode::Streaming => done_us - 980_000,
+                late_ns: 100_000,
+                first_ns: match mode {
+                    Mode::Buffered => done_ns,
+                    Mode::Streaming => done_ns - 980_000_000,
                 },
-                done_us,
+                done_ns,
                 error: None,
             }
         })
@@ -91,8 +94,8 @@ fn run(path: Path, mode: Mode, workload: &Workload) -> Run {
                 mode,
                 credential: true,
                 caller_secret: false,
-                exact: true,
-                late_us: 500,
+                question_index: Some(call.question_index),
+                late_ns: 500_000,
             })
             .collect(),
         logs: match path {
@@ -113,7 +116,7 @@ fn run(path: Path, mode: Mode, workload: &Workload) -> Run {
                 processes: 9,
                 opening_mib: 400.0,
                 // The fastest holds the most.
-                highest_mib: 900.0 - added(path) as f64 / 100.0,
+                highest_mib: 900.0 - added(path) as f64 / 1e5,
                 sample_ms: 3.0,
             }),
         },
@@ -129,15 +132,16 @@ fn log(call: &Call) -> Log {
         succeeded: true,
         input_tokens: INPUT_TOKENS,
         output_tokens: ANSWER_TOKENS,
-        duration_ms: (call.done_us - call.late_us) as f64 / 1e3,
+        duration_ms: (call.done_ns - call.late_ns) as f64 / 1e6,
         body: false,
         secret: false,
     }
 }
 
-/// A faultless record of `kind` at `rate`, in which every path holds.
+/// A faultless record of `kind` at `rate` on the approved clock, in which
+/// every path holds.
 fn record(kind: Kind, rate: f64) -> Record {
-    let workload = workload(&Corpus::new(), rate, [1, 3]);
+    let workload = workload(&Corpus::new(), rate, CLOCK);
     let paths = Path::ALL
         .into_iter()
         .map(|path| PathRecord {
@@ -163,9 +167,9 @@ fn record(kind: Kind, rate: f64) -> Record {
         })
         .collect();
     Record {
+        id: Uuid::now_v7(),
         method: METHOD,
         kind,
-        reversed: false,
         command: "mise run benchmark:gateway:leaderboard".to_owned(),
         started_at: chrono::Utc::now(),
         elapsed_seconds: 600.0,
@@ -180,7 +184,7 @@ fn record(kind: Kind, rate: f64) -> Record {
             zone: Some("zone-a".to_owned()),
         },
         workload,
-        pilot: Some(Followed {
+        pilot: (kind == Kind::Official || rate < STARTING_RATE).then(|| Followed {
             sha256: "ef".repeat(32),
             rate,
         }),
@@ -233,7 +237,7 @@ fn cells(text: &str, mode: Mode, gateway: Path) -> Vec<String> {
 /// Panics when a figure or order is wrong.
 #[test]
 fn gateways_rank_by_mean_added_time() {
-    let saved = serde_json::to_vec(&record(Kind::Official, 10.0)).unwrap();
+    let saved = serde_json::to_vec(&record(Kind::Official, RETRY_RATE)).unwrap();
     let records: Vec<Record> = vec![serde_json::from_slice(&saved).unwrap()];
     let text = render(&records, Sort::Rank);
     let order = [Path::Wyrd, Path::MaximBifrost, Path::Kong, Path::LiteLlm];
@@ -241,7 +245,7 @@ fn gateways_rank_by_mean_added_time() {
         for (place, gateway) in (1..).zip(order) {
             let cells = cells(&text, mode, gateway);
             assert_eq!(cells[0], place.to_string(), "{text}");
-            assert_eq!(cells[2], format!("{:.2}", added(gateway) as f64 / 1e3));
+            assert_eq!(cells[2], format!("{:.2}", added(gateway) as f64 / 1e6));
         }
     }
     assert_eq!(
@@ -277,7 +281,7 @@ const FAULTS: &[(Mutation, &str)] = &[
             let logs = &mut wyrd(record).logs;
             logs.push(logs[0].clone());
         },
-        "an answered call is logged more than once",
+        "a call is logged more than once",
     ),
     (
         |record| wyrd(record).logs[0].body = true,
@@ -316,7 +320,11 @@ const FAULTS: &[(Mutation, &str)] = &[
     ),
     (
         |record| wyrd(record).logged_seconds = None,
-        "logs were not complete within 60 s",
+        "logs were never complete after the load ended",
+    ),
+    (
+        |record| wyrd(record).logged_seconds = Some(60.5),
+        "logs were not complete within 60 s of the load ending",
     ),
     (
         |record| wyrd(record).receipts[0].caller_secret = true,
@@ -327,8 +335,20 @@ const FAULTS: &[(Mutation, &str)] = &[
         "the provider received a call without its credential",
     ),
     (
-        |record| wyrd(record).receipts[0].exact = false,
+        |record| wyrd(record).receipts[0].question_index = None,
         "the provider received a changed request",
+    ),
+    (
+        |record| wyrd(record).receipts[0].question_index = Some(7),
+        "the provider received another question than the call asked",
+    ),
+    (
+        |record| wyrd(record).calls[0].question_index = 7,
+        "a call left the scheduled sequence of questions and callers",
+    ),
+    (
+        |record| wyrd(record).calls[0].scheduled_index = 20,
+        "a call has no place of its own in the schedule",
     ),
     (
         |record| _ = wyrd(record).receipts.pop(),
@@ -353,7 +373,7 @@ const FAULTS: &[(Mutation, &str)] = &[
             run.logs.retain(|log| log.id != Some(dropped));
             run.capped = 1;
         },
-        "39 of 40 scheduled calls were sent (0 missed, 1 over the in-flight limit)",
+        "3999 of 4000 scheduled calls were sent (0 missed, 1 over the in-flight limit)",
     ),
     (
         |record| path(record, Path::Wyrd).denials[0].status = 200,
@@ -381,8 +401,8 @@ const FAULTS: &[(Mutation, &str)] = &[
     ),
     (
         |record| {
-            for call in &mut wyrd(record).calls[..20] {
-                call.done_us += 30_000;
+            for call in &mut wyrd(record).calls[1_000..2_000] {
+                call.done_ns += 30_000_000;
             }
         },
         "its times never settled",
@@ -390,10 +410,14 @@ const FAULTS: &[(Mutation, &str)] = &[
     (
         |record| {
             for call in &mut wyrd(record).calls {
-                call.late_us = 6_000;
+                call.late_ns = 6_000_000;
             }
         },
-        "0.0% of sends were within 5 ms of schedule",
+        "3000 of 3000 sends were not within 5 ms of schedule",
+    ),
+    (
+        |record| _ = path(record, Path::Wyrd).runs.remove(0),
+        "no buffered run",
     ),
 ];
 
@@ -406,7 +430,7 @@ const FAULTS: &[(Mutation, &str)] = &[
 #[test]
 fn one_fault_unranks_its_gateway_and_says_why() {
     for (mutate, reason) in FAULTS {
-        let mut record = record(Kind::Official, 10.0);
+        let mut record = record(Kind::Official, RETRY_RATE);
         mutate(&mut record);
         let text = render(&[record], Sort::Rank);
         assert_eq!(
@@ -452,9 +476,36 @@ fn a_fault_of_the_control_or_run_unranks_everything() {
                 run.receipts.truncate(20);
                 run.scheduled = 20;
             },
-            "the matching control: 20 of 40 scheduled calls were sent",
+            "the matching control: 20 of 4000 scheduled calls were sent",
+        ),
+        (
+            |record| {
+                // A control asked the same questions in another order.
+                let run = &mut path(record, Path::Control).runs[0];
+                for (call, receipt) in run.calls.iter_mut().zip(&mut run.receipts) {
+                    call.question_index = (call.question_index + 1) % QUESTIONS;
+                    receipt.question_index = Some(call.question_index);
+                }
+            },
+            "the matching control: a call left the scheduled sequence",
         ),
         (|record| record.pilot = None, "no pilot validated this rate"),
+        (
+            |record| {
+                record.workload.rate = 150.0;
+                record.pilot.as_mut().unwrap().rate = 150.0;
+            },
+            "no pilot validated this rate",
+        ),
+        (
+            |record| record.workload.measured_seconds = 3,
+            "its clock is not 10 s of warmup and 30 s measured",
+        ),
+        (|record| record.method += 1, "measured by method 2, not 1"),
+        (
+            |record| record.machines.provider.host.logical_cpus = 4,
+            "the provider host has 4 CPUs, fewer than the 8 it needs",
+        ),
         (
             |record| record.pilot.as_mut().unwrap().rate = 5.0,
             "no pilot validated this rate",
@@ -481,7 +532,7 @@ fn a_fault_of_the_control_or_run_unranks_everything() {
         ),
     ];
     for (mutate, reason) in faults {
-        let mut record = record(Kind::Official, 10.0);
+        let mut record = record(Kind::Official, RETRY_RATE);
         mutate(&mut record);
         let text = render(&[record], Sort::Rank);
         for gateway in &Path::ALL[1..] {
@@ -516,7 +567,8 @@ fn a_pilot_hides_its_times() {
     assert!(!text.contains("1189") && !text.contains("209."), "{text}");
 }
 
-/// Records of another method, workload or rate each get their own board.
+/// Records of another method, workload, rate, build, deployment or hardware
+/// each get their own board.
 ///
 /// # Panics
 ///
@@ -528,13 +580,17 @@ fn unlike_records_never_share_a_board() {
             .matches("# Gateway leaderboard")
             .count()
     };
-    let base = record(Kind::Official, 10.0);
+    let base = record(Kind::Official, RETRY_RATE);
     assert_eq!(boards(&[base.clone(), base.clone()]), 1);
-    let changes: [Mutation; 4] = [
+    let changes: [Mutation; 8] = [
         |record| record.method += 1,
         |record| record.workload.sha256 = "0".repeat(64),
         |record| record.workload.rate = 5.0,
         |record| record.workload.measured_seconds += 1,
+        |record| record.source.commit = "d".repeat(40),
+        |record| path(record, Path::Kong).product.version = "2.0".to_owned(),
+        |record| record.machines.gateway.host.cpu_model = "another".to_owned(),
+        |record| record.machines.provider.binary_sha256 = "cd".repeat(32),
     ];
     for change in changes {
         let mut other = base.clone();
@@ -543,8 +599,8 @@ fn unlike_records_never_share_a_board() {
     }
 }
 
-/// Two gateways within noise are inconclusive until passes in both orders
-/// agree on which is faster.
+/// Two gateways within noise are inconclusive until two distinct comparable
+/// passes that really ran in opposite orders agree on which is faster.
 ///
 /// # Panics
 ///
@@ -552,12 +608,14 @@ fn unlike_records_never_share_a_board() {
 #[test]
 fn a_close_result_needs_an_agreeing_reversed_pass() {
     let close = |reversed: bool, kong_over_bifrost_us: i64| {
-        let mut record = record(Kind::Official, 10.0);
-        record.reversed = reversed;
-        let shift = kong_over_bifrost_us
+        let mut record = record(Kind::Official, RETRY_RATE);
+        let shift = kong_over_bifrost_us * 1_000
             - i64::try_from(added(Path::Kong) - added(Path::MaximBifrost)).unwrap();
         for call in &mut path(&mut record, Path::Kong).runs[0].calls {
-            call.done_us = call.done_us.saturating_add_signed(shift);
+            call.done_ns = call.done_ns.saturating_add_signed(shift);
+        }
+        if reversed {
+            record.paths.reverse();
         }
         record
     };
@@ -574,6 +632,21 @@ fn a_close_result_needs_an_agreeing_reversed_pass() {
         ranks(&[close(false, 100), close(true, 90)]),
         ["1", "2", "3"]
     );
+    let forward = close(false, 100);
+    let unconfirming: [fn(&mut Record, &Record); 4] = [
+        |reversed, forward| reversed.id = forward.id,
+        |reversed, _| reversed.paths.swap(1, 2),
+        |reversed, _| {
+            let services = &mut path(reversed, Path::Wyrd).product.services;
+            services.insert("wyrd-server (native)".to_owned(), "0b".to_owned());
+        },
+        |reversed, _| reversed.machines.gateway.host.memory_bytes -= 1,
+    ];
+    for (index, spoil) in unconfirming.into_iter().enumerate() {
+        let mut reversed = close(true, 90);
+        spoil(&mut reversed, &forward);
+        assert_eq!(ranks(&[forward.clone(), reversed]), unsettled, "{index}");
+    }
 }
 
 /// A memory figure from a collector never proven on its host, or from an
@@ -597,7 +670,7 @@ fn unproven_memory_is_withheld() {
         ),
     ];
     for (mutate, reason) in mutations {
-        let mut record = record(Kind::Official, 10.0);
+        let mut record = record(Kind::Official, RETRY_RATE);
         mutate(&mut record);
         let text = render(&[record], Sort::Rank);
         let cells = cells(&text, Mode::Buffered, Path::Wyrd);
@@ -607,25 +680,26 @@ fn unproven_memory_is_withheld() {
 }
 
 /// A clean pilot freezes its rate. Only a gateway short of capacity halves
-/// it, once for every path; any other fault must be repaired first, and a
-/// second shortfall ends the attempt.
+/// it, once for every path. Anything else wrong must be repaired first, even
+/// in the very run that also ran out of capacity, and a second shortfall
+/// ends the attempt.
 ///
 /// # Panics
 ///
 /// Panics when a pilot decides otherwise.
 #[test]
 fn a_pilot_decides_one_common_rate() {
-    let decided = |rate: f64, mutate: Mutation| {
-        let mut record = record(Kind::Pilot, rate);
-        mutate(&mut record);
+    let [first, second] = [STARTING_RATE, RETRY_RATE].map(|rate| record(Kind::Pilot, rate));
+    let decided = |pilot: &Record, mutations: &[Mutation]| {
+        let mut record = pilot.clone();
+        for mutate in mutations {
+            mutate(&mut record);
+        }
         decide(&record)
     };
-    assert_eq!(
-        decided(STARTING_RATE, |_| {}),
-        Decision::Freeze {
-            rate: STARTING_RATE
-        }
-    );
+    for (pilot, rate) in [(&first, STARTING_RATE), (&second, RETRY_RATE)] {
+        assert_eq!(decided(pilot, &[]), Decision::Freeze { rate });
+    }
     let capacity: [Mutation; 4] = [
         |record| {
             let run = &mut path(record, Path::Kong).runs[0];
@@ -640,48 +714,51 @@ fn a_pilot_decides_one_common_rate() {
             let calls = &mut path(record, Path::LiteLlm).runs[0].calls;
             let slowing = calls.len() * 3 / 4;
             for call in &mut calls[slowing..] {
-                call.done_us += 400_000;
+                call.done_ns += 400_000_000;
             }
         },
-        |record| path(record, Path::MaximBifrost).runs[1].logged_seconds = None,
+        |record| path(record, Path::MaximBifrost).runs[1].logged_seconds = Some(75.0),
     ];
     for overload in capacity {
+        let decision = decided(&first, &[overload]);
+        assert!(
+            matches!(&decision, Decision::Retry { rate, reasons }
+                if (rate - RETRY_RATE).abs() < f64::EPSILON && reasons.len() == 1),
+            "{decision:?}"
+        );
         assert!(matches!(
-            decided(STARTING_RATE, overload),
-            Decision::Retry { rate, reasons }
-                if (rate - STARTING_RATE / 2.0).abs() < f64::EPSILON && reasons.len() == 1
-        ));
-        assert!(matches!(
-            decided(STARTING_RATE / 2.0, overload),
+            decided(&second, &[overload]),
             Decision::Stop { .. }
         ));
     }
-    let repairs: [Mutation; 9] = [
+    let repairs: [Mutation; 13] = [
         |record| record.kind = Kind::Smoke,
+        |record| record.method += 1,
+        |record| record.workload.rate = 150.0,
+        |record| record.workload.measured_seconds = 3,
         |record| record.machines.gateway.host.logical_cpus = 8,
         |record| path(record, Path::Kong).runs[0].missed = 1,
         |record| {
-            let calls = &mut path(record, Path::Kong).runs[0].calls;
-            for call in calls.iter_mut().take(9) {
-                call.late_us = 5_001;
-            }
-        },
-        |record| path(record, Path::Kong).runs[0].driver_cores = 7.0,
-        |record| path(record, Path::Kong).runs[0].provider_cores = 7.0,
-        |record| {
             // Warmup too short: the window opened slow.
-            for call in &mut path(record, Path::Kong).runs[0].calls[200..400] {
-                call.done_us += 40_000;
+            for call in &mut path(record, Path::Kong).runs[0].calls[2_000..4_000] {
+                call.done_ns += 40_000_000;
             }
         },
         |record| _ = path(record, Path::Kong).runs[0].logs.pop(),
+        |record| path(record, Path::Kong).runs[0].logs[9].body = true,
+        |record| path(record, Path::Kong).runs[0].receipts[9].caller_secret = true,
+        |record| path(record, Path::Kong).runs[0].logged_seconds = None,
+        |record| {
+            // A plain failure proves no lack of capacity.
+            let run = &mut path(record, Path::Kong).runs[0];
+            run.calls[9].error = Some("status 500".to_owned());
+            run.logs[9].succeeded = false;
+        },
         |record| path(record, Path::Control).runs[0].calls[3].error = Some("timed out".to_owned()),
     ];
     for (index, fault) in repairs.into_iter().enumerate() {
-        let mut both = record(Kind::Pilot, STARTING_RATE);
-        capacity[2](&mut both);
-        fault(&mut both);
-        for decision in [decided(STARTING_RATE, fault), decide(&both)] {
+        for mutations in [&[fault][..], &[capacity[0], fault]] {
+            let decision = decided(&first, mutations);
             assert!(
                 matches!(decision, Decision::Repair { .. }),
                 "{index}: {decision:?}"
@@ -690,8 +767,106 @@ fn a_pilot_decides_one_common_rate() {
     }
 }
 
-/// A run after a pilot refuses a product whose configuration, version or
-/// questions changed, and no argument tunes one product or the rate.
+/// A pilot whose buffered run failed to reconcile has no streaming run, and
+/// is judged by why: late logs are a shortfall, lost ones a fault.
+///
+/// # Panics
+///
+/// Panics when the missing run hides or changes the reason.
+#[test]
+fn a_run_stopped_between_modes_is_judged_by_its_cause() {
+    let stopped = |logged_seconds: Option<f64>| {
+        let mut record = record(Kind::Pilot, STARTING_RATE);
+        let kong = path(&mut record, Path::Kong);
+        kong.runs.truncate(1);
+        kong.runs[0].logged_seconds = logged_seconds;
+        decide(&record)
+    };
+    let missing = "Kong AI Gateway, streaming: no streaming run: the buffered run before it did \
+                   not reconcile";
+    assert!(matches!(
+        stopped(Some(75.0)),
+        Decision::Retry { reasons, .. } if reasons.len() == 2 && reasons[1] == missing
+    ));
+    assert!(matches!(
+        stopped(None),
+        Decision::Repair { reasons } if reasons.len() == 2 && reasons[1] == missing
+    ));
+    assert!(matches!(
+        stopped(Some(1.5)),
+        Decision::Repair { reasons } if reasons == ["Kong AI Gateway, streaming: no streaming run"]
+    ));
+}
+
+/// The approved schedule holds with exactly 1% of its 6,000 measured sends,
+/// or answers, over 5 ms late, and not with one more. A nanosecond past 5 ms
+/// is late, and the warmup's 2,000 calls never count.
+///
+/// # Panics
+///
+/// Panics when either boundary moves.
+#[test]
+fn one_send_in_a_hundred_may_be_late() {
+    let workload = workload(&Corpus::new(), STARTING_RATE, CLOCK);
+    assert_eq!(workload.calls(), [2_000, 6_000]);
+    let machines = record(Kind::Pilot, RETRY_RATE).machines;
+    let on_time = run(Path::Kong, Mode::Buffered, &workload);
+    let holds = |late: usize, ns: u64| {
+        let [mut sends, mut releases] = [on_time.clone(), on_time.clone()];
+        for call in &mut sends.calls[..2_000 + late] {
+            call.late_ns = ns;
+        }
+        for receipt in &mut releases.receipts[..2_000 + late] {
+            receipt.late_ns = ns;
+        }
+        [sends, releases].map(|run| run.fixture_faults(&workload, &machines).is_empty())
+    };
+    assert_eq!(holds(6_000, 5_000_000), [true; 2]);
+    for late in [5_000_001, 5_000_999] {
+        assert_eq!(holds(60, late), [true; 2], "{late}");
+        assert_eq!(holds(61, late), [false; 2], "{late}");
+    }
+}
+
+/// The driver and provider must leave a fifth of the cores their hosts
+/// really have for them unused, up to the eight they can use.
+///
+/// # Panics
+///
+/// Panics when an exhausted or too small host passes.
+#[test]
+fn the_driver_and_provider_keep_cores_to_spare() {
+    let Record {
+        mut machines,
+        workload,
+        ..
+    } = record(Kind::Pilot, RETRY_RATE);
+    let mut busy = run(Path::Kong, Mode::Buffered, &workload);
+    for (cpus, cores, held) in [
+        (16, 6.4, true),
+        (16, 6.5, false),
+        (4, 3.2, true),
+        (4, 3.3, false),
+    ] {
+        machines.driver.host.logical_cpus = cpus;
+        machines.provider.host.logical_cpus = cpus;
+        (busy.driver_cores, busy.provider_cores) = (cores, 0.5);
+        assert_eq!(busy.fixture_faults(&workload, &machines).is_empty(), held);
+        (busy.driver_cores, busy.provider_cores) = (0.5, cores);
+        assert_eq!(busy.fixture_faults(&workload, &machines).is_empty(), held);
+    }
+    assert_eq!(
+        machines.unfit(),
+        [
+            "the driver host has 4 CPUs, fewer than the 8 it needs",
+            "the provider host has 4 CPUs, fewer than the 8 it needs"
+        ]
+    );
+}
+
+/// A run after a pilot refuses a product whose configuration changed, other
+/// questions, another clock and another method; only the rate may differ. No
+/// argument tunes one product or the rate.
 ///
 /// # Panics
 ///
@@ -707,9 +882,17 @@ fn no_product_is_retuned_after_the_pilot() {
         .configuration
         .insert("config".to_owned(), "0b".to_owned());
     assert!(unchanged(&piloted, &retuned, &piloted.workload).is_err());
-    let mut requestioned = piloted.workload.clone();
-    requestioned.sha256 = "0".repeat(64);
-    assert!(unchanged(&piloted, ran, &requestioned).is_err());
+    let offered = |change: fn(&mut Workload)| {
+        let mut workload = piloted.workload.clone();
+        change(&mut workload);
+        unchanged(&piloted, ran, &workload).is_ok()
+    };
+    assert!(offered(|workload| workload.rate = RETRY_RATE));
+    assert!(!offered(|workload| workload.sha256 = "0".repeat(64)));
+    assert!(!offered(|workload| workload.warmup_seconds = 1));
+    let mut outdated = piloted.clone();
+    outdated.method += 1;
+    assert!(unchanged(&outdated, ran, &piloted.workload).is_err());
 
     let accepted = |arguments: &str| {
         Arguments::try_parse_from(format!("leaderboard {arguments}").split_whitespace()).is_ok()
@@ -735,20 +918,20 @@ fn no_product_is_retuned_after_the_pilot() {
     }
 }
 
-/// A leaderboard record is refused by the experiment report and comparison
-/// that read benchmark history.
+/// A leaderboard record is refused by the experiment reader behind benchmark
+/// history, `capacity report` and `capacity compare`.
 ///
 /// # Panics
 ///
-/// Panics when either accepts one.
+/// Panics when it accepts one.
 #[test]
-fn the_experiment_readers_refuse_a_leaderboard_record() {
+fn the_experiment_reader_refuses_a_leaderboard_record() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("record.json");
-    let record = record(Kind::Official, 10.0);
+    let record = record(Kind::Official, RETRY_RATE);
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    assert!(crate::levels::report(&path).is_err());
-    assert!(crate::levels::compare(&path, &path).is_err());
+    assert!(experiment::Record::read_with_timings(&path).is_err());
+    assert!(experiment::Record::read(&path).is_err());
 }
 
 /// A log belongs to the mode that sent its call, and one nobody sent is
@@ -773,6 +956,55 @@ fn logs_are_filed_under_their_own_mode() {
         assert_eq!(run.logs.len(), 5);
         assert!((run.logged() - 1.0).abs() < f64::EPSILON);
     }
+}
+
+/// A gateway's buffered run reconciles only once its records account for
+/// every call; until then streaming is never started. Records are judged
+/// again after streaming, so a late duplicate is still seen.
+///
+/// # Panics
+///
+/// Panics when an unaccounted run passes or a duplicate is lost.
+#[test]
+fn a_mode_must_reconcile_before_the_next() {
+    let whole = record(Kind::Smoke, 2.0);
+    let ran = whole.path(Path::Kong).unwrap();
+    let mut buffered = ran.clone();
+    buffered.runs.truncate(1);
+    let logs = std::mem::take(&mut buffered.runs[0].logs);
+    assert!(!reconciled(
+        &mut buffered.clone(),
+        logs[1..].to_vec(),
+        &whole.workload
+    ));
+    assert!(reconciled(&mut buffered, logs.clone(), &whole.workload));
+
+    let mut both = ran.clone();
+    let mut all = [logs, both.runs[1].logs.clone()].concat();
+    all.push(all[0].clone());
+    assert!(reconciled(&mut both, all, &whole.workload));
+    let faults = both.faults(Mode::Buffered, &whole.workload);
+    assert!(
+        faults
+            .iter()
+            .any(|fault| fault.to_string() == "a call is logged more than once")
+    );
+}
+
+/// A key nobody issued keeps the form of the one it imitates, whatever its
+/// characters or length.
+///
+/// # Panics
+///
+/// Panics when the key keeps its ending or changes its form.
+#[test]
+fn an_unissued_key_keeps_its_form() {
+    let key = format!("sk-bf-é{}", "a".repeat(32));
+    let invalid = unissued(&key);
+    assert_ne!(invalid, key);
+    assert_eq!(invalid.chars().count(), key.chars().count());
+    assert!(invalid.starts_with("sk-bf-éaaaa"));
+    assert_eq!(unissued("é").chars().count(), 16);
 }
 
 /// An endpoint straight to a provider on `port`.
@@ -812,34 +1044,42 @@ async fn a_load_is_timed_from_its_schedule() {
     let workload = workload(&corpus, 4.0, [1, 1]);
     for mode in Mode::ALL {
         let stall = async { std::thread::sleep(STALL) };
-        let (driven, calls) = client.load(mode, &workload, stall).await;
+        let Loaded {
+            driven,
+            calls,
+            stopped,
+        } = client.load(mode, &workload, stall).await;
+        // Sending ended on schedule, long before the last answer.
+        assert!(stopped.elapsed() > Duration::from_millis(900));
         assert_eq!((driven.scheduled, driven.sent), (8, 8));
         assert!(
             calls.iter().all(|call| call.error.is_none()),
             "{mode}: {calls:?}"
         );
         assert_eq!(calls.iter().filter(|call| call.warmup).count(), 4);
-        let delayed = calls.iter().max_by_key(|call| call.late_us).unwrap();
-        let stalled = u64::try_from(STALL.as_micros()).unwrap();
-        assert!(delayed.late_us >= stalled, "{delayed:?}");
-        assert!(delayed.done_us >= 1_180_000 + stalled, "{delayed:?}");
+        let delayed = calls.iter().max_by_key(|call| call.late_ns).unwrap();
+        let stalled = u64::try_from(STALL.as_nanos()).unwrap();
+        assert!(delayed.late_ns >= stalled, "{delayed:?}");
+        assert!(delayed.done_ns >= 1_180_000_000 + stalled, "{delayed:?}");
         for call in &calls {
             let first = if mode == Mode::Streaming {
-                200_000
+                200_000_000
             } else {
-                1_180_000
+                1_180_000_000
             };
-            assert!(call.first_us >= first && call.done_us >= 1_180_000);
-            assert!(mode == Mode::Buffered || call.done_us - call.first_us > 900_000);
+            assert!(call.first_ns >= first && call.done_ns >= 1_180_000_000);
+            assert!(mode == Mode::Buffered || call.done_ns - call.first_ns > 900_000_000);
         }
         let receipts = provider.receipts();
         assert_eq!(receipts.len(), calls.len());
-        for call in &calls {
+        for (index, call) in (0..).zip(&calls) {
+            assert_eq!(call.scheduled_index, index);
             let receipt = receipts
                 .iter()
                 .find(|receipt| receipt.id == Some(call.id))
                 .unwrap();
-            assert!(receipt.credential && receipt.exact && !receipt.caller_secret);
+            assert!(receipt.credential && !receipt.caller_secret);
+            assert_eq!(receipt.question_index, Some(call.question_index));
             assert_eq!(receipt.mode, mode);
         }
     }

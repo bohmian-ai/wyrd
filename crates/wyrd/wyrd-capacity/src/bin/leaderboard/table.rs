@@ -1,7 +1,7 @@
 //! The two public tables, computed from saved records alone.
 //!
-//! Records of one method, workload and rate share a board; any difference
-//! makes a separate one. On a board the buffered table ranks gateways by
+//! Records of one method, workload, rate, build, deployment and hardware
+//! share a board; any difference makes a separate one. On a board the buffered table ranks gateways by
 //! mean added time to the complete answer and the streaming table by mean
 //! added time to first content: the gateway's mean less the mean of the
 //! provider-only control of the same run. Percentiles stand beside the
@@ -10,12 +10,11 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::leaderboard::memory::Memory;
-use crate::leaderboard::record::{Kind, Record, Run, STABLE_MS, mean, percentile};
-use crate::leaderboard::{Mode, Path};
+use crate::memory::Memory;
+use crate::record::{Kind, Order, Record, Run, STABLE_MS, mean, percentile};
+use crate::{Mode, Path};
 
 /// Smallest difference in mean added time one pass can settle,
 /// milliseconds: the provider's and driver's timers tick at 1 ms.
@@ -55,13 +54,19 @@ struct Entry<'a> {
 /// Renders both tables of every board in `records`.
 #[must_use]
 pub fn render(records: &[Record], sort: Sort) -> String {
-    let mut boards: BTreeMap<String, Vec<&Record>> = BTreeMap::new();
+    let mut boards: Vec<(&Record, Vec<&Record>)> = Vec::new();
     for record in records {
-        boards.entry(board(record)).or_default().push(record);
+        match boards
+            .iter_mut()
+            .find(|(first, _)| first.comparable(record))
+        {
+            Some((_, passes)) => passes.push(record),
+            None => boards.push((record, vec![record])),
+        }
     }
     let mut text = String::new();
-    for (name, passes) in boards {
-        let _ = writeln!(text, "# Gateway leaderboard · {name}\n");
+    for (first, passes) in boards {
+        let _ = writeln!(text, "# Gateway leaderboard · {}\n", board(first));
         for pass in &passes {
             let _ = writeln!(text, "{}", provenance(pass));
         }
@@ -72,8 +77,7 @@ pub fn render(records: &[Record], sort: Sort) -> String {
     text
 }
 
-/// The board `record` belongs to: everything that must match for two
-/// records to be compared.
+/// What the board of `record` measured.
 fn board(record: &Record) -> String {
     let workload = &record.workload;
     format!(
@@ -96,11 +100,7 @@ fn provenance(record: &Record) -> String {
         Kind::Pilot => ("PILOT, RANKINGS HIDDEN", ""),
         Kind::Official => ("Official", ""),
     };
-    let order = if record.reversed {
-        "reversed"
-    } else {
-        "forward"
-    };
+    let order = record.order();
     let commit = record.source.commit.get(..12).unwrap_or("unknown commit");
     format!(
         "{kind}: {order} order, {}, {commit}{}, {} build with features {}, {:.0} s elapsed with {} s of scheduled \
@@ -258,9 +258,15 @@ fn memory(pass: &Record, path: Path, run: &Run) -> Result<f64, String> {
     }
 }
 
-/// Whether the board holds one pass in each order.
+/// Whether the board's comparable `passes` hold two distinct ones that
+/// actually visited their paths in opposite orders.
 fn confirmed(passes: &[&Record]) -> bool {
-    passes.iter().any(|pass| pass.reversed) && passes.iter().any(|pass| !pass.reversed)
+    passes.iter().any(|forward| {
+        forward.order() == Order::Forward
+            && passes
+                .iter()
+                .any(|pass| pass.order() == Order::Reversed && pass.id != forward.id)
+    })
 }
 
 /// `path`'s times on the board and every reason it cannot rank.
@@ -282,9 +288,13 @@ fn entry<'a>(passes: &[&'a Record], path: Path, mode: Mode) -> Entry<'a> {
                 reasons.push(format!("{prefix}was skipped"));
                 continue;
             };
-            let mut found = record.faults(mode, &pass.workload);
+            let mut found: Vec<String> = record
+                .faults(mode, &pass.workload)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
             if strict && let Some(run) = record.run(mode) {
-                found.extend(run.fixture_faults());
+                found.extend(run.fixture_faults(&pass.workload, &pass.machines));
                 if run.drift_ms().abs() > STABLE_MS {
                     found.push("its times never settled".to_owned());
                 }

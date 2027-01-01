@@ -151,7 +151,12 @@ through an authorized `bifrost.gateway.calls` query.
 
 Each mode is reconciled before the next starts, and a fault stops that path
 there (`a_mode_must_reconcile_before_the_next`). Logs are due within 60 s of
-the scheduled load ending. Wyrd must also report no active call and an empty
+the scheduled load ending, on one clock: the driver times from that stop until
+it holds the agent's answer, so delivering the command and returning the logs
+count. The agent is only told how long to wait.
+`logs_are_due_on_one_clock_through_delivery` passes exactly 60 s and refuses a
+nanosecond more, and refuses 59.8 s before sending, 300 ms of delivery and
+50 ms of work. Wyrd must also report no active call and an empty
 Scribe outbox before that readback. Logs that arrive late are told apart from
 logs that never arrive.
 
@@ -197,16 +202,16 @@ hardware. `the_experiment_reader_refuses_a_leaderboard_record` covers
 `capacity report` and `compare`.
 
 **Entry 6 · macOS smoke.** `mise run benchmark:gateway:leaderboard -- --smoke`
-on commit `2c660ffff` exited 0 and saved
-`target/benchmarks/leaderboard/20270101T180552Z/`. It made ten runs at 5/s,
+on commit `e04ff1b1d` exited 0 and saved
+`target/benchmarks/leaderboard/20270101T181904Z/`. It made ten runs at 5/s,
 each 10 warmup and 25 measured calls, none missed. Every gateway logged 100%
 in both modes and both tables are unranked. `record.json` holds
-`elapsed_seconds` 228.33, which includes writing the record and tables, against
+`elapsed_seconds` 227.78, which includes writing the record and tables, against
 70 s of scheduled traffic. No container, volume or process of the run was
-left. `-- --report` on that record reproduced `tables.md` byte for byte, and
-`capacity report` and `capacity compare` refused it. The record says `dirty`
-only because `review.md` and this file were uncommitted; the commits after it
-change documents alone.
+left. `-- --report` on that record reproduced `tables.md` byte for byte. The
+record says `dirty` only because this file was uncommitted; the commit after
+it changes this file alone. The Round 2 review accepted the earlier `20270101T180552Z` smoke of
+`2c660ffff`; `capacity report` and `capacity compare` were run on that record.
 
 No automated test interrupts the removal of a real stack.
 `a_command_is_abandoned_only_when_its_driver_goes` covers the agent's side.

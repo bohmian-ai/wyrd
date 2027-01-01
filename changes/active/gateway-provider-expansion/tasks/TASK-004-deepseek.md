@@ -82,7 +82,7 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 ## Execution record
 
 Base and pinned reader: `25287f079e5e89c937bc017d795c652301a009ee`. Final code
-commit: `787b1de63add564f2086cb77620c4b9d6cda5191`, which includes `main` at
+commit: `c59da12375e605828bc9a9e6325a414e8c354f3a`, which includes `main` at
 `cabaf3dcb9`; later commits change this file only.
 
 - **Design.** `deepseek` leaves the `wyrd-spec` list of read-only identities and
@@ -97,7 +97,7 @@ commit: `787b1de63add564f2086cb77620c4b9d6cda5191`, which includes `main` at
   Repeating the command writes only the credential. It refuses a differing
   deployment and points at `--file`, so stored access is never overwritten.
   `test_installed_cli_gateway_setup` runs the same setup, redacted readback and
-  refusals with the installed `wyrd` binary beside an already configured tenant. The
+  refusals with the packaged and installed `wyrd` executable beside an already configured tenant. The
   command needs `gateway:read`. Of two concurrent first creations, the last
   committed wins.
 - **Item 2.** `built_in_and_custom_deepseek_stay_apart` covers both identities,
@@ -122,15 +122,17 @@ commit: `787b1de63add564f2086cb77620c4b9d6cda5191`, which includes `main` at
   Responses each decode only their own schema. The Chat decoder also reads
   DeepSeek's `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`: a cached
   count from either place is recorded, and counts that are malformed, exceed the
-  prompt, differ or do not add up to it leave usage unknown.
+  prompt, differ or do not add up to it leave usage unknown. The recorded provider
+  usage leaves out a cached count the provider left out, so it cannot contradict
+  the accounted one.
   `test_deepseek_cache_counts_that_disagree_keep_their_reservation` shows such
   calls keep their full reservation, buffered and streamed.
-- **Item 5.** `mise run test:gateway:cutover 25287f079e 787b1de63a --enabled deepseek`
+- **Item 5.** `mise run test:gateway:cutover 25287f079e c59da12375 --enabled deepseek`
   passed. The writer stored and served DeepSeek; the reader then ran alone, read
   the stored rows and offered no new model; the writer returned to remove them;
   and the reader served its restored traffic. Record:
-  `target/cutover/record-25287f079e-787b1de63a-deepseek-passed.json`, SHA-256
-  `4df53a15fcb02dc4695a4c050e3e0ea8a04f11e7e7192648530a8eb9b937d4d5`.
+  `target/cutover/record-25287f079e-c59da12375-deepseek-passed.json`, SHA-256
+  `1f652dec615bc57ef1b5f6adca638338f46c1cd24afbe632b7fee6eaeda1b8a1`.
 - **Price limitation.** The live reference catalog prices `deepseek-flash` by time
   of day, which Wyrd does not represent, so the model is unpriced until an
   administrator records a price. The guide says so. Price tests use a local
@@ -151,19 +153,29 @@ On the final code commit:
 
 | Check | Result |
 |---|---|
-| Library tests of `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, with PG | 1,138 passed |
-| Rust journeys `deepseek::` and `identities::` | 4 passed |
-| CLI `gateway_server_journey` | 4 passed |
-| `test_gateway_openai_client.py`, `test_gateway_admin.py` | 87 passed |
-| `test_installed_cli_gateway_setup`, with rebuilt binaries | passed |
+| Library tests of `wyrd-gateway` | 163 passed |
+| Rust journeys `deepseek::` in `wyrd-testing` | 3 passed |
+| `test_installed_cli_gateway_setup` through `check_ts_package.mjs`, with rebuilt packages and binaries | passed |
 | `test:gateway:cutover` | passed |
-| Clippy `-D warnings`, all features and targets, of `wyrd-cli`, `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, `wyrd-testing`, `wyrd-skald-providers` | passed |
-| `fmt:check`, `lint:workspace:governance` (base `cabaf3dcb9`), `codegen:check`, `docs:check`, `py:lints`, `py:typecheck` | passed |
-| `git diff --check origin/main HEAD` | clean |
+| Clippy `-D warnings`, all features and targets, of `wyrd-gateway` | passed |
+| `fmt:check`, `py:format:check`, `py:lints`, `py:typecheck`, `lint:workspace:governance` (base `cabaf3dcb9`) | passed |
+| `git diff --check cabaf3dcb9 HEAD` | clean |
 
-The 87 Python tests ran one commit earlier, on `72883fb8e3`. The final commit
-changes one expected message in `test_local_development.py`, which they do not
-import, so the result is reused.
+On `787b1de63a`, and not repeated:
+
+| Check | Result |
+|---|---|
+| Library tests of `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, with PG | 1,138 passed |
+| Rust journey `identities::` | 1 passed |
+| CLI `gateway_server_journey` | 4 passed |
+| `test_gateway_openai_client.py`, `test_gateway_admin.py`, on `72883fb8e3` | 87 passed |
+| Clippy `-D warnings` of `wyrd-cli`, `wyrd-spec`, `wyrd-server-gateway`, `wyrd-testing`, `wyrd-skald-providers` | passed |
+| `codegen:check`, `docs:check` | passed |
+
+Since then only the Chat usage decoder, its unit test and the executable the
+installed CLI test runs have changed. Which usage is accepted and the amounts
+accounted are the same; only the recorded provider usage differs, when the
+provider leaves out a cached count.
 
 Before `main` was merged, `c2373c7a37` or its parent also passed the full
 `test:gateway:journey` parts (Rust 37, Vault 2, MCP 1, Rust SDK 55, Python 149,

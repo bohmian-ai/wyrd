@@ -47,9 +47,10 @@ use vertex::Vertex;
 
 /// Base URL overrides of the built-in adapters.
 ///
-/// `None` keeps the Skald client's provider endpoint, which production uses;
-/// tests and local development point the built-ins at local provider
-/// fixtures, the latter through the server's non-production
+/// `None` keeps the adapter's own endpoint, which production uses. `DeepSeek`,
+/// Mistral and Meta supply their own fixed HTTPS base URL, never the default of
+/// the Skald client they share; the other built-ins use their Skald client's.
+/// Tests and local development point the built-ins at local provider fixtures, the latter through the server's non-production
 /// `[gateway.endpoints]` configuration. OpenAI-compatible deployments always
 /// use their own declared base URL.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]

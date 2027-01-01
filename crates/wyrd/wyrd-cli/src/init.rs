@@ -1695,6 +1695,14 @@ async fn stored_deployments(
 ///
 /// Returns `None` when no key is detected or the offer is declined.
 ///
+/// # Cancellation
+/// The only awaits are the terminal questions, and the answers live in this
+/// future alone. Dropping it, or failing part way through the questions,
+/// discards the whole pending selection before anything is applied, so no
+/// credential or deployment is written. Printed text stays on the terminal and
+/// an answer already read is lost. Calling it again is safe: it detects the keys
+/// and asks every question anew.
+///
 /// # Errors
 /// Returns terminal failures and an invalid resulting document.
 #[cfg(unix)]

@@ -6415,8 +6415,8 @@ Plan for downtime: gateway calls and every other request fail from the moment yo
 You can upgrade directly to the new release; you do not need to install an intermediate one.
 
 1. Back up the database, and keep the old `wyrd-server` binary or image.
-2. Close traffic at your load balancer or gateway, so no request reaches a replica.
-3. Stop every old replica with `SIGTERM` and wait for each process to exit. A stopping replica finishes the calls it already accepted.
+2. Close traffic at your load balancer or gateway so it sends no new request, then wait until it has no open connection to a replica. A stopping replica cancels the gateway calls it still holds.
+3. Stop every old replica with `SIGTERM` and wait for each process to exit.
 4. Check that none is left. Count every replica, including any your orchestrator restarts, and look for remaining database sessions. This must return no rows:
 
     ```sql

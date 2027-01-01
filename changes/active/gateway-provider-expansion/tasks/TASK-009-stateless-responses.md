@@ -54,7 +54,7 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 ## Execution record
 
 Original base `08f60d687f`; `main` at `25287f079e`, with TASK-003, is merged in
-`b0972006ee` without conflicts. Tested code revision `937586cca8`; the later
+`b0972006ee` without conflicts. Tested code revision `fee982d836`; the later
 commit changes this file only.
 
 - **Design.** Responses converts to Messages directly, in
@@ -90,9 +90,10 @@ commit changes this file only.
   checks code, field and no delivery. Unit tests hold the longer list.
   `test_provider_held_response_state_never_moves_to_another_target` throttles
   calls naming `previous_response_id`, a file as an item, a file in a message,
-  a vector store, and an image mask, beside a second capable OpenAI account with
+  a vector store, an image mask, encrypted reasoning, and a compaction without an
+  identifier, beside a second capable OpenAI account with
   its own key: each is sent once, paid by the requested account's key. The same
-  call without a reference goes to the first account, the second, then Anthropic,
+  call with none of these goes to the first account, the second, then Anthropic,
   each with its own key.
 - **Item 4.** Open. The Grok and DeepSeek storage checks need TASK-004 and
   TASK-005, so they run at integrated review. The existing OpenAI native
@@ -132,6 +133,30 @@ commit changes this file only.
 - **Review round 2, journey order.** A fifth failure in a row starts the
   documented deployment cooldown, so the call that may move now runs first. The
   image mask call is then sent while its account is cooling down, and stays.
+- **Review round 3, root cause.** The detector treated a call holding its whole
+  conversation as one any account can serve, and looked for reference names at any
+  depth. It now classifies each item and tool by its type, which replaces the
+  reasoning rule of round 1 and the walk of round 2. Every reasoning and
+  compaction item pins its call, with or without an identifier or encrypted
+  content; so does a function call or result made by a provider-run program. For a
+  tool, offered or listed in `tool_choice.allowed_tools`, only the members that
+  tool defines for naming provider state are read. Function schemas and MCP
+  `headers` no longer pin a call. Shell containers and skills are read too,
+  because `allowed_tools` accepts any definition.
+- **Review round 3, effect.** A conversation replaying OpenAI reasoning or
+  compaction has no fallback: a failure of its account reaches the caller.
+- **Review round 3, falsification.** The unit test failed on the round 2 detector.
+  One temporary server build could switch off either classification. With reasoning
+  off, and with compaction off, the journey failed because that call reached the
+  second account; with neither off it passed. The switch was removed and the
+  extension rebuilt.
+- **Commands on `fee982d836`, all exit 0.** `mise run dev:test -- wyrd-gateway
+  'all()'` (143); `mise run py:setup`, then `test_gateway_openai_client.py` (47,
+  in three parts, each under its own Postgres); Clippy with `-D warnings` on all
+  targets of `wyrd-gateway`; `fmt:check`; `lint:workspace:governance` on
+  `25287f079e`; `docs:check`; `py:lints`; `py:typecheck`; `git diff --check
+  origin/main HEAD`. `wyrd-skald-spec`, `wyrd-spec` and `adapter/stream.rs` are
+  unchanged, so their evidence and the ingress journey's stand.
 - **Commands on `937586cca8`, all exit 0.** `mise run dev:test -- wyrd-gateway
   'all()'` (143) and `-- wyrd-spec 'all()'` (851); `mise run ui:build:spa` and
   `mise run py:setup`, then `test_gateway_openai_client.py` (47, run as three

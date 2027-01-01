@@ -805,6 +805,10 @@ mod tests {
             replay(
                 json!({"type": "reasoning", "summary": [], "id": "rs_1", "encrypted_content": "gAAA"}),
             ),
+            replay(json!({"type": "reasoning", "summary": [], "encrypted_content": ""})),
+            replay(json!({"type": "item_reference", "id": "msg_1"})),
+            replay(json!({"id": "msg_1"})),
+            replay(json!({"type": null, "id": "msg_1"})),
             replay(json!({"type": "compaction", "encrypted_content": "gAAA"})),
             replay(json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAA"})),
             called_by(json!({"type": "program", "caller_id": "prog_1"})),
@@ -829,6 +833,7 @@ mod tests {
         ];
         let free = vec![
             json!({"input": [{"role": "user", "content": "file_id"}]}),
+            json!({"input": [{"role": "user", "id": "msg_1", "content": "hi"}]}),
             output(json!([{"type": "input_text", "text": "3 C"}])),
             called_by(json!({"type": "direct"})),
             allowed(json!({"type": "function", "name": "w"})),

@@ -83,7 +83,7 @@ impl Grok {
         if responses::needs_stored(body) {
             return Err(UnsupportedRequest::new(
                 "input",
-                "names a file or item stored at the provider; send its content",
+                "names a file, or an item without its content, stored at the provider; send the content",
             ));
         }
         Ok(())
@@ -208,7 +208,14 @@ mod tests {
         let result = json!({"type": "function_call_output", "call_id": "c", "output": "1"});
         let sealed = json!({"type": "reasoning", "id": "rs_1", "summary": [],
             "encrypted_content": "gAAA"});
-        let bare = json!({"type": "reasoning", "id": "rs_1", "summary": []});
+        let reasoning = |extra: Value| {
+            let mut item = json!({"type": "reasoning", "id": "rs_1", "summary": []});
+            for (name, value) in extra.as_object().expect("object") {
+                item[name] = value.clone();
+            }
+            json!({"input": [user, item]})
+        };
+        let summary = json!([{"type": "summary_text", "text": "thought"}]);
         let file = json!({"type": "input_file", "file_id": "f"});
         let function = json!({"type": "function", "name": "f"});
         let allowed = json!({"type": "allowed_tools", "mode": "auto",
@@ -236,7 +243,17 @@ mod tests {
                 json!({"search_parameters": {"mode": "auto"}}),
                 Some("search_parameters"),
             ),
-            (json!({"input": [user, bare]}), Some("input")),
+            (reasoning(json!({"encrypted_content": "gAAA"})), None),
+            (reasoning(json!({})), Some("input")),
+            (reasoning(json!({"summary": summary})), Some("input")),
+            (reasoning(json!({"encrypted_content": null})), Some("input")),
+            (reasoning(json!({"encrypted_content": ""})), Some("input")),
+            (reasoning(json!({"encrypted_content": " "})), Some("input")),
+            (
+                reasoning(json!({"encrypted_content": "", "summary": summary})),
+                Some("input"),
+            ),
+            (reasoning(json!({"encrypted_content": 7})), Some("body")),
             (
                 json!({"input": [{"role": "user", "content": [file]}]}),
                 Some("input"),

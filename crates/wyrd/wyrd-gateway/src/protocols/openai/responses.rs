@@ -81,8 +81,8 @@ pub(crate) fn holds_state(body: &RequestJson) -> bool {
 /// Whether a Responses `body` needs something its provider stored: what
 /// [`holds_state`] finds, except an item whose whole content the body carries.
 ///
-/// Reasoning a provider returned encrypted is opaque elsewhere, yet replaying it
-/// reads nothing stored.
+/// Reasoning replayed with its encrypted content is opaque elsewhere, yet reads
+/// nothing stored.
 pub(crate) fn needs_stored(body: &RequestJson) -> bool {
     refers(body, item_refers)
 }
@@ -334,20 +334,29 @@ fn item_opaque(item: &Object<'_>) -> bool {
 
 /// Whether an input `item` names something the provider account holds: the
 /// program that made its call, an uploaded file, itself or in a
-/// [part](part_refers), or reasoning given by its identifier alone.
+/// [part](part_refers), another item, or reasoning without the encrypted content
+/// that replaces the stored original.
 ///
-/// Identifiers that only label an item or pair a call with its result name
-/// nothing stored.
+/// A reasoning summary or a blank `encrypted_content` replaces nothing. An item
+/// reference may leave out its `type`, which an easy message may too, but only
+/// the message has a `role`. Identifiers that only label an item or pair a call
+/// with its result name nothing stored.
 fn item_refers(item: &Object<'_>) -> bool {
     let program = item
         .get("caller")
         .and_then(Member::object)
         .is_some_and(|caller| kind(caller) == "program" && says(caller, "caller_id"));
-    let bare = kind(item) == "reasoning"
-        && !["encrypted_content", "content", "summary"]
-            .iter()
-            .any(|name| says(item, name));
-    bare || program
+    let stored = match kind(item) {
+        "reasoning" => !matches!(
+            item.get("encrypted_content"),
+            Some(Member::Text(sealed)) if !sealed.trim().is_empty()
+        ),
+        "item_reference" => true,
+        "" => says(item, "id") && !says(item, "role"),
+        _ => false,
+    };
+    stored
+        || program
         || says(item, "file_id")
         || ["content", "output"]
             .iter()

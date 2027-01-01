@@ -483,6 +483,8 @@ def responses_events(answer: dict[str, Any]) -> list[dict[str, Any]]:
             empty = {**item, "arguments": "", "status": "in_progress"}
             arguments = {"type": "response.function_call_arguments.delta", **at}
             deltas = [{**arguments, "delta": item["arguments"]}]
+        elif item["type"] == "reasoning":
+            empty, deltas = {**item, "encrypted_content": None}, []
         else:
             [part] = item["content"]
             at["content_index"] = 0

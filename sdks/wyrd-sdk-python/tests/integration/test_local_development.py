@@ -459,6 +459,7 @@ PROVIDER_KEY_VARIABLES = (
     "GEMINI_API_KEY",
     "TYPESAFE_API_KEY",
     "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
 )
 """Provider keys ``wyrd init`` offers; removed so only a test opts in to the offer."""
 

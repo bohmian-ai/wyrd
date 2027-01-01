@@ -47,12 +47,15 @@ impl DeepSeek {
     ///
     /// `DeepSeek` silently ignores what it does not support, so a request
     /// relying on stored state or on a tool the provider runs is refused here
-    /// instead of being answered without it.
+    /// instead of being answered without it. Reasoning may be replayed as the
+    /// plain text `DeepSeek` returns it in.
     ///
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming `store` unless it is absent, null
-    /// or `false`, and for Responses what [`responses::stateless`] returns.
+    /// or `false`, and for Responses what [`responses::stateless`] returns, or
+    /// `input` when the body still
+    /// [needs something stored](responses::needs_stored_beyond_text).
     pub(super) fn withheld(
         operation: GatewayOperation,
         body: &RequestJson,
@@ -68,6 +71,12 @@ impl DeepSeek {
         }
         if operation == GatewayOperation::Responses {
             responses::stateless(body, "DeepSeek")?;
+            if responses::needs_stored_beyond_text(body) {
+                return Err(UnsupportedRequest::new(
+                    "input",
+                    "names a response or file, or an item without its content, stored at the provider; send the content",
+                ));
+            }
         }
         Ok(Self::WITHHELD)
     }
@@ -150,6 +159,37 @@ mod tests {
         assert_eq!(sent, json!({"model": "m", "input": "hi"}));
     }
 
+    /// Asserts that a body with each case's members is refused under its field,
+    /// or accepted when it has none, on Responses and, for `store`, on Chat.
+    ///
+    /// # Panics
+    /// Panics when a body is judged otherwise.
+    fn assert_judged(cases: &[(Value, Option<&str>)]) {
+        for (members, field) in cases {
+            let mut body = json!({"model": "deepseek-flash", "input": "hi"});
+            for (name, value) in members.as_object().expect("object") {
+                body[name] = value.clone();
+            }
+            let judged = |operation, body: &Value| {
+                DeepSeek::withheld(operation, &RequestJson::from(body.clone()))
+                    .map_err(|error| error.field)
+            };
+            let expected = field.map_or(Ok("store"), |field| Err(field.to_owned()));
+            assert_eq!(
+                judged(GatewayOperation::Responses, &body),
+                expected,
+                "{members}"
+            );
+            if members.get("store").is_some() {
+                assert_eq!(
+                    judged(GatewayOperation::ChatCompletions, &body),
+                    expected,
+                    "{members}"
+                );
+            }
+        }
+    }
+
     /// Requests needing stored state or a provider-run tool are refused under
     /// the member at fault, and a stateless tool turn is not.
     ///
@@ -159,7 +199,6 @@ mod tests {
     fn stored_state_and_hosted_tools_are_refused() {
         let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
         let result = json!({"type": "function_call_output", "call_id": "c", "output": "1"});
-        let reasoning = json!({"type": "reasoning", "summary": []});
         let user = json!({"role": "user", "content": "hi"});
         let mut spaced = call.clone();
         spaced["namespace"] = json!("n");
@@ -167,7 +206,7 @@ mod tests {
         let namespace =
             json!({"type": "namespace", "name": "n", "description": "d", "tools": [function]});
         let cases = [
-            (json!({"input": [user, reasoning, call, result]}), None),
+            (json!({"input": [user, call, result]}), None),
             (json!({"tools": [function]}), None),
             (json!({"store": false, "background": false}), None),
             (json!({"store": null, "previous_response_id": null}), None),
@@ -195,28 +234,74 @@ mod tests {
                 Some("body"),
             ),
         ];
-        for (members, field) in cases {
-            let mut body = json!({"model": "deepseek-flash", "input": "hi"});
+        assert_judged(&cases);
+    }
+
+    /// Something only the provider holds is refused however deep the body names
+    /// it, and reasoning that carries its own content is not.
+    ///
+    /// # Panics
+    /// Panics when a request is accepted or refused otherwise.
+    #[test]
+    fn provider_held_references_are_refused() {
+        let user = json!({"role": "user", "content": "hi"});
+        let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "c", "output": "1"});
+        let reasoning = |members: Value| {
+            let mut item = json!({"type": "reasoning", "id": "rs_1", "summary": []});
             for (name, value) in members.as_object().expect("object") {
-                body[name] = value.clone();
+                item[name] = value.clone();
             }
-            let judged = |operation, body: &Value| {
-                DeepSeek::withheld(operation, &RequestJson::from(body.clone()))
-                    .map_err(|error| error.field)
-            };
-            let expected = field.map_or(Ok("store"), |field| Err(field.to_owned()));
-            assert_eq!(
-                judged(GatewayOperation::Responses, &body),
-                expected,
-                "{members}"
-            );
-            if members.get("store").is_some() {
-                assert_eq!(
-                    judged(GatewayOperation::ChatCompletions, &body),
-                    expected,
-                    "{members}"
-                );
-            }
-        }
+            item
+        };
+        let thought = |text: &str| json!([{"type": "reasoning_text", "text": text}]);
+        let readable = reasoning(json!({"content": thought("because")}));
+        let sealed = reasoning(json!({"encrypted_content": "gAAA"}));
+        let summary = json!([{"type": "summary_text", "text": "because"}]);
+        let file = json!({"type": "input_file", "file_id": "f"});
+        let image = json!({"type": "input_image", "file_id": "f"});
+        let read = json!({"type": "function_call_output", "call_id": "c", "output": [file]});
+        let cases = [
+            (json!({"input": [user, readable, call, result]}), None),
+            (json!({"input": [user, sealed, call, result]}), None),
+            (
+                json!({"input": [user, reasoning(json!({}))]}),
+                Some("input"),
+            ),
+            (
+                json!({"input": [user, reasoning(json!({"summary": summary}))]}),
+                Some("input"),
+            ),
+            (
+                json!({"input": [user, reasoning(json!({"encrypted_content": " "}))]}),
+                Some("input"),
+            ),
+            (
+                json!({"input": [user, reasoning(json!({"content": thought(" ")}))]}),
+                Some("input"),
+            ),
+            (
+                json!({"input": [{"role": "user", "content": [file]}]}),
+                Some("input"),
+            ),
+            (
+                json!({"input": [{"role": "user", "content": [image]}]}),
+                Some("body"),
+            ),
+            (json!({"input": [user, call, read]}), Some("input")),
+            (
+                json!({"prompt_cache_options": {"comparison_response_id": "r"}}),
+                Some("input"),
+            ),
+            (
+                json!({"prompt_cache_options": {"comparison_response_id": null}}),
+                None,
+            ),
+            (
+                json!({"tools": [{"type": "file_search", "vector_store_ids": ["v"]}]}),
+                Some("tools[0]"),
+            ),
+        ];
+        assert_judged(&cases);
     }
 }

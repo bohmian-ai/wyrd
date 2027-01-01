@@ -791,7 +791,7 @@ def assert_built_in_deepseek_setup(
 
     before = state()
     for name, model, key, caller, reason in (
-        ("deepseek", "deepseek-flash", "deepseek-key", env, "DEEPSEEK_API_KEY"),
+        ("deepseek", "deepseek-flash", "deepseek-key", env, "unset or empty"),
         ("deepseek", "", "deepseek-key", keyed, "model"),
         # Names the tenant already uses for another supplier.
         ("openai-prod", "deepseek-flash", "deepseek-key", keyed, "use --file to change one"),

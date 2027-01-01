@@ -669,48 +669,13 @@ mod tests {
             );
             assert_eq!(retained(claude, state), (Err(member.to_owned()), vec![]));
         }
-        let file = json!({"type": "input_file", "file_id": "file_1"});
-        let output = |parts: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
-        let reasoning = |extra: &str| json!({"input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": extra}, {"role": "user", "content": "hi"}]});
-        let tool = |tool: Value| json!({"tools": [tool]});
-        let mut stored = reasoning("");
-        stored["input"][0]["encrypted_content"] = Value::Null;
-        for state in [
-            json!({"input": [file]}),
-            json!({"input": [{"role": "user", "content": [file]}]}),
-            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a \"b\""}, file]}]}),
-            output(json!([file])),
-            stored,
-            tool(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
-            tool(json!({"type": "code_interpreter", "container": "cntr_1"})),
-            tool(
-                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_1"]}}),
-            ),
-            tool(json!({"type": "image_generation", "input_image_mask": {"file_id": "file_1"}})),
-            tool(
-                json!({"type": "mcp", "server_label": "s", "server_url": "", "tunnel_id": "tunnel_1"}),
-            ),
-            json!({"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}]}]}),
-            json!({"prompt_cache_options": {"comparison_response_id": "resp_1"}}),
-        ] {
+        let (held, free) = referring_bodies();
+        for state in held {
             let kept = retained("chat/gpt-4o", state.clone());
             assert_eq!(kept, (Ok(()), vec![native[0].clone()]), "{state}");
             assert_eq!(retained(claude, state.clone()).1, [""; 0], "{state}");
         }
-        for held_by_none in [
-            json!({"input": [{"role": "user", "content": "file_id"}]}),
-            output(json!([{"type": "input_text", "text": "3 C"}])),
-            reasoning("gAAA"),
-            tool(json!({"type": "file_search", "vector_store_ids": []})),
-            tool(
-                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
-            ),
-            tool(json!({"type": "image_generation", "input_image_mask": {"image_url": "data:"}})),
-            tool(
-                json!({"type": "function", "name": "w", "parameters": {"properties": {"file_id": {"type": "string"}}}}),
-            ),
-            json!({"prompt_cache_options": {"mode": "explicit"}}),
-        ] {
+        for held_by_none in free {
             let (_, kept) = retained("chat/gpt-4o", held_by_none.clone());
             assert!(kept.contains(&native[1]), "{held_by_none}: {kept:?}");
         }
@@ -728,6 +693,50 @@ mod tests {
             (Err("input[0].call_id".to_owned()), vec![])
         );
         assert_eq!(retained("chat/gpt-4o", orphan).1, native);
+    }
+
+    /// Members of Responses bodies naming something one account holds, and of
+    /// similar bodies naming nothing held.
+    fn referring_bodies() -> (Vec<Value>, Vec<Value>) {
+        let file = json!({"type": "input_file", "file_id": "file_1"});
+        let output = |parts: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
+        let reasoning = |extra: &str| json!({"input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": extra}, {"role": "user", "content": "hi"}]});
+        let tool = |tool: Value| json!({"tools": [tool]});
+        let mut stored = reasoning("");
+        stored["input"][0]["encrypted_content"] = Value::Null;
+        let held = vec![
+            json!({"input": [file]}),
+            json!({"input": [{"role": "user", "content": [file]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a \"b\""}, file]}]}),
+            output(json!([file])),
+            stored,
+            tool(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
+            tool(json!({"type": "code_interpreter", "container": "cntr_1"})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["file_1"]}}),
+            ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"file_id": "file_1"}})),
+            tool(
+                json!({"type": "mcp", "server_label": "s", "server_url": "", "tunnel_id": "tunnel_1"}),
+            ),
+            json!({"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}]}]}),
+            json!({"prompt_cache_options": {"comparison_response_id": "resp_1"}}),
+        ];
+        let free = vec![
+            json!({"input": [{"role": "user", "content": "file_id"}]}),
+            output(json!([{"type": "input_text", "text": "3 C"}])),
+            reasoning("gAAA"),
+            tool(json!({"type": "file_search", "vector_store_ids": []})),
+            tool(
+                json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
+            ),
+            tool(json!({"type": "image_generation", "input_image_mask": {"image_url": "data:"}})),
+            tool(
+                json!({"type": "function", "name": "w", "parameters": {"properties": {"file_id": {"type": "string"}}}}),
+            ),
+            json!({"prompt_cache_options": {"mode": "explicit"}}),
+        ];
+        (held, free)
     }
 
     /// Turns no provider could follow, with the message and member at fault

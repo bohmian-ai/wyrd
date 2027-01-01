@@ -459,6 +459,7 @@ PROVIDER_KEY_VARIABLES = (
     "GEMINI_API_KEY",
     "TYPESAFE_API_KEY",
     "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
 )
 """Provider keys ``wyrd init`` offers; removed so only a test opts in to the offer."""
 
@@ -755,26 +756,32 @@ class LosingProxy(BaseHTTPRequestHandler):
         """Keep proxy traffic out of test output."""
 
 
-def assert_built_in_deepseek_setup(
-    wyrd: Callable[..., subprocess.CompletedProcess[str]], env: dict[str, str]
+def assert_built_in_setup(
+    wyrd: Callable[..., subprocess.CompletedProcess[str]],
+    env: dict[str, str],
+    *,
+    adapter: str,
+    model: str,
+    variable: str,
 ) -> None:
-    """Configure DeepSeek by flags with the installed CLI, beside what the tenant already has.
+    """Configure ``adapter`` by flags with the installed CLI, beside what the tenant already has.
 
-    ``wyrd`` runs one command, with ``env`` unless given another ``caller``. A
+    ``wyrd`` runs one command, with ``env`` unless given another ``caller``, and
+    reads the key from ``variable``. A
     missing key and documents the CLI or server refuses leave every stored
     credential and deployment as it was. Success stores the pair together and
     shows the key nowhere. The pair is deleted again, so the tenant ends as it
     started.
     """
-    secret = "sk-deepseek-installed"
-    keyed = {**env, "DEEPSEEK_API_KEY": secret}
+    secret, key_name = f"sk-{adapter}-installed", f"{adapter}-key"
+    keyed = {**env, variable: secret}
 
     def put(
-        name: str, model: str, caller: dict[str, str], key: str = "deepseek-key"
+        name: str, model: str, caller: dict[str, str], key: str = key_name
     ) -> subprocess.CompletedProcess[str]:
         result = wyrd(
-            *("gateway", "deployment", "put", name, "--adapter", "deepseek", "--model", model),
-            *("--key-name", key, "--key-env", "DEEPSEEK_API_KEY"),
+            *("gateway", "deployment", "put", name, "--adapter", adapter, "--model", model),
+            *("--key-name", key, "--key-env", variable),
             caller=caller,
         )
         assert secret not in result.stdout + result.stderr
@@ -790,33 +797,36 @@ def assert_built_in_deepseek_setup(
         return [read("credential", "list"), read("deployment", "list")]
 
     before = state()
-    for name, model, key, caller, reason in (
-        ("deepseek", "deepseek-flash", "deepseek-key", env, "unset or empty"),
-        ("deepseek", "", "deepseek-key", keyed, "model"),
+    for name, served, key, caller, reason in (
+        (adapter, model, key_name, env, "unset or empty"),
+        (adapter, "", key_name, keyed, "model"),
         # Names the tenant already uses for another supplier.
-        ("openai-prod", "deepseek-flash", "deepseek-key", keyed, "use --file to change one"),
-        ("deepseek", "deepseek-flash", "openai-key", keyed, "provider"),
+        ("openai-prod", model, key_name, keyed, "use --file to change one"),
+        (adapter, model, "openai-key", keyed, "provider"),
     ):
-        refused = put(name, model, caller, key)
+        refused = put(name, served, caller, key)
         assert refused.returncode != 0 and reason in refused.stderr, refused.stderr
         assert refused.stdout == ""
         assert state() == before, reason
 
-    applied = put("deepseek", "deepseek-flash", keyed)
+    applied = put(adapter, model, keyed)
     assert applied.returncode == 0, applied.stderr
-    deployment = read("deployment", "get", "deepseek")
+    deployment = read("deployment", "get", adapter)
     assert (deployment["adapter"], deployment["models"], deployment["auth"]) == (
-        "deepseek",
-        ["deepseek-flash"],
-        {"bearer": {"credential": "deepseek-key"}},
+        adapter,
+        [model],
+        {"bearer": {"credential": key_name}},
     )
-    credential = read("credential", "get", "deepseek-key")
-    assert (credential["provider"], credential["source"]) == ("builtin:deepseek", "managed_secret")
+    credential = read("credential", "get", key_name)
+    assert (credential["provider"], credential["source"]) == (
+        f"builtin:{adapter}",
+        "managed_secret",
+    )
     answer = json.loads(applied.stdout)
     assert answer["deployments"] == [deployment]
-    assert [stored["name"] for stored in answer["credentials"]] == ["deepseek-key"]
+    assert [stored["name"] for stored in answer["credentials"]] == [key_name]
 
-    for resource, name in (("deployment", "deepseek"), ("credential", "deepseek-key")):
+    for resource, name in (("deployment", adapter), ("credential", key_name)):
         removed = wyrd("gateway", resource, "delete", name)
         assert removed.returncode == 0, removed.stderr
     assert state() == before
@@ -830,7 +840,7 @@ def test_installed_cli_gateway_setup(tmp_path: Path) -> None:
     ``[gateway.endpoints]`` configuration. Refused files, including the
     shipped document with its ``local_env`` keys unset, write nothing; the
     document applied from the environment, and the two-step deployment list,
-    converge. Flags alone then set up DeepSeek beside them. A restart with
+    converge. Flags alone then set up DeepSeek and Grok beside them. A restart with
     ``--gateway-file`` reapplies the document, a fresh TypeScript process calls every deployment
     with the saved deployment alone, and each upstream sees its own key and
     never a Wyrd credential. One Agent per provider is then declared, pulled
@@ -917,7 +927,13 @@ def test_installed_cli_gateway_setup(tmp_path: Path) -> None:
                 assert json.loads(single.stdout)["name"] == "openai-prod", single.stderr
                 names = sorted(entry["name"] for entry in entries)
                 assert deployments() == names
-                assert_built_in_deepseek_setup(wyrd, env)
+                for adapter, model, variable in (
+                    ("deepseek", "deepseek-flash", "DEEPSEEK_API_KEY"),
+                    ("grok", "grok-4.7", "XAI_API_KEY"),
+                ):
+                    assert_built_in_setup(
+                        wyrd, env, adapter=adapter, model=model, variable=variable
+                    )
                 captured = wyrd("gateway", "capture-policy", "put", "--file", "capture-policy.json")
                 assert captured.returncode == 0, captured.stderr
 

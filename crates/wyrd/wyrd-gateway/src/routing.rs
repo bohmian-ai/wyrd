@@ -426,6 +426,7 @@ mod tests {
                 ),
                 native("judge", json!("jev")),
                 native("deepseek", json!("deepseek")),
+                native("grok", json!("grok")),
             ],
             json!({"rules": [{"scope": "global", "candidates": [model("claude/m")]}]}),
         );
@@ -446,8 +447,16 @@ mod tests {
             ("jev", "openai", false),
             ("openai", "deepseek", false),
             ("deepseek", "deepseek", false),
+            ("openai", "grok", false),
+            ("grok", "grok", false),
         ] {
-            let plan = chat(&snap, &format!("{deployment}/m"));
+            let requested = format!("{deployment}/m");
+            let plan = if deployment == "grok" {
+                let (call, operation) = (GatewayCallId::new_v7(), GatewayOperation::Responses);
+                CallPlan::new(&snap, call, operation, model(&requested), None)
+            } else {
+                chat(&snap, &requested)
+            };
             let outcome = plan.require_compatible_initial(&provider(prompt));
             assert_eq!(outcome.is_ok(), compatible, "{prompt} -> {deployment}");
             if let Err(error) = outcome {
@@ -796,6 +805,10 @@ mod tests {
             replay(
                 json!({"type": "reasoning", "summary": [], "id": "rs_1", "encrypted_content": "gAAA"}),
             ),
+            replay(json!({"type": "reasoning", "summary": [], "encrypted_content": ""})),
+            replay(json!({"type": "item_reference", "id": "msg_1"})),
+            replay(json!({"id": "msg_1"})),
+            replay(json!({"type": null, "id": "msg_1"})),
             replay(json!({"type": "compaction", "encrypted_content": "gAAA"})),
             replay(json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAA"})),
             called_by(json!({"type": "program", "caller_id": "prog_1"})),
@@ -820,6 +833,7 @@ mod tests {
         ];
         let free = vec![
             json!({"input": [{"role": "user", "content": "file_id"}]}),
+            json!({"input": [{"role": "user", "id": "msg_1", "content": "hi"}]}),
             output(json!([{"type": "input_text", "text": "3 C"}])),
             called_by(json!({"type": "direct"})),
             allowed(json!({"type": "function", "name": "w"})),

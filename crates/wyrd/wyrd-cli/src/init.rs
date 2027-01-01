@@ -1695,6 +1695,11 @@ async fn stored_deployments(
 ///
 /// Returns `None` when no key is detected or the offer is declined.
 ///
+/// It only asks: nothing is sent or stored, so dropping it at a question, or an
+/// error at a later one, changes nothing and loses the answers given so far.
+/// Printed text stays on the terminal, and part of an answer may have been read
+/// from it. Calling it again asks every question from the start.
+///
 /// # Errors
 /// Returns terminal failures and an invalid resulting document.
 #[cfg(unix)]
@@ -1718,7 +1723,7 @@ async fn offer_gateway() -> Result<Option<ProviderDeploymentsApply>, WyrdCliErro
         .collect();
     if detected.is_empty() {
         println!(
-            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY, DEEPSEEK_API_KEY) are set; gateway setup skipped."
+            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY, DEEPSEEK_API_KEY, XAI_API_KEY) are set; gateway setup skipped."
         );
         return Ok(None);
     }

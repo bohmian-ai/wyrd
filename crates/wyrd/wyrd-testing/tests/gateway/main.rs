@@ -1,6 +1,6 @@
+mod built_in;
 mod compatible;
 use wyrd_testing::gateway_harness as harness;
-mod deepseek;
 mod discovery;
 mod identities;
 mod native;

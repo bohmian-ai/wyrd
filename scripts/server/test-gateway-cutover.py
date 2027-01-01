@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -49,8 +49,23 @@ COMPILED_IN = re.compile(rb"/target/cutover/source/([0-9a-f]{40})(?![0-9a-f])")
 NEW_ADAPTERS = ("deepseek", "grok", "mistral", "meta")
 """Built-in adapters whose credentials carry a ``builtin:`` identity."""
 
-SERVED = {"deepseek": "deepseek-flash"}
-"""The model traffic calls on each adapter a release enables."""
+
+class Served(NamedTuple):
+    """How traffic calls one adapter a release enables."""
+
+    model: str
+    """The model called."""
+    route: str
+    """The gateway and supplier operation, below each one's base."""
+    base: str
+    """Path of the supplier's base URL."""
+
+
+SERVED = {
+    "deepseek": Served("deepseek-flash", "chat/completions", ""),
+    "grok": Served("grok-4.7", "responses", "/v1"),
+}
+"""Every adapter a release may enable."""
 
 INVALID = "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
 CLOSED_FIELDS = ("provider", "adapter", "deployments[1].adapter")
@@ -201,24 +216,31 @@ def note(event: str, **facts: Any) -> None:
 
 
 class Supplier(BaseHTTPRequestHandler):
-    """The one supplier both builds call: answers every chat and remembers who asked."""
+    """The one supplier both builds call: answers every chat and response and remembers who asked."""
 
-    seen: ClassVar[list[tuple[str, str]]] = []
-    """Model and bearer of every delivery, in arrival order."""
+    seen: ClassVar[list[tuple[str, str, str]]] = []
+    """Path, model and bearer of every delivery, in arrival order."""
     arrived: ClassVar[threading.Event] = threading.Event()
     """Set once the held call was delivered."""
     release: ClassVar[threading.Event] = threading.Event()
     """Lets the held call be answered."""
 
     def do_POST(self) -> None:
-        """Answer one chat completion, first waiting for release when asked to ``hold``."""
+        """Answer one call, first waiting for release when a chat asks to ``hold``.
+
+        A response is answered only when it declines storage and bounds its output.
+        """
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        self.seen.append((body["model"], self.headers.get("authorization", "")))
+        self.seen.append((self.path, body["model"], self.headers.get("authorization", "")))
+        if self.path.endswith("/responses"):
+            declined = body.get("store") is False and body.get("max_output_tokens") == 16
+            self.answer(200 if declined else 400, response(body["model"]))
+            return
         if body["messages"][0]["content"] == "hold":
             self.arrived.set()
             self.release.wait(30)
         message = {"role": "assistant", "content": "ok"}
-        answer = {
+        completion = {
             "id": "c",
             "object": "chat.completion",
             "created": 1,
@@ -226,8 +248,12 @@ class Supplier(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
-        payload = json.dumps(answer).encode()
-        self.send_response(200)
+        self.answer(200, completion)
+
+    def answer(self, status: int, body: dict[str, Any]) -> None:
+        """Send ``body`` as JSON."""
+        payload = json.dumps(body).encode()
+        self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
@@ -235,6 +261,19 @@ class Supplier(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         """Keep the record free of access lines."""
+
+
+def response(model: str) -> dict[str, Any]:
+    """A completed Responses answer of ``model``."""
+    return {
+        "id": "r",
+        "object": "response",
+        "created_at": 1,
+        "model": model,
+        "status": "completed",
+        "output": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
 
 
 def request(
@@ -399,6 +438,18 @@ def none_remain(replicas: list[Replica]) -> None:
     note("none remain", replicas=[replica.name for replica in replicas], database_sessions=held)
 
 
+def route_of(address: str) -> str:
+    """The operation ``address`` is called on; the models always called are chats."""
+    served = SERVED.get(address.partition("/")[0])
+    return served.route if served else "chat/completions"
+
+
+def supplier_path(address: str) -> str:
+    """The supplier path a call of ``address`` must arrive at."""
+    served = SERVED.get(address.partition("/")[0])
+    return f"{served.base if served else '/v1'}/{route_of(address)}"
+
+
 @dataclass
 class Traffic:
     """The application calls of the tenant, sent to every replica in turn while open."""
@@ -415,17 +466,18 @@ class Traffic:
     """Deliveries the supplier had received when traffic last closed."""
 
     def call(self, replica: Replica, model: str, content: str = "hi") -> tuple[int, str]:
-        """One chat completion of ``model`` through ``replica``."""
-        chat = {
-            "model": model,
-            "max_completion_tokens": 16,
-            "messages": [{"role": "user", "content": content}],
-        }
+        """One call of ``model`` through ``replica``, on the operation it is served on."""
+        route = route_of(model)
+        if route == "responses":
+            body = {"model": model, "max_output_tokens": 16, "store": False, "input": content}
+        else:
+            messages = [{"role": "user", "content": content}]
+            body = {"model": model, "max_completion_tokens": 16, "messages": messages}
         return request(
-            f"{replica.url}/v1/chat/completions",
+            f"{replica.url}/v1/{route}",
             method="POST",
             headers={"authorization": f"Bearer {self.key}", "content-type": "application/json"},
-            body=json.dumps(chat).encode(),
+            body=json.dumps(body).encode(),
         )
 
     def _send(self) -> None:
@@ -472,7 +524,10 @@ class Traffic:
             assert not self.failures, self.failures[0]
             assert time.monotonic() < deadline, f"calls went unanswered: {self.answered}"
             time.sleep(0.05)
-        expected = {(name.partition("/")[2], f"Bearer {key}") for name, key in self.models.items()}
+        expected = {
+            (supplier_path(name), name.partition("/")[2], f"Bearer {key}")
+            for name, key in self.models.items()
+        }
         assert set(Supplier.seen[before:]) == expected, "a supplier key moved to another model"
         note("traffic open", retries_while_loading=retries)
 
@@ -566,7 +621,7 @@ def read_alone(sha: str, home: Path, key: str, written: dict[str, Any], traffic:
             time.sleep(0.05)
         assert answer[0] == 200, f"{replica.name} cannot load the tenant: {answer}"
         offered = {model["id"] for model in json.loads(answer[1])["data"]}
-        new = {f"{adapter}/{model}" for adapter, model in SERVED.items()}
+        new = {f"{adapter}/{served.model}" for adapter, served in SERVED.items()}
         assert not offered & new, f"{replica.name} offers {offered}"
     note("older build read alone", read=written)
     stop(readers, traffic)
@@ -653,7 +708,7 @@ def administer(
         assert status == 200, f"{first.name} refused {route}: {status} {text}"
     for adapter in enabled:
         key = credential(f"{adapter}-key", f"builtin:{adapter}", f"sk-{adapter}")
-        target = {**deployment(adapter, adapter, key["name"]), "models": [SERVED[adapter]]}
+        target = {**deployment(adapter, adapter, key["name"]), "models": [SERVED[adapter].model]}
         body = {"credentials": [key], "deployments": [target]}
         status, text = first.admin(token, "provider-deployments", method="POST", body=body)
         assert status == 200, f"{first.name} refused {adapter}: {status} {text}"
@@ -723,7 +778,8 @@ def configure(home: Path, supplier: str, enabled: list[str]) -> None:
     A build refuses an endpoint it does not know, so the older one must never
     start with the newer one's file.
     """
-    endpoints = {"openai": f"{supplier}/v1", **dict.fromkeys(enabled, supplier)}
+    endpoints = {"openai": f"{supplier}/v1"}
+    endpoints |= {adapter: f"{supplier}{SERVED[adapter].base}" for adapter in enabled}
     (home / "server.toml").write_text(
         "[gateway.endpoints]\n"
         + "".join(f'{name} = "{url}"\n' for name, url in endpoints.items())
@@ -771,7 +827,9 @@ def cutover(old: str, new: str, enabled: list[str], home: Path, supplier: str) -
     administer(newer, token, supplier, enabled, reads=True)
     none_remain_running(older)
     traffic.still_closed()
-    traffic.models = KEYS | {f"{adapter}/{SERVED[adapter]}": f"sk-{adapter}" for adapter in enabled}
+    traffic.models = KEYS | {
+        f"{adapter}/{SERVED[adapter].model}": f"sk-{adapter}" for adapter in enabled
+    }
     traffic.open(newer)
 
     drain(newer, traffic)

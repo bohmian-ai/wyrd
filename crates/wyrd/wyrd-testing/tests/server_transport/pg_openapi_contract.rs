@@ -26,6 +26,7 @@ use tenant_mount::{
     POST_TENANT_MOUNT_OPERATIONS, PRE_TENANT_MOUNT_OPERATIONS, stays_unscoped, under_tenant_mount,
 };
 
+mod gateway_admin;
 mod tenant_mount;
 
 /// Media type RFC 9457 problem bodies are served with.
@@ -1310,111 +1311,6 @@ fn resolve_schema<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
         }
     }
     schema
-}
-
-/// Every gateway administration operation publishes its common and
-/// route-specific refusals as `application/problem+json` `WyrdProblem` bodies,
-/// and only the routes that can meet a credential conflict publish a 409. The
-/// composite apply publishes its typed request and response.
-///
-/// # Panics
-/// Panics when the test server fails or an operation's contract differs.
-#[tokio::test]
-async fn gateway_operations_publish_problem_json_refusals() {
-    let server = WyrdTestServer::start_in_process()
-        .await
-        .expect("test server starts");
-    let document = served_document(&server).await;
-    let credential = "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}";
-    let deployment = "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}";
-    let collection = "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments";
-    let operations: [(&str, &str, &[&str]); 18] = [
-        (credential, "put", &["400", "409"]),
-        (credential, "get", &["400", "404"]),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials",
-            "get",
-            &[],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/revoke",
-            "post",
-            &["400", "404"],
-        ),
-        (credential, "delete", &["400", "409"]),
-        (deployment, "put", &["400"]),
-        (deployment, "get", &["400", "404"]),
-        (collection, "get", &[]),
-        (collection, "post", &["400", "409"]),
-        (deployment, "delete", &["400"]),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
-            "put",
-            &["400"],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
-            "get",
-            &[],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
-            "delete",
-            &[],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
-            "put",
-            &["400", "409"],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
-            "get",
-            &[],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
-            "delete",
-            &[],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/capture-policy",
-            "put",
-            &["400"],
-        ),
-        (
-            "/v1/tenants/{tenantKey}/admin/gateway/capture-policy",
-            "get",
-            &[],
-        ),
-    ];
-    for (path, method, specific) in operations {
-        let responses = &document["paths"][path][method]["responses"];
-        assert_eq!(
-            responses.get("409").is_some(),
-            specific.contains(&"409"),
-            "{method} {path} publishes 409 only for reachable conflicts"
-        );
-        for status in ["401", "403", "503", "default"].iter().chain(specific) {
-            assert_eq!(
-                responses[*status]["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
-                "#/components/schemas/WyrdProblem",
-                "{method} {path} must publish {status} as problem+json"
-            );
-        }
-    }
-
-    let apply = &document["paths"][collection]["post"];
-    assert_eq!(
-        apply["requestBody"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/ProviderDeploymentsApply"
-    );
-    assert_eq!(
-        apply["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/ProviderDeploymentsApplied"
-    );
-
-    server.shutdown().await.expect("server shuts down");
 }
 
 /// The public gateway inference ingress publishes typed request, success, and

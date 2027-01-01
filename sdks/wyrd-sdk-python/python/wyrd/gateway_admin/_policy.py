@@ -160,8 +160,12 @@ Jev calls carry no usage bound, so a rejecting budget or token limit refuses the
 The DeepSeek adapter needs a bearer credential for provider ``builtin:deepseek``
 and serves ``chat_completions`` and stateless ``responses``: it refuses stored
 responses, continuations and tools other than functions.
-``"grok"``, ``"mistral"`` and ``"meta"`` are read but not yet written: this
-release serves nothing on them and refuses to store one.
+The Grok adapter needs a bearer credential for provider ``builtin:grok`` and
+serves ``responses`` only: a request must say ``store: false``, because Grok stores
+one that does not, and continuations, stored files and tools other than functions
+are refused.
+``"mistral"`` and ``"meta"`` are read but not yet written: this release serves
+nothing on them and refuses to store one.
 """
 
 

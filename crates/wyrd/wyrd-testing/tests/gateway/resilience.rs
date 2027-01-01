@@ -552,15 +552,22 @@ async fn gateway_cache_remote_preparation() {
     );
 }
 
-/// Serves only a price catalog valuing `gpt-4o` and `deepseek-flash` input at
-/// `input_mtok` from `prices`, so each value is a distinct revision. Cached
-/// `deepseek-flash` input always costs 1.
+/// Serves only a price catalog valuing `gpt-4o`, `deepseek-flash` and xAI's
+/// `grok-4.7` input at `input_mtok` from `prices`, so each value is a distinct
+/// revision. Cached input of the latter two always costs 1. Google lists
+/// `grok-4.7` too, at a price no direct call may be charged.
 pub(crate) async fn serve_prices(prices: &MockServer, input_mtok: u32) {
     let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
         {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
          "prices": {"input_mtok": input_mtok, "output_mtok": 15}}
     ]}, {"id": "deepseek", "name": "DeepSeek", "api_pattern": "x", "models": [
         {"id": "deepseek-flash", "match": {"equals": "deepseek-flash"},
+         "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
+    ]}, {"id": "google", "name": "Google", "api_pattern": "x", "models": [
+        {"id": "grok-4.7", "match": {"equals": "grok-4.7"},
+         "prices": {"input_mtok": 77, "cache_read_mtok": 77, "output_mtok": 77}}
+    ]}, {"id": "x-ai", "name": "xAI", "api_pattern": "x", "models": [
+        {"id": "grok-4.7", "match": {"equals": "grok-4.7"},
          "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
     ]}]);
     prices.reset().await;

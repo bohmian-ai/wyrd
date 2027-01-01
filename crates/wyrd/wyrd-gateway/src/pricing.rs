@@ -1149,6 +1149,56 @@ mod tests {
         assert_eq!(scheduled.price(&builtin, "deepseek-flash", now), None);
     }
 
+    /// Grok is priced by xAI's own catalog entries, whole calls at the higher tier
+    /// once their input reaches it. The same model offered by Google or another
+    /// reseller, listed first here, prices no direct call.
+    ///
+    /// # Panics
+    /// Panics when another supplier's price applies or a cost differs.
+    #[test]
+    fn grok_is_priced_from_its_own_entries_only() {
+        let now = "2026-12-31T02:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("time");
+        let resold = |id: &str| {
+            json!({"id": id, "models": [{"id": "grok-4.7", "match": {"equals": "grok-4.7"},
+                "prices": {"input_mtok": 1000, "output_mtok": 1000}}]})
+        };
+        let tiered =
+            |base: f64| json!({"base": base, "tiers": [{"start": 199_999, "price": base * 2.0}]});
+        let own = json!({"id": "x-ai", "models": [{"id": "grok-4.7",
+            "match": {"or": [{"equals": "grok-4.7"}, {"equals": "grok-4.7-latest"}]},
+            "prices": {"input_mtok": tiered(2.0), "cache_read_mtok": tiered(0.5),
+                "output_mtok": tiered(6.0)}}]});
+        let parsed = |document: serde_json::Value| {
+            PriceCatalog::parse(document.to_string().as_bytes(), "abc", now).expect("catalog")
+        };
+        let grok = served(json!("grok"));
+        let resellers = parsed(json!([resold("google"), resold("openrouter")]));
+        assert_eq!(resellers.price(&grok, "grok-4.7", now), None);
+
+        let all = parsed(json!([resold("google"), own, resold("openrouter")]));
+        let price = all.price(&grok, "grok-4.7", now).expect("priced");
+        for (input, cached, cost) in [
+            // 60k at 2, 40k at 0.5 and 10k output at 6, all per million.
+            ("100000", "40000", "0.2"),
+            // 160k at 4, 40k at 1 and 10k output at 12.
+            ("200000", "40000", "0.8"),
+        ] {
+            let used = usage(&[
+                ("input_tokens", "tokens", input),
+                ("output_tokens", "tokens", "10000"),
+                ("cache_read_input_tokens", "tokens", cached),
+                ("reasoning_output_tokens", "tokens", "9000"),
+            ]);
+            let charged = price.cost(&used).expect("cost");
+            assert_eq!(charged.to_decimal().as_str(), cost, "{input}");
+        }
+        assert_eq!(all.price(&grok, "grok-4.7-fast", now), None);
+        let compatible = json!({"openai_compatible": {"base_url": "https://api.grok.com/v1"}});
+        assert_eq!(all.price(&served(compatible), "grok-4.7", now), None);
+    }
+
     /// A tenant price wins over the catalog, which prices the models the tenant
     /// does not; a document without usable entries is no catalog.
     #[test]

@@ -31,7 +31,7 @@ BINDINGS = {
 
 def deploy(
     server: WyrdTestServer,
-    provider: Literal["openai", "anthropic", "gemini", "vertex", "deepseek"],
+    provider: Literal["openai", "anthropic", "gemini", "vertex", "deepseek", "grok"],
     adapter: ProviderAdapter | None = None,
     *,
     name: str | None = None,
@@ -50,8 +50,9 @@ def deploy(
     the deployment through the public Python ``Gateway``, both as the harness
     admin. It is the managed ``secret`` when one is given, so deployments can
     pay with distinct keys, and otherwise reads the operator binding the test
-    server assigns to ``provider``. DeepSeek has no such binding, so it needs a
-    ``secret``, and its credential carries the identity reserved for the built-in.
+    server assigns to ``provider``. DeepSeek and Grok have no such binding, so each
+    needs a ``secret``, and its credential carries the identity reserved for the
+    built-in.
     """
     gateway = Gateway(client_of(server))
     name = name or provider
@@ -59,7 +60,7 @@ def deploy(
     cli.put_provider_credential(
         {
             "name": credential,
-            "provider": "builtin:deepseek" if provider == "deepseek" else provider,
+            "provider": f"builtin:{provider}" if provider in ("deepseek", "grok") else provider,
             "source": {"managed_secret": {"secret": secret}}
             if secret
             else {"environment": {"binding": BINDINGS[provider]}},

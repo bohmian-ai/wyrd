@@ -595,7 +595,7 @@ pub struct WyrdTestServerBuilder {
     limits: Option<wyrd_server_foundation::LimitsConfig>,
     /// Built-in provider base URLs of an attached HTTP gateway engine; `None`
     /// keeps the default engine that dispatches nothing.
-    gateway_endpoints: Option<BuiltinEndpoints>,
+    gateway_endpoints: Option<Box<BuiltinEndpoints>>,
     /// Mock Slack and PagerDuty endpoints; `None` keeps the public ones.
     provider_endpoints: Option<ProviderEndpoints>,
     /// Address and token variable the declared test Vault backend uses.

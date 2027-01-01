@@ -674,12 +674,13 @@ const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&'static str
     }
 }
 
-/// Chat completion usage of Google token counts: thought tokens count as
-/// completion and reasoning tokens. `None` when [`totals`] finds none.
+/// Chat completion usage of Google token counts: tool-use prompts count as
+/// prompt tokens, and thought tokens as completion and reasoning tokens.
+/// `None` when [`totals`] finds none.
 fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
-    let (completion, total) = totals(usage)?;
+    let (prompt, completion, total) = totals(usage)?;
     Some(OpenAiUsage {
-        prompt_tokens: usage.prompt_token_count,
+        prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
         prompt_tokens_details: Some(OpenAiPromptTokensDetails {
@@ -693,30 +694,36 @@ fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
     })
 }
 
-/// Every output token of `usage`, thoughts included, and those with its prompt
-/// tokens. `None` when a sum overflows or `usage` contradicts itself: more
-/// cached than prompt tokens, or a total below its parts.
+/// Input, output and total tokens of `usage`, or `None` when a sum overflows or
+/// `usage` contradicts itself.
 ///
-/// A total above its parts is no contradiction, since Google also counts
-/// tool-use prompts there. A zero total is one that was not reported.
-fn totals(usage: &GoogleUsageMetadata) -> Option<(u64, u64)> {
+/// Tool-use prompts count as input and thoughts as output. Google reports the
+/// total as the sum of all four, so any other reported total, zero included, is
+/// a contradiction, as are more cached than prompt tokens. A total that was not
+/// reported contradicts nothing.
+fn totals(usage: &GoogleUsageMetadata) -> Option<(u64, u64, u64)> {
+    let input = usage
+        .prompt_token_count
+        .checked_add(usage.tool_use_prompt_token_count)?;
     let output = usage
         .candidates_token_count
         .checked_add(usage.thoughts_token_count)?;
-    let total = usage.prompt_token_count.checked_add(output)?;
-    let reported = usage.total_token_count;
+    let total = input.checked_add(output)?;
     let consistent = usage.cached_content_token_count <= usage.prompt_token_count
-        && (reported == 0 || reported >= total);
-    consistent.then_some((output, total))
+        && usage
+            .total_token_count
+            .is_none_or(|reported| reported == total);
+    consistent.then_some((input, output, total))
 }
 
 /// Token totals of a usage `object`, or `None` when it does not decode, or
 /// overflows or contradicts itself as [`totals`] defines.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<GoogleUsageMetadata>(object)?;
+    let (input, output, _) = totals(&usage)?;
     Some(TokenCounts {
-        input: usage.prompt_token_count,
-        output: Some(totals(&usage)?.0),
+        input,
+        output: Some(output),
         json,
     })
 }

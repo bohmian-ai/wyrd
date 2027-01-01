@@ -368,8 +368,7 @@ mod tests {
     }
 
     /// Counts that cannot all be true leave usage unknown, while a subset equal
-    /// to its total and a Google total that also counts tool-use prompts stay
-    /// known.
+    /// to its total stays known.
     #[test]
     fn contradictory_usage_is_unknown() {
         let chat = |total: u64, cached: u64, audio: u64, reasoning: u64, spoken: u64| {
@@ -393,15 +392,65 @@ mod tests {
             (Wire::OpenAiResponses, responses(10, 20), true),
             (Wire::OpenAiResponses, responses(11, 0), false),
             (Wire::OpenAiResponses, responses(0, 21), false),
-            (
-                Wire::Google,
-                json!({"usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 9}}),
-                true,
-            ),
         ] {
             let counted = usage(wire, &body);
             assert_eq!(counted.normalized.is_some(), known, "{body}");
             assert_eq!(counted.provider_usage_json.is_some(), known, "{body}");
+        }
+    }
+
+    /// Google usage is known when its total is absent or the sum of its four
+    /// parts, with tool-use prompts counted as input, and unknown otherwise.
+    /// The caller of a translated chat completion reads the same counts.
+    #[test]
+    fn google_totals_must_account_for_every_part() {
+        let base = json!({"promptTokenCount": 3, "cachedContentTokenCount": 3,
+            "candidatesTokenCount": 1, "thoughtsTokenCount": 2});
+        for (reported, input) in [
+            (json!({}), Some(3)),
+            (json!({"totalTokenCount": 6}), Some(3)),
+            (json!({"toolUsePromptTokenCount": 5}), Some(8)),
+            (
+                json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 11}),
+                Some(8),
+            ),
+            (
+                json!({"tool_use_prompt_token_count": 5, "total_token_count": 11}),
+                Some(8),
+            ),
+            (json!({"totalTokenCount": 0}), None),
+            (json!({"totalTokenCount": 5}), None),
+            (json!({"totalTokenCount": 11}), None),
+            (
+                json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 6}),
+                None,
+            ),
+            (
+                json!({"toolUsePromptTokenCount": 5, "cachedContentTokenCount": 4}),
+                None,
+            ),
+            (json!({"toolUsePromptTokenCount": u64::MAX}), None),
+        ] {
+            let mut object = base.clone();
+            object
+                .as_object_mut()
+                .expect("object")
+                .extend(reported.as_object().expect("object").clone());
+            let expected = input.map(|input| {
+                let subsets = [
+                    ("cache_read_input_tokens", 3),
+                    ("reasoning_output_tokens", 2),
+                ];
+                tokens_with(input, 3, &subsets)
+            });
+            let recorded = counted(Wire::Google, &object).normalized;
+            assert_eq!(recorded, expected, "{object}");
+            let read = Wire::Google.chat_usage(&object).map(|usage| {
+                let sum = usage.prompt_tokens + usage.completion_tokens;
+                assert_eq!(usage.total_tokens, sum, "{object}");
+                (usage.prompt_tokens, usage.completion_tokens)
+            });
+            assert_eq!(read, input.map(|input| (input, 3)), "{object}");
         }
     }
 }

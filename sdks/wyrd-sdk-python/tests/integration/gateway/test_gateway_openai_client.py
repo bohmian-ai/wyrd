@@ -16,6 +16,7 @@ from typing import Any, Literal
 import httpx2
 import openai
 import pytest
+from openai.types import CompletionUsage
 from pydantic import BaseModel, ConfigDict, ValidationError
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
@@ -981,8 +982,8 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
     assert [usage([row]) for row in rows] == [set()] * tries + [billed]
 
 
-def limit_calls(server: WyrdTestServer) -> None:
-    """Allow each deployment one call at a time, and count its requests and tokens.
+def limit_calls(server: WyrdTestServer, *deployments: str) -> None:
+    """Allow each of ``deployments``, or every payer, one call at a time, and count its requests and tokens.
 
     Quota windows are clock minutes, so a test starting near the end of one
     waits for the next: its counts then never span a reset.
@@ -999,7 +1000,7 @@ def limit_calls(server: WyrdTestServer) -> None:
                     "tokens_per_minute": 1_000_000,
                     "concurrent_calls": 1,
                 }
-                for deployment in PAYERS
+                for deployment in deployments or PAYERS
             ],
             "budgets": [],
             "pricing": [],
@@ -2012,3 +2013,51 @@ def test_contradictory_usage_is_unknown_and_keeps_its_reservation(
     assert completion.usage.completion_tokens == 20
     rows = calls(server, "outcome = 'succeeded'", "usage")
     assert rows == [{"usage": None}] * 2
+
+
+def test_google_usage_is_counted_whole_or_keeps_its_reservation(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = gateway_server
+    deploy(server, "gemini", models=["gemini-3.5-flash"])
+    limit_calls(server, "gemini")
+    client = openai_client(server, server.access_token())
+    parts = {"promptTokenCount": 3, "candidatesTokenCount": 1, "thoughtsTokenCount": 2}
+
+    def ask(**reported: int) -> CompletionUsage | None:
+        """The chat usage of one call Google reports ``parts`` and ``reported`` for."""
+        answer = {
+            **google_answer([{"text": "hi"}], final=True),
+            "usageMetadata": {**parts, **reported},
+        }
+        upstream.script(f"{GEMINI_35}:generateContent", json_answer(answer))
+        return client.chat.completions.create(
+            model="gemini/gemini-3.5-flash", messages=MESSAGES, max_completion_tokens=64
+        ).usage
+
+    whole = ask(toolUsePromptTokenCount=5, totalTokenCount=11)
+    assert whole is not None
+    assert (whole.prompt_tokens, whole.completion_tokens, whole.total_tokens) == (8, 3, 11)
+    assert consumed(server, "gemini") == (1, 11)
+
+    # Each of these cannot be true, so none may release its reservation.
+    contradictory = [
+        {"totalTokenCount": 0},
+        {"totalTokenCount": 11},
+        {"toolUsePromptTokenCount": 5, "totalTokenCount": 6},
+        {"cachedContentTokenCount": 4, "totalTokenCount": 6},
+    ]
+    held = 11
+    for count, reported in enumerate(contradictory, start=2):
+        assert ask(**reported) is None, reported
+        requests, tokens = consumed(server, "gemini")
+        assert (requests, tokens - held >= 64) == (count, True), reported
+        held = tokens
+
+    first, *rest = calls(server, "outcome = 'succeeded'", "usage")
+    assert usage([first]) == {
+        ("input_tokens", "8"),
+        ("output_tokens", "3"),
+        ("reasoning_output_tokens", "2"),
+    }
+    assert rest == [{"usage": None}] * len(contradictory)

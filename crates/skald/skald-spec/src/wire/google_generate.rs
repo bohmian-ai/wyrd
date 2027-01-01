@@ -443,6 +443,7 @@ pub enum GoogleFinishReason {
     FinishReasonUnspecified,
 }
 
+/// Token counts of one `GenerateContent` answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GoogleUsageMetadata {
@@ -452,9 +453,20 @@ pub struct GoogleUsageMetadata {
     /// Candidate output tokens; decodes from `candidates_token_count` or `candidatesTokenCount`.
     #[serde(default, alias = "candidatesTokenCount")]
     pub candidates_token_count: u64,
-    /// Total tokens; decodes from `total_token_count` or `totalTokenCount`.
-    #[serde(default, alias = "totalTokenCount")]
-    pub total_token_count: u64,
+    /// Tokens of tool results fed back to the model, which the prompt count
+    /// leaves out; decodes from `tool_use_prompt_token_count` or
+    /// `toolUsePromptTokenCount`.
+    #[serde(default, alias = "toolUsePromptTokenCount")]
+    pub tool_use_prompt_token_count: u64,
+    /// Total tokens, the sum of the prompt, candidate, tool-use prompt and
+    /// reasoning counts, or `None` when not reported; decodes from
+    /// `total_token_count` or `totalTokenCount`.
+    #[serde(
+        default,
+        alias = "totalTokenCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_token_count: Option<u64>,
     /// Cached prompt tokens; decodes from `cached_content_token_count` or `cachedContentTokenCount`.
     #[serde(default, alias = "cachedContentTokenCount")]
     pub cached_content_token_count: u64,

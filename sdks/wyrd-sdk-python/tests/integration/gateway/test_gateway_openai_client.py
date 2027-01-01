@@ -2803,6 +2803,13 @@ GROK = "grok/grok-4.7"
 GROK_KEY = "sk-grok-payer"
 GROK_TURN: dict[str, Any] = {"model": GROK, "store": False, "max_output_tokens": 64}
 """What every call Grok accepts says about storage, and an output limit."""
+REASONING: dict[str, Any] = {"type": "reasoning", "id": "rs_1", "summary": []}
+INCOMPLETE_REASONING: list[dict[str, Any]] = [
+    REASONING,
+    {**REASONING, "summary": [{"type": "summary_text", "text": "Ask about Oslo."}]},
+    {**REASONING, "encrypted_content": ""},
+]
+"""Reasoning whose content only the supplier that stored it has."""
 
 
 @pytest.fixture
@@ -2912,7 +2919,6 @@ def test_grok_refuses_what_it_cannot_honor_without_reaching_any_supplier(
     mcp = {"type": "mcp", "server_label": "s", "server_url": "https://s.example"}
     files = {"type": "file_search", "vector_store_ids": ["vs_1"]}
     code = {"type": "code_interpreter", "container": {"type": "auto"}}
-    bare = {"type": "reasoning", "id": "rs_1", "summary": []}
     refused: list[tuple[dict[str, Any], str]] = [
         (unsaid, "store"),
         ({**GROK_TURN, "store": None}, "store"),
@@ -2920,10 +2926,11 @@ def test_grok_refuses_what_it_cannot_honor_without_reaching_any_supplier(
         ({**GROK_TURN, "previous_response_id": "resp_1"}, "previous_response_id"),
         ({**GROK_TURN, "conversation": "conv_1"}, "conversation"),
         ({**GROK_TURN, "background": True}, "background"),
-        ({**GROK_TURN, "input": [*MESSAGES, bare]}, "input"),
+        *(({**GROK_TURN, "input": [*MESSAGES, item]}, "input") for item in INCOMPLETE_REASONING),
         ({**GROK_TURN, "input": [{"type": "item_reference", "id": "msg_1"}]}, "body"),
         ({**GROK_TURN, "tools": [{"type": "web_search"}]}, "body"),
         ({**GROK_TURN, "tools": [{"type": "x_search"}]}, "body"),
+        ({**GROK_TURN, "tools": [{"type": "web_search_preview"}]}, "tools[0]"),
         ({**GROK_TURN, "tools": [code]}, "tools[0]"),
         ({**GROK_TURN, "tools": [files]}, "tools[0]"),
         ({**GROK_TURN, "tools": [LOOKUP, mcp]}, "tools[1]"),
@@ -2957,6 +2964,99 @@ def test_grok_refuses_what_it_cannot_honor_without_reaching_any_supplier(
         "/v1/responses",
         "/v1/messages",
     ]
+
+
+@pytest.fixture
+def grok_or_openai(
+    grok: tuple[WyrdTestServer, Receiver],
+) -> tuple[openai.OpenAI, Receiver]:
+    """A client whose Grok calls may fall back to OpenAI, which could serve each of them."""
+    server, upstream = grok
+    deploy(server, "openai", models=["gpt-5.4"], secret=PAYERS["openai"])
+    client = openai_client(server, server.access_token())
+    return client.with_options(default_headers=fallback_override(REVIEWED)), upstream
+
+
+def reached(upstream: Receiver) -> list[tuple[str, str, str]]:
+    """Path, model and credential of every delivery, in order."""
+    return [(d.path, d.body["model"], d.headers["authorization"]) for d in upstream.deliveries]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_grok_calls_tied_to_stored_state_never_fall_back_to_openai(
+    grok_or_openai: tuple[openai.OpenAI, Receiver], stream: bool
+) -> None:
+    client, upstream = grok_or_openai
+    file = {"type": "input_file", "file_id": "file_1"}
+    files = {"type": "file_search", "vector_store_ids": ["vs_1"]}
+    tied: list[dict[str, Any]] = [
+        {"previous_response_id": "resp_1"},
+        {"conversation": "conv_1"},
+        {"prompt": {"id": "pmpt_1"}},
+        {"tools": [files]},
+        *(
+            {"input": [*MESSAGES, item]}
+            for item in (
+                *INCOMPLETE_REASONING,
+                {"type": "item_reference", "id": "msg_1"},
+                {"id": "msg_1"},
+                {"role": "user", "content": [file]},
+            )
+        ),
+    ]
+    for state in tied:
+        request: dict[str, Any] = {**GROK_TURN, "input": "hi", **state, "stream": stream}
+        with pytest.raises(openai.BadRequestError) as refused:
+            client.responses.create(**request)
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST", state
+    assert upstream.deliveries == []
+
+    # Reasoning that carries its content needs nothing stored, so Grok serves it.
+    sealed = {**REASONING, "encrypted_content": "gAAA"}
+    answer = responses_answer("grok-4.7", [responses_message("hi")], DEEPSEEK_RESPONSES_USAGE)
+    upstream.script(
+        "/v1/responses", events_answer(responses_events(answer)) if stream else json_answer(answer)
+    )
+    request = {**GROK_TURN, "input": [*MESSAGES, sealed], "stream": stream}
+    served: Any = client.responses.create(**request)
+    if stream:
+        served = list(served)[-1].response
+    assert served.output_text == "hi"
+    assert reached(upstream) == [("/v1/responses", "grok-4.7", f"Bearer {GROK_KEY}")]
+    assert upstream.deliveries[0].body["input"] == request["input"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_openai_serves_self_contained_calls_grok_cannot(
+    grok_or_openai: tuple[openai.OpenAI, Receiver], stream: bool
+) -> None:
+    client, upstream = grok_or_openai
+    openai_key = f"Bearer {PAYERS['openai']}"
+    unsaid = {name: value for name, value in GROK_TURN.items() if name != "store"}
+    answer = responses_body(responses_message("hi"))
+    portable: list[dict[str, Any]] = [
+        unsaid,
+        {**unsaid, "store": True},
+        {**GROK_TURN, "tools": [{"type": "web_search_preview"}]},
+        {**GROK_TURN, "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}]},
+    ]
+    for turn in portable:
+        upstream.script(
+            "/v1/responses",
+            events_answer(responses_events(answer)) if stream else json_answer(answer),
+        )
+        request: dict[str, Any] = {**turn, "input": "hi", "stream": stream}
+        served: Any = client.responses.create(**request)
+        if stream:
+            served = list(served)[-1].response
+        assert served.output_text == "hi"
+        assert upstream.deliveries[-1].body == {**request, "model": "gpt-5.4"}
+    assert reached(upstream) == [("/v1/responses", "gpt-5.4", openai_key)] * len(portable)
+
+    chat: Any = client.chat.completions.create(model=GROK, messages=MESSAGES, stream=stream)
+    if stream:
+        list(chat)
+    assert reached(upstream)[len(portable) :] == [("/v1/chat/completions", "gpt-5.4", openai_key)]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])

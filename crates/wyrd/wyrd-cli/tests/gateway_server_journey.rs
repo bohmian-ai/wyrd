@@ -725,18 +725,20 @@ async fn deployment_document_applies_local_environment() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Administration of `DeepSeek` through the built-in form of
+/// Administration of one supplier through the built-in form of
 /// `wyrd gateway deployment put`, with the process environment each run gets.
 struct BuiltInPut<'a> {
     /// Server the command administers.
     endpoint: &'a str,
     /// Administrator's access token.
     token: &'a str,
+    /// Supplier each run names with `--adapter`.
+    adapter: &'a str,
 }
 
 impl BuiltInPut<'_> {
     /// Process environment variable the command is told to read.
-    const VARIABLE: &'static str = "WYRD_JOURNEY_DEEPSEEK_KEY";
+    const VARIABLE: &'static str = "WYRD_JOURNEY_SUPPLIER_KEY";
 
     /// Puts deployment `name` serving `models` with `credential`, whose key is
     /// `key` when given.
@@ -744,7 +746,7 @@ impl BuiltInPut<'_> {
     /// # Panics
     /// Panics when the command cannot run or its output discloses `key`.
     fn run(&self, name: &str, models: &[&str], credential: &str, key: Option<&str>) -> Output {
-        let mut args = vec!["deployment", "put", name, "--adapter", "deepseek"];
+        let mut args = vec!["deployment", "put", name, "--adapter", self.adapter];
         for model in models {
             args.extend(["--model", model]);
         }
@@ -800,6 +802,7 @@ async fn built_in_deployment_is_put_without_a_document() {
     let put = BuiltInPut {
         endpoint: server.base_url().expect("server is bound"),
         token: &token,
+        adapter: "deepseek",
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let apply = |value: &Value| {
@@ -885,5 +888,82 @@ async fn built_in_deployment_is_put_without_a_document() {
         "{refused}"
     );
     assert_eq!(put.state(), after, "a differing rerun changes nothing");
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Mistral and Meta are each configured by one command, beside a tenant
+/// provider of the same name and then beside each other. A missing key and a
+/// credential of the custom or the other built-in provider are refused without
+/// changing anything, and success adds only the redacted pair.
+///
+/// # Panics
+/// Panics when the server or admin cannot be prepared, output discloses a key,
+/// or stored state differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the serialized Postgres-backed CLI journey lane"]
+async fn mistral_and_meta_are_put_without_a_document() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    let admin = server
+        .bootstrap_user("cli-chat-suppliers-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let token = admin.jwt().expect("admin jwt").to_owned();
+    let endpoint = server.base_url().expect("server is bound");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let own = |name: &str| {
+        json!({"name": format!("own-{name}"), "provider": name,
+            "source": {"managed_secret": {"secret": "sk-own"}}})
+    };
+    for name in ["mistral", "meta"] {
+        let file = document(dir.path(), "own.json", &own(name));
+        ok_json(&gateway(
+            endpoint,
+            &token,
+            &["credential", "put", "--file", &file],
+        ));
+    }
+
+    let mut foreign = vec!["own-mistral", "own-meta"];
+    for (adapter, model) in [("mistral", "mistral-large-4-0"), ("meta", "muse-spark-1.3")] {
+        let put = BuiltInPut {
+            endpoint,
+            token: &token,
+            adapter,
+        };
+        let key_name = format!("{adapter}-key");
+        let key = Some("sk-supplier-first");
+        let before = put.state();
+        let missing = problem(&put.run(adapter, &[model], &key_name, None));
+        assert!(missing.to_string().contains("unset or empty"), "{missing}");
+        for credential in &foreign {
+            let crossed = problem(&put.run(adapter, &[model], credential, key));
+            assert!(crossed.to_string().contains("provider"), "{crossed}");
+        }
+        assert_eq!(put.state(), before, "{adapter}: nothing changed");
+
+        let applied = ok_json(&put.run(adapter, &[model], &key_name, key));
+        let deployment = json!({"name": adapter, "adapter": adapter, "access": "open",
+            "auth": {"bearer": {"credential": key_name}}, "models": [model]});
+        assert_eq!(applied["deployments"], json!([deployment]));
+        let credential = &applied["credentials"][0];
+        assert_eq!(credential["provider"], format!("builtin:{adapter}"));
+        assert_eq!(credential["source"], "managed_secret");
+        let after = put.state();
+        for (index, added) in [(0, credential), (1, &deployment)] {
+            let (stored, earlier) = (&after[index], &before[index]);
+            let kept: Vec<&Value> = stored
+                .as_array()
+                .expect("list")
+                .iter()
+                .filter(|item| *item != added)
+                .collect();
+            let earlier: Vec<&Value> = earlier.as_array().expect("list").iter().collect();
+            assert_eq!(kept, earlier, "{adapter}: earlier entries are kept");
+        }
+        assert_eq!(after[2..], before[2..], "no price or policy is written");
+        foreign.push("mistral-key");
+    }
     server.shutdown().await.expect("server shuts down");
 }

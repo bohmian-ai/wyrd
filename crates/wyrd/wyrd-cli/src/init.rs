@@ -1718,7 +1718,7 @@ async fn offer_gateway() -> Result<Option<ProviderDeploymentsApply>, WyrdCliErro
         .collect();
     if detected.is_empty() {
         println!(
-            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY, DEEPSEEK_API_KEY) are set; gateway setup skipped."
+            "No provider key variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY or GEMINI_API_KEY, TYPESAFE_API_KEY, DEEPSEEK_API_KEY, MISTRAL_API_KEY) are set; gateway setup skipped."
         );
         return Ok(None);
     }

@@ -2,15 +2,16 @@
 
 Status: finalized
 
-**[Benchmark specification revision 2](../../active/verification-benchmarks/spec.md)
-is approved.** The [proposed tasks](../../active/verification-benchmarks/tasks/README.md)
-start with hosted Verification and Gateway L1. The leaderboard can proceed
-independently. Both L1 suites must pass before L2 retirement.
+**[Verification and Gateway benchmarks](../../completed/2027/verification-benchmarks.md)
+are complete** at `main` `e98174461` (PRs #355, #378, #380–#384). Both L1
+suites, live L2 retirement and the four-gateway leaderboard (with passing
+macOS `--smoke`) are landed; official Linux sweeps and the Linux leaderboard
+pilot remain separately authorized.
 
 [Closeout passed](../../completed/2026/verification-engine-closeout.md#acceptance-evidence)
-on `main` at `3ae3a8f55`. The [first proof](../../active/verification-benchmarks/design/notes.md#first-proof-and-invalidation)
-will show that the driver counts each durable completion once, even if
-a worker loses the commit reply.
+on `main` at `3ae3a8f55`. Durable completion credit, hosted reconciliation
+and surviving L1/historical readers are verified in the
+[completed benchmark record](../../completed/2027/verification-benchmarks.md#acceptance-evidence).
 
 The [initiative design](design.md) records shared decisions and the
 [diagram](architecture.html) shows the architecture. A measured
@@ -25,9 +26,9 @@ Verification baseline precedes change 5.
 | 3. [`verification-storage`](../../completed/2026/verification-storage.md) · complete | 2 supplies validated recovery | On a fresh installation, real workers survive takeover and restart. Admission, selection, settlement, publication, readers, groups and dispatch agree on the winner. Settled rows stayed until change 4. Merged in #320–#333 at `5430a299bc`. |
 | 4. [`verification-retirement`](../../completed/2026/verification-retirement.md) · complete | 3 supplies published terminal identities | Each producer submits the same kind of job and owns its decisions. Eligible jobs drain once proven published; bounded manual retries, authorized reads, approvals, and delivery survive removal. Merged in #340 and #342–#350 at `6708327d1`. |
 | [Verification closeout](../../completed/2026/verification-engine-closeout.md) · complete | 1–4 | Python status, admission guidance, stalled settlement, live ownership and retained SQL access verified. 731/731 integrated checks passed across #352 and #353. Record landed in #354. |
-| [Verification and Gateway benchmarks](../../active/verification-benchmarks/tasks/README.md) · tasks proposed | Rebuilt engine | Verify both L1 suites and preserve diagnostics before retiring L2 across Verification, Gateway and Bifrost. Pass the four-gateway leaderboard smoke on macOS before closing the packet. |
-| [Gateway leaderboard pilot](../../active/verification-benchmarks/design/gateway.md#linux-pilot-and-official-runs) · unmeasured | Working comparison harness and prepared Linux hosts | When authorized, validate equal work and logging at the common rate before freezing v1. Publish only qualified results with separate approval. |
-| Official performance baseline · unmeasured | Accepted harness on the designated Linux benchmark host | When authorized, confirm the [mixed-load baseline](../../active/verification-benchmarks/design/notes.md#mixed-load-baseline), establish the [highest shared SDK rate](../../active/verification-benchmarks/design/notes.md#highest-shared-sdk-rate) and retain qualifying Full evidence. |
+| [Verification and Gateway benchmarks](../../completed/2027/verification-benchmarks.md) · complete | Rebuilt engine | Seven-case Verification L1, five-case Gateway L1, repository-wide live L2 retirement, preserved historical readers and four-gateway leaderboard (`--smoke` verified on macOS). Merged in #355, #378, #380–#384 at `e98174461`. |
+| [Gateway leaderboard pilot](../../completed/2027/verification-benchmarks.md#deferred-linux-follow-ups) · unmeasured | Working comparison harness and prepared Linux hosts | When authorized, validate equal work, logging and `/proc/<pid>/smaps_rollup` PSS at 200 req/s before freezing v1. Publish only qualified results with separate approval. |
+| Official performance baseline · unmeasured | Accepted harness on the designated Linux benchmark host | When authorized, confirm the solo queue reference, establish the highest shared SDK rate and retain qualifying Full evidence per [benchmarks/README.md](../../../benchmarks/README.md). |
 | 5. `verification-throughput` | A measured bottleneck | Improve direct completions/s or client p99 at matched load while preserving work, evidence and every [performance objective](design.md#required-benchmarks). |
 
 ## Verification L1
@@ -57,13 +58,13 @@ run can follow acceptance of the harness on macOS.
 
 ## Gateway in the same packet
 
-- [Gateway L1](../../active/verification-benchmarks/design/gateway.md#gateway-l1)
+- [Gateway L1](../../../benchmarks/README.md)
   covers five routine cases and three targeted controls. Compare the
   64 KiB metadata and payload cases, then verify both clocks, pacing,
-  capture integrity and diagnostics before removing L2.
-- [The public leaderboard](../../active/verification-benchmarks/design/gateway.md#public-gateway-leaderboard)
+  capture integrity and diagnostics.
+- [The public leaderboard](../../../benchmarks/README.md)
   compares Wyrd, LiteLLM Proxy, Maxim Bifrost and Kong AI Gateway against
-  a provider-only control. The required [macOS smoke](../../active/verification-benchmarks/design/gateway.md#macos-smoke)
+  a provider-only control. The macOS smoke (`--smoke`)
   runs one stack at a time in buffered and streaming modes. At 5 requests/s,
   2 s warmup and 5 s measurement per run give 70 s of scheduled traffic.
   Keep the results local and unranked. The Linux pilot starts at 200

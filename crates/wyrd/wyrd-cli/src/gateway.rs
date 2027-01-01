@@ -185,7 +185,8 @@ pub(crate) struct BuiltIn {
     /// Adapter of the deployment.
     adapter: ProviderAdapter,
     /// Variables the provider's key is conventionally exported as, in
-    /// precedence order.
+    /// precedence order. First-run setup offers the provider when one is set,
+    /// so an empty list leaves it to an explicit command.
     pub(crate) variables: &'static [&'static str],
     /// Header carrying the key, or `None` for bearer authentication.
     header: Option<&'static str>,
@@ -193,7 +194,7 @@ pub(crate) struct BuiltIn {
 
 /// Every built-in provider one API key configures. Vertex also needs a project
 /// and location, so only a document configures it.
-pub(crate) const BUILT_INS: [BuiltIn; 6] = [
+pub(crate) const BUILT_INS: [BuiltIn; 8] = [
     BuiltIn {
         name: "openai",
         adapter: ProviderAdapter::OpenAi,
@@ -228,6 +229,20 @@ pub(crate) const BUILT_INS: [BuiltIn; 6] = [
         name: "grok",
         adapter: ProviderAdapter::Grok,
         variables: &["XAI_API_KEY"],
+        header: None,
+    },
+    BuiltIn {
+        name: "mistral",
+        adapter: ProviderAdapter::Mistral,
+        variables: &["MISTRAL_API_KEY"],
+        header: None,
+    },
+    // Never detected: Meta's terms require its written authorization first, so
+    // only an administrator naming the adapter configures it.
+    BuiltIn {
+        name: "meta",
+        adapter: ProviderAdapter::Meta,
+        variables: &[],
         header: None,
     },
 ];
@@ -982,6 +997,14 @@ mod tests {
         for (args, accepted) in [
             ("--file a.json".to_owned(), true),
             (built_in.to_owned(), true),
+            (
+                built_in.replace("--adapter deepseek", "--adapter mistral"),
+                true,
+            ),
+            (
+                built_in.replace("--adapter deepseek", "--adapter meta"),
+                true,
+            ),
             (format!("{built_in} --model deepseek-v4-pro"), true),
             (String::new(), false),
             (format!("{built_in} --file a.json"), false),
@@ -993,7 +1016,7 @@ mod tests {
                 true,
             ),
             (
-                built_in.replace("--adapter deepseek", "--adapter mistral"),
+                built_in.replace("--adapter deepseek", "--adapter vertex"),
                 false,
             ),
             (format!("{built_in} --api-key sk-value"), false),

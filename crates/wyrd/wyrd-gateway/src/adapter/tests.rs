@@ -145,7 +145,9 @@ pub(crate) fn dispatch(server: &MockServer) -> HttpProviderDispatch {
             vertex: Some(base.clone()),
             jev: Some(base.clone()),
             deepseek: Some(base.clone()),
-            grok: Some(base),
+            grok: Some(base.clone()),
+            mistral: Some(base.clone()),
+            meta: Some(base),
         },
     )
     .expect("dispatch builds")

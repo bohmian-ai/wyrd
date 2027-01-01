@@ -921,3 +921,80 @@ async fn built_in_deployment_is_put_without_a_document() {
     assert_grok_is_put_beside(&put);
     server.shutdown().await.expect("server shuts down");
 }
+
+/// Mistral and Meta are each configured by one command, beside a tenant
+/// provider of the same name and then beside each other. A missing key and a
+/// credential the custom or the other built-in deployment uses are refused without
+/// changing anything, and success adds only the redacted pair.
+///
+/// # Panics
+/// Panics when the server or admin cannot be prepared, output discloses a key,
+/// or stored state differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the serialized Postgres-backed CLI journey lane"]
+async fn mistral_and_meta_are_put_without_a_document() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    let admin = server
+        .bootstrap_user("cli-chat-suppliers-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let token = admin.jwt().expect("admin jwt").to_owned();
+    let endpoint = server.base_url().expect("server is bound");
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["mistral", "meta"] {
+        let own = json!({
+            "credentials": [{"name": format!("own-{name}"), "provider": name,
+                "source": {"managed_secret": {"secret": "sk-own"}}}],
+            "deployments": [{"name": format!("{name}-own"),
+                "adapter": {"openai_compatible": {"base_url": "https://models.acme.example/v1"}},
+                "auth": {"bearer": {"credential": format!("own-{name}")}}}],
+        });
+        let file = document(dir.path(), "own.json", &own);
+        let args = ["deployment", "put", "--file", &file];
+        ok_json(&gateway(endpoint, &token, &args));
+    }
+
+    let mut foreign = vec!["own-mistral", "own-meta"];
+    for (adapter, model) in [("mistral", "mistral-large-4-0"), ("meta", "muse-spark-1.3")] {
+        let put = BuiltInPut {
+            endpoint,
+            token: &token,
+            adapter,
+        };
+        let key_name = format!("{adapter}-key");
+        let key = Some("sk-supplier-first");
+        let before = put.state();
+        let missing = problem(&put.run(adapter, &[model], &key_name, None));
+        assert!(missing.to_string().contains("unset or empty"), "{missing}");
+        for credential in &foreign {
+            let crossed = problem(&put.run(adapter, &[model], credential, key));
+            assert!(crossed.to_string().contains("provider"), "{crossed}");
+        }
+        assert_eq!(put.state(), before, "{adapter}: nothing changed");
+
+        let applied = ok_json(&put.run(adapter, &[model], &key_name, key));
+        let deployment = json!({"name": adapter, "adapter": adapter, "access": "open",
+            "auth": {"bearer": {"credential": key_name}}, "models": [model]});
+        assert_eq!(applied["deployments"], json!([deployment]));
+        let credential = &applied["credentials"][0];
+        assert_eq!(credential["provider"], format!("builtin:{adapter}"));
+        assert_eq!(credential["source"], "managed_secret");
+        let after = put.state();
+        for (index, added) in [(0, credential), (1, &deployment)] {
+            let (stored, earlier) = (&after[index], &before[index]);
+            let kept: Vec<&Value> = stored
+                .as_array()
+                .expect("list")
+                .iter()
+                .filter(|item| *item != added)
+                .collect();
+            let earlier: Vec<&Value> = earlier.as_array().expect("list").iter().collect();
+            assert_eq!(kept, earlier, "{adapter}: earlier entries are kept");
+        }
+        assert_eq!(after[2..], before[2..], "no price or policy is written");
+        foreign.push("mistral-key");
+    }
+    server.shutdown().await.expect("server shuts down");
+}

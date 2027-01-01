@@ -1304,8 +1304,7 @@ async fn fallback_replica(fixture: &PgFixture, upstream: &MockServer) -> Gateway
             gemini: Some(root.clone()),
             vertex: Some(root.clone()),
             jev: Some(root),
-            deepseek: None,
-            grok: None,
+            ..wyrd_gateway::BuiltinEndpoints::default()
         },
     )
     .expect("gateway dispatch builds");

@@ -1150,6 +1150,71 @@ async fn failed_and_incomplete_responses_streams_end_failed() {
     }
 }
 
+/// A Chat stream whose choice finishes with `error` relays unchanged and
+/// terminates cleanly but ends failed with its final usage, wherever that usage
+/// arrives; every other finish reason ends it successful.
+///
+/// # Panics
+///
+/// Panics when a stream aborts, changes bytes, loses its usage, or ends with
+/// another outcome.
+#[tokio::test]
+async fn a_chat_stream_that_finishes_with_error_ends_failed() {
+    let usage = json!({"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8});
+    let finish =
+        |index: u32, reason: &str| json!({"index": index, "delta": {}, "finish_reason": reason});
+    let ended = |reason: &str| json!({"choices": [finish(0, reason)], "usage": usage});
+    let apart = |choices: Value| {
+        vec![
+            json!({"choices": choices}),
+            json!({"choices": [], "usage": usage}),
+        ]
+    };
+    let (failed, succeeded) = (GatewayCallOutcome::Failed, GatewayCallOutcome::Succeeded);
+    for (chunks, outcome) in [
+        (vec![ended("error")], failed),
+        (apart(json!([finish(0, "error")])), failed),
+        (
+            apart(json!([finish(0, "error"), finish(1, "stop")])),
+            failed,
+        ),
+        (vec![ended("stop")], succeeded),
+        (vec![ended("tool_calls")], succeeded),
+        (vec![ended("length")], succeeded),
+        (apart(json!([finish(0, "content_filter")])), succeeded),
+    ] {
+        let server = MockServer::start().await;
+        let mut body = String::from(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"error\"},\"finish_reason\":null}]}\n\n",
+        );
+        for chunk in &chunks {
+            body.extend(["data: ", &chunk.to_string(), "\n\n"]);
+        }
+        body.push_str("data: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.clone(), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let (bytes, aborted, end) = open_stream(
+            &dispatch(&server),
+            GatewayOperation::ChatCompletions,
+            IngressDialect::OpenAi,
+            deployment("openai/gpt-5", json!("openai"), bearer()),
+            json!({"model": "m", "messages": [], "stream": true}),
+            later(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(!aborted, "{chunks:?}");
+        assert_eq!(String::from_utf8(bytes).expect("utf-8"), body);
+        assert_eq!(end.outcome, outcome, "{chunks:?}");
+        assert_eq!(end.usage.normalized, Some(tokens(3, 5)), "{chunks:?}");
+    }
+}
+
 /// Tool-call arguments are accepted exactly when they replay as they were
 /// written: a JSON object whose nesting and numbers a decode holds, with whole
 /// numbers inside 64 bits. Accepted text always decodes for the target.

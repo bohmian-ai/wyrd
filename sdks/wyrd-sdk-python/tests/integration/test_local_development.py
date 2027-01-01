@@ -460,6 +460,7 @@ PROVIDER_KEY_VARIABLES = (
     "TYPESAFE_API_KEY",
     "DEEPSEEK_API_KEY",
     "XAI_API_KEY",
+    "MISTRAL_API_KEY",
 )
 """Provider keys ``wyrd init`` offers; removed so only a test opts in to the offer."""
 
@@ -840,7 +841,7 @@ def test_installed_cli_gateway_setup(tmp_path: Path) -> None:
     ``[gateway.endpoints]`` configuration. Refused files, including the
     shipped document with its ``local_env`` keys unset, write nothing; the
     document applied from the environment, and the two-step deployment list,
-    converge. Flags alone then set up DeepSeek and Grok beside them. A restart with
+    converge. Flags alone then set up DeepSeek, Grok, Mistral and Meta beside them, one at a time. A restart with
     ``--gateway-file`` reapplies the document, a fresh TypeScript process calls every deployment
     with the saved deployment alone, and each upstream sees its own key and
     never a Wyrd credential. One Agent per provider is then declared, pulled
@@ -930,6 +931,8 @@ def test_installed_cli_gateway_setup(tmp_path: Path) -> None:
                 for adapter, model, variable in (
                     ("deepseek", "deepseek-flash", "DEEPSEEK_API_KEY"),
                     ("grok", "grok-4.7", "XAI_API_KEY"),
+                    ("mistral", "mistral-large-4-0", "MISTRAL_API_KEY"),
+                    ("meta", "muse-spark-1.3", "META_API_KEY"),
                 ):
                     assert_built_in_setup(
                         wyrd, env, adapter=adapter, model=model, variable=variable

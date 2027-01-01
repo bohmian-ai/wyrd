@@ -101,15 +101,6 @@ pub const BUILTIN_PROVIDER_IDS: [&str; 9] = [
     "builtin:meta",
 ];
 
-/// The [reserved identities](BUILTIN_PROVIDER_IDS) this release reads but
-/// refuses to write.
-///
-/// A server that cannot decode one stored value cannot load anything of its
-/// tenant, so every running server must read an identity before any may store
-/// it. Their adapters serve no operation. Write validation refuses them;
-/// decoding, reading, revoking and deleting them does not consult this list.
-const INACTIVE_PROVIDER_IDS: [&str; 2] = ["builtin:mistral", "builtin:meta"];
-
 /// Request header naming the application Run a gateway call belongs to.
 ///
 /// It appears together with [`CARD_UID_HEADER`] or not at all, and its value is

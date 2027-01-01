@@ -317,7 +317,7 @@ mod tests {
     }
 
     /// Every adapter a deployment may use.
-    fn adapters() -> [Value; 8] {
+    fn adapters() -> [Value; 10] {
         [
             json!("openai"),
             json!("anthropic"),
@@ -327,6 +327,8 @@ mod tests {
             json!({"openai_compatible": {"base_url": "https://acme.example/v1"}}),
             json!("deepseek"),
             json!("grok"),
+            json!("mistral"),
+            json!("meta"),
         ]
     }
 
@@ -606,7 +608,7 @@ mod tests {
     fn deepseek_publishes_the_turn_on_both_its_routes() {
         use GatewayOperation::{ChatCompletions, Responses};
 
-        let [.., deepseek, _] = adapters();
+        let [.., deepseek, _, _, _] = adapters();
         let (_, reviewed) = described(&deepseek, "deepseek-flash");
         let (_, sibling) = described(&deepseek, "deepseek-v4-pro");
         let listed = |item: &GatewayModelCapabilities| -> Vec<_> {
@@ -631,7 +633,7 @@ mod tests {
     #[test]
     fn grok_publishes_stateless_responses_alone() {
         use GatewayFeature as F;
-        let [.., grok] = adapters();
+        let [.., grok, _, _] = adapters();
         for (model, verified) in [("grok-4.7", 1), ("grok-4.7-latest", 0), ("grok-4.6", 0)] {
             let (_, item) = described(&grok, model);
             let [entry] = &item.operations[..] else {
@@ -651,13 +653,56 @@ mod tests {
         }
     }
 
+    /// Mistral and Meta list Chat Completions alone, each with what was verified
+    /// of its own reviewed model: the tool turn only on Mistral, and nothing on
+    /// another model or on the other supplier's.
+    ///
+    /// # Panics
+    /// Panics when another operation is listed or a combination differs.
+    #[test]
+    fn mistral_and_meta_publish_chat_for_their_own_model_only() {
+        let [.., mistral, meta] = adapters();
+        for (adapter, model, supplier, combinations, tools) in [
+            (&mistral, "mistral-large-4-0", "mistral", 3, true),
+            (&meta, "muse-spark-1.3", "meta", 2, false),
+            (&mistral, "mistral-large-4", "mistral", 0, false),
+            (&mistral, "muse-spark-1.3", "mistral", 0, false),
+            (&meta, "mistral-large-4-0", "meta", 0, false),
+        ] {
+            let (_, item) = described(adapter, model);
+            let [chat] = &item.operations[..] else {
+                panic!("one operation expected: {item:?}");
+            };
+            assert_eq!(chat.operation, GatewayOperation::ChatCompletions);
+            assert_eq!(chat.dialect, GatewayDialect::OpenAi);
+            assert_eq!(chat.verified.len(), combinations, "{supplier} {model}");
+            let published = chat
+                .verified
+                .iter()
+                .any(|verified| verified.features.contains(&GatewayFeature::FunctionTools));
+            assert_eq!(published, tools, "{supplier} {model}");
+            assert_eq!(item.supplier, supplier);
+        }
+    }
+
     /// No published combination contains one the gateway refuses.
     ///
     /// # Panics
     /// Panics when a verified combination contains a refused one.
     #[test]
     fn verified_combinations_are_never_refused() {
-        let [openai, anthropic, gemini, vertex, jev, _, deepseek, grok] = adapters();
+        let [
+            openai,
+            anthropic,
+            gemini,
+            vertex,
+            jev,
+            _,
+            deepseek,
+            grok,
+            mistral,
+            meta,
+        ] = adapters();
         for (adapter, model) in [
             (openai, "gpt-5.4"),
             (anthropic, "claude-sonnet-4-6"),
@@ -666,6 +711,8 @@ mod tests {
             (jev, "jev-1.16.0"),
             (deepseek, "deepseek-flash"),
             (grok, "grok-4.7"),
+            (mistral, "mistral-large-4-0"),
+            (meta, "muse-spark-1.3"),
         ] {
             let (_, item) = described(&adapter, model);
             for entry in &item.operations {

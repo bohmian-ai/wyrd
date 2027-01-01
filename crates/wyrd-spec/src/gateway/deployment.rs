@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     BUILTIN_PROVIDER_IDS, GatewayCacheControl, GatewayContractError, GatewayDialect,
-    GatewayFeature, GatewayInputModality, GatewayOperation, INACTIVE_PROVIDER_IDS,
-    ProviderCredentialView, ProviderCredentialWrite,
+    GatewayFeature, GatewayInputModality, GatewayOperation, ProviderCredentialView,
+    ProviderCredentialWrite,
 };
 use crate::auth::AbsoluteUrl;
 use crate::ids::{ModelId, ProviderCredentialName, ProviderDeploymentName, ProviderId};
@@ -81,11 +81,12 @@ pub enum ProviderAdapter {
     /// say `store: false`, because Grok stores one that does not.
     #[serde(rename = "grok")]
     Grok,
-    /// Mistral. Read from storage only: this release serves no operation on it
-    /// and refuses to write it.
+    /// Mistral Chat Completions, at its own fixed endpoint.
     #[serde(rename = "mistral")]
     Mistral,
-    /// Meta. Read from storage only, as [`Self::Mistral`] is.
+    /// Meta Chat Completions without stop sequences, at its own fixed endpoint.
+    /// Meta's terms require its written authorization for use through a
+    /// gateway, also with a tenant's own key; Wyrd does not check for one.
     #[serde(rename = "meta")]
     Meta,
     /// Standard OpenAI-compatible routes under a tenant base URL.
@@ -139,8 +140,8 @@ impl ProviderAdapter {
     /// [`GatewayOperation::SystemOne`], plus Chat Completions as a
     /// pass-through whose last user message is the typed Jev request; it
     /// never streams, embeds, or calls tools. `DeepSeek` carries Chat
-    /// Completions and Responses, and Grok Responses alone. Mistral and Meta are
-    /// only read from storage, so they carry nothing.
+    /// Completions and Responses, Grok Responses alone, and Mistral and Meta Chat
+    /// Completions alone.
     #[must_use]
     pub const fn serves(&self, operation: GatewayOperation) -> bool {
         match self {
@@ -156,7 +157,9 @@ impl ProviderAdapter {
                 operation,
                 GatewayOperation::ChatCompletions | GatewayOperation::Responses
             ),
-            Self::Vertex { .. } => matches!(operation, GatewayOperation::ChatCompletions),
+            Self::Vertex { .. } | Self::Mistral | Self::Meta => {
+                matches!(operation, GatewayOperation::ChatCompletions)
+            }
             Self::Jev => matches!(
                 operation,
                 GatewayOperation::SystemOne | GatewayOperation::ChatCompletions
@@ -166,18 +169,7 @@ impl ProviderAdapter {
                 GatewayOperation::ChatCompletions | GatewayOperation::Responses
             ),
             Self::Grok => matches!(operation, GatewayOperation::Responses),
-            Self::Mistral | Self::Meta => false,
         }
-    }
-
-    /// Whether this release may store a deployment of this adapter.
-    ///
-    /// False for a built-in it only reads, which serves nothing and must not
-    /// be offered to callers.
-    #[must_use]
-    pub fn enabled(&self) -> bool {
-        self.builtin_provider()
-            .is_none_or(|provider| !INACTIVE_PROVIDER_IDS.contains(&provider))
     }
 }
 
@@ -206,7 +198,7 @@ pub enum VerifiedCombination {
     /// A streamed tool turn in the supplier's own format: the model chooses
     /// whether to call one or several functions, and those calls are replayed
     /// with their results. It enables no translation. A forced or forbidden
-    /// call is not part of it, because the supplier's default reasoning mode
+    /// call is not part of it, because `DeepSeek`'s default reasoning mode
     /// refuses the former.
     StreamedNativeTools,
     /// Jev's typed questions about one text, answered whole by key, either
@@ -375,7 +367,7 @@ const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
 ///
 /// The one source routing enforces and discovery publishes. A model or
 /// combination absent here is unknown, which never enables a translation.
-const MODEL_FACTS: [ModelFacts; 7] = [
+const MODEL_FACTS: [ModelFacts; 9] = [
     ModelFacts {
         provider: "anthropic",
         model: "claude-sonnet-4-6",
@@ -512,6 +504,40 @@ const MODEL_FACTS: [ModelFacts; 7] = [
             input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
             cache_controls: &[GatewayCacheControl::PromptCacheKey],
             verified: &[VerifiedCombination::StatelessResponses],
+        }],
+    },
+    ModelFacts {
+        provider: "builtin:mistral",
+        model: "mistral-large-4-0",
+        // Mistral does not document the identifier as pinned to one revision.
+        revision: None,
+        context_tokens: Some(1_000_000),
+        max_output_tokens: None,
+        interfaces: &[InterfaceFacts {
+            dialect: GatewayDialect::OpenAi,
+            operation: GatewayOperation::ChatCompletions,
+            input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+            cache_controls: &[GatewayCacheControl::PromptCacheKey],
+            verified: &[
+                VerifiedCombination::Text,
+                VerifiedCombination::StreamedText,
+                VerifiedCombination::StreamedNativeTools,
+            ],
+        }],
+    },
+    ModelFacts {
+        provider: "builtin:meta",
+        model: "muse-spark-1.3",
+        // Meta does not document the identifier as pinned to one revision.
+        revision: None,
+        context_tokens: Some(1_048_576),
+        max_output_tokens: None,
+        interfaces: &[InterfaceFacts {
+            dialect: GatewayDialect::OpenAi,
+            operation: GatewayOperation::ChatCompletions,
+            input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+            cache_controls: &[GatewayCacheControl::PromptCacheKey],
+            verified: &[VerifiedCombination::Text, VerifiedCombination::StreamedText],
         }],
     },
 ];
@@ -699,11 +725,11 @@ pub struct ProviderDeployment {
 }
 
 impl ProviderDeployment {
-    /// Rejects a deployment this release may not store, or whose model
-    /// allowlist or capabilities are invalid.
+    /// Rejects a deployment whose authentication, model allowlist or
+    /// capabilities are invalid.
     ///
-    /// The adapter must be [enabled](ProviderAdapter::enabled), and `DeepSeek`
-    /// and Grok authenticated by bearer, the only way they read a key.
+    /// `DeepSeek`, Grok, Mistral and Meta must authenticate by bearer, the only
+    /// way they read a key.
     /// A present `models` list must be nonempty and unique, and a present
     /// `capabilities` set nonempty with every operation one the adapter
     /// [serves](ProviderAdapter::serves). Credential existence, tenancy, and
@@ -712,18 +738,15 @@ impl ProviderDeployment {
     ///
     /// # Errors
     ///
-    /// Returns [`GatewayContractError`] naming `adapter`, `auth`, `models` or
+    /// Returns [`GatewayContractError`] naming `auth`, `models` or
     /// `capabilities` for the violated rule.
     pub fn validate(&self) -> Result<(), GatewayContractError> {
-        if !self.adapter.enabled() {
-            return Err(GatewayContractError::new(
-                "adapter",
-                "is a built-in provider this release does not enable",
-            ));
-        }
         if matches!(
             self.adapter,
-            ProviderAdapter::DeepSeek | ProviderAdapter::Grok
+            ProviderAdapter::DeepSeek
+                | ProviderAdapter::Grok
+                | ProviderAdapter::Mistral
+                | ProviderAdapter::Meta
         ) && !matches!(self.auth, ProviderAuth::Bearer { .. })
         {
             return Err(GatewayContractError::new(
@@ -837,8 +860,7 @@ impl ProviderDeploymentsApply {
     /// Rejects a document whose shape cannot be applied as one unit.
     ///
     /// `deployments` must be nonempty, credential and deployment names unique,
-    /// every deployment and credential individually valid
-    /// ([`ProviderDeployment::validate`], [`ProviderCredentialWrite::validate`]),
+    /// every deployment individually valid ([`ProviderDeployment::validate`]),
     /// and every submitted credential referenced by a submitted deployment.
     /// Credential existence, sources, and provider matching are enforced by
     /// the server.
@@ -888,12 +910,6 @@ impl ProviderDeploymentsApply {
                     "is not referenced by a submitted deployment",
                 ));
             }
-            credential.validate().map_err(|error| {
-                GatewayContractError::new(
-                    format!("credentials[{index}].{}", error.field),
-                    error.reason,
-                )
-            })?;
         }
         Ok(())
     }
@@ -1144,9 +1160,10 @@ mod tests {
         }
     }
 
-    /// Proves `DeepSeek` and Grok are each written with their own `builtin:`
-    /// identity alone, serve exactly their operations, and take no URL, while a
-    /// tenant's own credential of either name stays with its compatible endpoint.
+    /// Proves each enabled `builtin:` supplier is written with its own identity
+    /// alone and a bearer, serves its operations and nothing else, and takes no
+    /// URL, while a tenant's own credential of the same name stays with its
+    /// compatible endpoint.
     ///
     /// # Panics
     /// Panics when a fixture is invalid or a pairing, operation or refusal
@@ -1159,36 +1176,32 @@ mod tests {
         let bearer = json!({"bearer": {"credential": "a-key"}});
         let header = json!({"api_key_header": {"header": "x-api-key", "credential": "a-key"}});
         let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
-        let own = decode(json!({"name": "own", "adapter": compatible, "auth": "none"}));
-        for (name, other, operations) in [
-            (
-                "deepseek",
-                "grok",
-                &[Op::ChatCompletions, Op::Responses][..],
-            ),
-            ("grok", "deepseek", &[Op::Responses]),
-        ] {
+        let own = decode(json!({"name": "own", "adapter": compatible, "auth": "none"})).adapter;
+        let suppliers: [(&str, &[Op]); 4] = [
+            ("deepseek", &[Op::ChatCompletions, Op::Responses]),
+            ("grok", &[Op::Responses]),
+            ("mistral", &[Op::ChatCompletions]),
+            ("meta", &[Op::ChatCompletions]),
+        ];
+        for (name, operations) in suppliers {
             let document = json!({"name": name, "adapter": name, "auth": bearer, "access": "open"});
             let built_in = decode(document.clone());
             built_in.validate().expect("the built-in is written");
+            assert_eq!(serde_json::to_value(&built_in).expect("encodes"), document);
             for auth in [&header, &json!("none")] {
                 let other = json!({"name": name, "adapter": name, "auth": auth});
                 let refused = decode(other).validate().expect_err("only a bearer is read");
-                assert_eq!(refused.field, "auth");
+                assert_eq!(refused.field, "auth", "{name}");
             }
-            assert_eq!(serde_json::to_value(&built_in).expect("encodes"), document);
-            for (identity, accepted) in [
-                (format!("builtin:{name}"), [true, false]),
-                (name.to_owned(), [false, true]),
-                (format!("builtin:{other}"), [false, false]),
-            ] {
-                let pairs = [&built_in, &own].map(|target| {
-                    target
-                        .adapter
-                        .accepts_credential_provider(&provider(&identity))
-                });
-                assert_eq!(pairs, accepted, "{name} {identity}");
+            for (other, _) in suppliers {
+                let identity = provider(&format!("builtin:{other}"));
+                let accepted = built_in.adapter.accepts_credential_provider(&identity);
+                assert_eq!(accepted, name == other, "{name} {other}");
+                assert!(!own.accepts_credential_provider(&identity), "{other}");
             }
+            let custom = provider(name);
+            assert!(!built_in.adapter.accepts_credential_provider(&custom));
+            assert!(own.accepts_credential_provider(&custom));
             for operation in [
                 Op::ChatCompletions,
                 Op::Responses,
@@ -1203,61 +1216,6 @@ mod tests {
                 assert_eq!(built_in.serves(operation), served, "{name} {operation:?}");
             }
             let addressed = json!({"name": "new", "auth": bearer,
-                "adapter": {name: {"base_url": "https://example.com/v1"}}});
-            assert!(serde_json::from_value::<ProviderDeployment>(addressed).is_err());
-        }
-    }
-
-    /// Proves each built-in this release only reads pairs with its `builtin:`
-    /// identity alone, takes no URL, serves nothing, and is refused in every
-    /// write document, while a tenant's own provider of the same name stays
-    /// with its compatible endpoint.
-    ///
-    /// # Panics
-    /// Panics when a fixture is invalid or a pairing, operation or refusal
-    /// differs.
-    #[test]
-    fn inactive_adapters_match_their_identity_and_are_refused() {
-        let provider = |name: &str| ProviderId::new(name).expect("provider");
-        let names = ["mistral", "meta"];
-        let identity = |name: &str| provider(&format!("builtin:{name}"));
-        let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
-        let compatible = decode(json!({"name": "own", "adapter": compatible, "auth": "none"}));
-        for name in names {
-            let document = json!({"name": "new", "adapter": name,
-                "auth": {"bearer": {"credential": "a-key"}}, "access": "open"});
-            let stored = decode(document.clone());
-            assert_eq!(serde_json::to_value(&stored).expect("encodes"), document);
-            for other in names {
-                let accepted = stored.adapter.accepts_credential_provider(&identity(other));
-                assert_eq!(accepted, name == other, "{name} {other}");
-            }
-            assert!(!stored.adapter.accepts_credential_provider(&provider(name)));
-            let own = &compatible.adapter;
-            assert!(own.accepts_credential_provider(&provider(name)));
-            assert!(!own.accepts_credential_provider(&identity(name)));
-            assert!(!stored.serves(GatewayOperation::ChatCompletions));
-            assert!(!stored.serves(GatewayOperation::Responses));
-            assert_eq!(stored.validate().expect_err("read only").field, "adapter");
-
-            let refused = |document: serde_json::Value| {
-                let apply: ProviderDeploymentsApply =
-                    serde_json::from_value(document).expect("apply decodes");
-                apply.validate().expect_err("read only").field
-            };
-            assert_eq!(
-                refused(json!({"deployments": [document]})),
-                "deployments[0].adapter"
-            );
-            let credential = json!({"name": "a-key", "provider": identity(name),
-                "source": {"managed_secret": {"secret": "sk-test"}}});
-            let openai = json!({"name": "openai", "adapter": "openai",
-                "auth": {"bearer": {"credential": "a-key"}}});
-            assert_eq!(
-                refused(json!({"credentials": [credential], "deployments": [openai]})),
-                "credentials[0].provider"
-            );
-            let addressed = json!({"name": "new", "auth": "none",
                 "adapter": {name: {"base_url": "https://example.com/v1"}}});
             assert!(serde_json::from_value::<ProviderDeployment>(addressed).is_err());
         }

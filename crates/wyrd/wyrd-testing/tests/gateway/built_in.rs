@@ -518,7 +518,7 @@ async fn input_prices(built_in: BuiltIn, journey: &Journey) -> [Value; 2] {
 
 /// The governance document valuing nothing itself, with a report-only budget
 /// and `unknown` for calls of unknown cost.
-fn governed(unknown: &str) -> Value {
+pub(crate) fn governed(unknown: &str) -> Value {
     json!({"limits": [], "pricing": [], "unknown_cost": unknown,
         "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
             "amount": "100", "currency": "USD"}]})

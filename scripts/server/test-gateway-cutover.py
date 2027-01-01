@@ -64,6 +64,8 @@ class Served(NamedTuple):
 SERVED = {
     "deepseek": Served("deepseek-flash", "chat/completions", ""),
     "grok": Served("grok-4.7", "responses", "/v1"),
+    "mistral": Served("mistral-large-4-0", "chat/completions", "/v1"),
+    "meta": Served("muse-spark-1.3", "chat/completions", "/v1"),
 }
 """Every adapter a release may enable."""
 

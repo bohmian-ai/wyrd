@@ -95,11 +95,7 @@ impl Grok {
     /// Returns `None` when the provider does not accept the deployment's
     /// authentication or the attempt has no credential.
     pub(crate) fn client(&self, connection: &Connection<'_>) -> Option<OpenAiClient> {
-        Some(OpenAiClient::with_transport(
-            self.auth(connection)?,
-            connection.transport.clone(),
-            connection.retry.clone(),
-        ))
+        Some(connection.openai_client(self.auth(connection)?))
     }
 
     /// The attempt's credential bound to xAI's own endpoint, never the `OpenAI`
@@ -110,19 +106,16 @@ impl Grok {
         if !self.accepted {
             return None;
         }
-        let base = connection.base.unwrap_or(Self::BASE_URL);
-        Some(OpenAiAuth::new(connection.key()?).with_base_url(base))
+        connection.openai_auth(Self::BASE_URL)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use skald_providers::{HttpTransport, RetryPolicy, TransportConfig};
 
     use super::*;
-    use crate::credential::ProviderSecret;
-    use crate::protocols::anthropic::AnthropicBetas;
+    use crate::providers::tests::assert_public_destination;
 
     /// Without an override the key goes to xAI's own HTTPS host, which a loopback
     /// receiver cannot show, and never to the `OpenAI` default.
@@ -131,24 +124,11 @@ mod tests {
     /// Panics when the destination or the bearer header differs.
     #[test]
     fn production_requests_go_to_grok_over_https() {
-        let secret = ProviderSecret::new("sk-grok".to_owned().into());
-        let transport = HttpTransport::new(TransportConfig::default()).expect("transport builds");
-        let credential = serde_json::from_value(json!({"bearer": {"credential": "key"}}));
-        let auth = Grok::new(&credential.expect("auth decodes"))
-            .auth(&Connection {
-                base: None,
-                credential: Some(&secret),
-                model: "grok-4.7",
-                transport: &transport,
-                retry: &RetryPolicy::default(),
-                betas: AnthropicBetas::default(),
-            })
-            .expect("bearer authentication is accepted");
         // The client appends `/responses`, as the served journeys observe.
-        assert_eq!(auth.base_url(), "https://api.grok.com/v1");
-        let headers = auth.headers().expect("headers build");
-        assert_eq!(headers.len(), 1, "only the supplier's own credential");
-        assert_eq!(headers["authorization"], "Bearer sk-grok");
+        assert_public_destination(
+            |auth, connection| Grok::new(auth).auth(connection),
+            "https://api.grok.com/v1",
+        );
     }
 
     /// Only an explicit `store: false` passes, whichever way the body is written.

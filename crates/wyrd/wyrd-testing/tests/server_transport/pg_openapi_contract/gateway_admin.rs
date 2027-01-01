@@ -5,8 +5,7 @@ use super::*;
 /// Every gateway administration operation publishes its common and
 /// route-specific refusals as `application/problem+json` `WyrdProblem` bodies,
 /// and only the routes that can meet a credential conflict publish a 409. The
-/// composite apply publishes its typed request and response. Each built-in
-/// adapter a deployment may name says whether this release can write it.
+/// composite apply publishes its typed request and response.
 ///
 /// # Panics
 /// Panics when the test server fails or an operation's contract differs.
@@ -105,31 +104,53 @@ async fn gateway_operations_publish_problem_json_refusals() {
         "#/components/schemas/ProviderDeploymentsApplied"
     );
 
-    let schemas = &document["components"]["schemas"];
-    assert_eq!(
-        schemas["ProviderDeployment"]["properties"]["adapter"]["$ref"],
-        "#/components/schemas/ProviderAdapter"
-    );
-    let adapters = schemas["ProviderAdapter"]["oneOf"]
-        .as_array()
-        .expect("adapters are alternatives");
-    let described = |adapter: &str| {
-        let variant = adapters
-            .iter()
-            .find(|variant| variant["enum"] == serde_json::json!([adapter]));
-        let variant = variant.unwrap_or_else(|| panic!("{adapter} is published: {adapters:?}"));
-        variant["description"].as_str().expect("described")
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Both deployment writes publish typed bodies whose adapter admits every
+/// built-in by name alone, each described by what it serves at its own fixed
+/// endpoint: Grok with its storage rule and Meta with its authorization caveat.
+///
+/// # Panics
+/// Panics when the test server fails or the served document differs.
+#[tokio::test]
+async fn deployment_writes_publish_every_built_in_adapter() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let collection = "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments";
+    let body = |path: &str, method: &str| {
+        let request = &document["paths"][path][method]["requestBody"];
+        &request["content"]["application/json"]["schema"]
     };
-    for closed in ["mistral", "meta"] {
-        let text = described(closed);
-        assert!(text.contains("Read from storage only"), "{closed}: {text}");
+    let put = body(&format!("{collection}/{{name}}"), "put");
+    assert_eq!(put["$ref"], "#/components/schemas/ProviderDeployment");
+    let apply = resolve_schema(&document, body(collection, "post"));
+    assert_eq!(&apply["properties"]["deployments"]["items"], put);
+
+    let deployment = resolve_schema(&document, put);
+    let adapters = resolve_schema(&document, &deployment["properties"]["adapter"]);
+    let arms = adapters["oneOf"].as_array().expect("adapters are listed");
+    for (adapter, claims) in [
+        ("deepseek", ["Chat Completions and stateless Responses", ""]),
+        ("grok", ["stateless Responses", "store: false"]),
+        ("mistral", ["Chat Completions", ""]),
+        (
+            "meta",
+            ["Chat Completions", "require its written authorization"],
+        ),
+    ] {
+        let arm = arms.iter().find(|arm| arm["enum"] == json!([adapter]));
+        let arm = arm.unwrap_or_else(|| panic!("{adapter} is a plain name: {adapters}"));
+        assert_eq!(arm["type"], "string", "{adapter} takes no address");
+        let text = arm["description"].as_str().expect("described");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for claim in claims.into_iter().chain(["its own fixed endpoint"]) {
+            assert!(text.contains(claim), "{adapter} {claim}: {text}");
+        }
+        assert!(!text.contains("storage only"), "{adapter}: {text}");
     }
-    for writable in ["deepseek", "grok"] {
-        let text = described(writable);
-        assert!(!text.contains("storage only"), "{writable}: {text}");
-        assert!(text.contains("stateless Responses"), "{writable}: {text}");
-    }
-    assert!(described("grok").contains("store: false"));
 
     server.shutdown().await.expect("server shuts down");
 }

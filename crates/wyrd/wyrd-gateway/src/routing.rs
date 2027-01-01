@@ -427,6 +427,8 @@ mod tests {
                 native("judge", json!("jev")),
                 native("deepseek", json!("deepseek")),
                 native("grok", json!("grok")),
+                native("mistral", json!("mistral")),
+                native("meta", json!("meta")),
             ],
             json!({"rules": [{"scope": "global", "candidates": [model("claude/m")]}]}),
         );
@@ -449,6 +451,10 @@ mod tests {
             ("deepseek", "deepseek", false),
             ("openai", "grok", false),
             ("grok", "grok", false),
+            ("openai", "mistral", false),
+            ("mistral", "mistral", false),
+            ("openai", "meta", false),
+            ("meta", "meta", false),
         ] {
             let requested = format!("{deployment}/m");
             let plan = if deployment == "grok" {

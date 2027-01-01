@@ -25,24 +25,26 @@ impl WyrdTestServerBuilder {
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
-    /// `OpenAI` and Grok are served under `root`'s `/v1` segment; Anthropic, Gemini,
-    /// Vertex, Jev, and `DeepSeek` at `root` itself, where each provider's
-    /// native paths begin.
+    /// `OpenAI`, Grok, Mistral and Meta are served under `root`'s `/v1` segment;
+    /// Anthropic, Gemini, Vertex, Jev, and `DeepSeek` at `root` itself, where
+    /// each provider's native paths begin.
     /// Delegates to [`Self::with_gateway_endpoints_for_test`]. Verifier judges
     /// call the gateway too, so a language journey roots every model path at
     /// one local mock.
     #[must_use]
     pub fn with_gateway_provider_root_for_test(self, root: Url) -> Self {
-        let mut openai = root.clone();
-        openai.set_path("/v1");
+        let mut versioned = root.clone();
+        versioned.set_path("/v1");
         self.with_gateway_endpoints_for_test(BuiltinEndpoints {
-            openai: Some(openai.clone()),
+            openai: Some(versioned.clone()),
             anthropic: Some(root.clone()),
             gemini: Some(root.clone()),
             vertex: Some(root.clone()),
             jev: Some(root.clone()),
             deepseek: Some(root),
-            grok: Some(openai),
+            grok: Some(versioned.clone()),
+            mistral: Some(versioned.clone()),
+            meta: Some(versioned),
         })
     }
 

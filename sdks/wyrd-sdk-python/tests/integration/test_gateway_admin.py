@@ -80,10 +80,16 @@ def test_deployment_without_capabilities_is_refused(gateway: Gateway) -> None:
 
 
 @pytest.mark.parametrize(
-    ("adapter", "model"), [("deepseek", "deepseek-flash"), ("grok", "grok-4.7")]
+    ("adapter", "model"),
+    [
+        ("deepseek", "deepseek-flash"),
+        ("grok", "grok-4.7"),
+        ("mistral", "mistral-large-4-0"),
+        ("meta", "muse-spark-1.3"),
+    ],
 )
 def test_a_built_in_round_trips_beside_a_custom_provider_of_its_name(
-    gateway: Gateway, adapter: Literal["deepseek", "grok"], model: str
+    gateway: Gateway, adapter: Literal["deepseek", "grok", "mistral", "meta"], model: str
 ) -> None:
     own, built_in = f"own-{adapter}-key", f"built-in-{adapter}-key"
     for name, provider in ((own, adapter), (built_in, f"builtin:{adapter}")):
@@ -109,29 +115,6 @@ def test_a_built_in_round_trips_beside_a_custom_provider_of_its_name(
     assert crossed.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
     assert gateway.deployment(adapter) == {**target, "access": "open"}
     gateway.delete_deployment(adapter)
-
-
-@pytest.mark.parametrize("adapter", ["mistral", "meta"])
-def test_a_built_in_that_is_not_enabled_cannot_be_written(
-    gateway: Gateway, adapter: Literal["mistral", "meta"]
-) -> None:
-    cli.put_provider_credential(environment_credential("not-enabled-key"))
-
-    with pytest.raises(WyrdError) as key:
-        cli.put_provider_credential(
-            {
-                "name": f"{adapter}-key",
-                "provider": f"builtin:{adapter}",
-                "source": {"managed_secret": {"secret": "sk-not-enabled"}},
-            }
-        )
-    with pytest.raises(WyrdError) as target:
-        gateway.put_deployment({**deployment(adapter, "not-enabled-key"), "adapter": adapter})
-
-    assert key.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
-    assert target.value.code == "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
-    assert f"{adapter}-key" not in [credential["name"] for credential in gateway.credentials()]
-    assert adapter not in [stored["name"] for stored in gateway.deployments()]
 
 
 def test_credential_in_use_cannot_be_deleted(gateway: Gateway) -> None:

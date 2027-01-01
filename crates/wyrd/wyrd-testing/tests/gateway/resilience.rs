@@ -552,10 +552,11 @@ async fn gateway_cache_remote_preparation() {
     );
 }
 
-/// Serves only a price catalog valuing `gpt-4o`, `deepseek-flash` and xAI's
-/// `grok-4.7` input at `input_mtok` from `prices`, so each value is a distinct
-/// revision. Cached input of the latter two always costs 1. Google lists
-/// `grok-4.7` too, at a price no direct call may be charged.
+/// Serves only a price catalog valuing the input of `gpt-4o` and of the
+/// `DeepSeek`, Grok, Mistral and Meta models at `input_mtok` from `prices`, so
+/// each value is a distinct revision. Cached input of the last four always costs
+/// one. Google lists Grok's and Meta's models too, at prices no direct call may
+/// be charged.
 pub(crate) async fn serve_prices(prices: &MockServer, input_mtok: u32) {
     let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
         {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
@@ -565,9 +566,18 @@ pub(crate) async fn serve_prices(prices: &MockServer, input_mtok: u32) {
          "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
     ]}, {"id": "google", "name": "Google", "api_pattern": "x", "models": [
         {"id": "grok-4.7", "match": {"equals": "grok-4.7"},
-         "prices": {"input_mtok": 77, "cache_read_mtok": 77, "output_mtok": 77}}
+         "prices": {"input_mtok": 77, "cache_read_mtok": 77, "output_mtok": 77}},
+        {"id": "muse-spark-1.3", "match": {"equals": "muse-spark-1.3"},
+         "prices": {"input_mtok": 900, "output_mtok": 900}}
     ]}, {"id": "x-ai", "name": "xAI", "api_pattern": "x", "models": [
         {"id": "grok-4.7", "match": {"equals": "grok-4.7"},
+         "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
+    ]}, {"id": "meta", "name": "Meta", "api_pattern": "x", "models": [
+        {"id": "muse-spark-1.3", "match": {"equals": "muse-spark-1.3"},
+         "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 25}}
+    ]}, {"id": "mistral", "name": "Mistral", "api_pattern": "x", "models": [
+        {"id": "mistral-large-4",
+         "match": {"or": [{"equals": "mistral-large-4"}, {"equals": "mistral-large-4-0"}]},
          "prices": {"input_mtok": input_mtok, "cache_read_mtok": 1, "output_mtok": 15}}
     ]}]);
     prices.reset().await;

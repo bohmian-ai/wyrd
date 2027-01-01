@@ -26,7 +26,7 @@ use crate::request::RequestJson;
 
 pub(crate) use responses::ResponseWriter;
 pub(crate) use stream::{
-    ChatChunks, DONE_FRAME, chat_error_frame, chat_terminal, event_usage, has_content,
+    ChatChunks, DONE_FRAME, chat_error_frame, chat_failed, chat_terminal, event_usage, has_content,
     responses_error_frame, responses_terminal,
 };
 pub(crate) use usage::{

@@ -3,13 +3,14 @@
 ``build`` preserves the server each commit's ``build:server`` produces. ``run``
 starts the older build beside a controlled supplier, closes traffic, stops every
 older replica, and only then migrates and starts the newer build, checks its
-administration, and restores traffic. It then rolls back the same way. Both
-builds serve one tenant on one PostgreSQL. Every step is recorded, and a missing
+administration, and restores traffic. It then rolls back the same way, first
+showing that the older build alone reads what the newer one stored. Both builds
+serve one tenant on one PostgreSQL. Every step is recorded, and a missing
 or altered build, a surviving older replica, or a call while traffic is closed
 fails the lane.
 
-``--enabled`` names the built-in adapters the newer build must accept. Every
-other new identity must be refused by both builds.
+``--enabled`` names the built-in adapters the newer build must accept and serve.
+Every other new identity must be refused by both builds.
 """
 
 from __future__ import annotations
@@ -48,12 +49,15 @@ COMPILED_IN = re.compile(rb"/target/cutover/source/([0-9a-f]{40})(?![0-9a-f])")
 NEW_ADAPTERS = ("deepseek", "grok", "mistral", "meta")
 """Built-in adapters whose credentials carry a ``builtin:`` identity."""
 
+SERVED = {"deepseek": "deepseek-flash"}
+"""The model traffic calls on each adapter a release enables."""
+
 INVALID = "WYRD_GATEWAY_400_INVALID_CONFIGURATION"
 CLOSED_FIELDS = ("provider", "adapter", "deployments[1].adapter")
 """Field a build that reads an adapter names when refusing it as a credential, a deployment, and both."""
 TENANT = "cutover"
 KEYS = {"openai/gpt-4o": "sk-openai", "own/deepseek-chat": "sk-own-deepseek"}
-"""The supplier key of each model traffic calls. ``own`` is the tenant's own provider ``deepseek``."""
+"""The supplier key of each model traffic always calls. ``own`` is the tenant's own provider ``deepseek``."""
 
 
 def git(*args: str, cwd: Path = ROOT) -> str:
@@ -400,6 +404,8 @@ class Traffic:
     """The application calls of the tenant, sent to every replica in turn while open."""
 
     key: str
+    models: dict[str, str] = field(default_factory=lambda: KEYS)
+    """The supplier key of each model called; changed only while traffic is closed."""
     replicas: list[Replica] = field(default_factory=list)
     answered: dict[str, int] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
@@ -425,7 +431,7 @@ class Traffic:
     def _send(self) -> None:
         while not self.closed.is_set():
             for replica in self.replicas:
-                for model in KEYS:
+                for model in self.models:
                     try:
                         status, text = self.call(replica, model)
                     except OSError as lost:
@@ -466,7 +472,7 @@ class Traffic:
             assert not self.failures, self.failures[0]
             assert time.monotonic() < deadline, f"calls went unanswered: {self.answered}"
             time.sleep(0.05)
-        expected = {(name.partition("/")[2], f"Bearer {key}") for name, key in KEYS.items()}
+        expected = {(name.partition("/")[2], f"Bearer {key}") for name, key in self.models.items()}
         assert set(Supplier.seen[before:]) == expected, "a supplier key moved to another model"
         note("traffic open", retries_while_loading=retries)
 
@@ -541,6 +547,29 @@ def withdraw(replicas: list[Replica], token: str, enabled: list[str], traffic: T
             "provider-deployments": {"openai", "own"},
         }, f"{replica.name} still reads {names}"
     note("new configuration removed", adapters=enabled)
+
+
+def read_alone(sha: str, home: Path, key: str, written: dict[str, Any], traffic: Traffic) -> None:
+    """Show that the older build, alone and without traffic, reads what the newer one stored.
+
+    It must list the same configuration and load the tenant, offering none of the
+    models only the newer build serves.
+    """
+    readers = start("reader", sha, home)
+    for replica in readers:
+        left = inventory(replica, access_token(replica, key))
+        assert left == written, f"{replica.name} reads other configuration: {left}"
+        headers = {"authorization": f"Bearer {key}"}
+        deadline = time.monotonic() + 10
+        while (answer := request(f"{replica.url}/v1/models", headers=headers))[0] == 503:
+            assert time.monotonic() < deadline, f"{replica.name} never loaded the tenant"
+            time.sleep(0.05)
+        assert answer[0] == 200, f"{replica.name} cannot load the tenant: {answer}"
+        offered = {model["id"] for model in json.loads(answer[1])["data"]}
+        new = {f"{adapter}/{model}" for adapter, model in SERVED.items()}
+        assert not offered & new, f"{replica.name} offers {offered}"
+    note("older build read alone", read=written)
+    stop(readers, traffic)
 
 
 def credential(name: str, provider: str, secret: str) -> dict[str, Any]:
@@ -624,7 +653,8 @@ def administer(
         assert status == 200, f"{first.name} refused {route}: {status} {text}"
     for adapter in enabled:
         key = credential(f"{adapter}-key", f"builtin:{adapter}", f"sk-{adapter}")
-        body = {"credentials": [key], "deployments": [deployment(adapter, adapter, key["name"])]}
+        target = {**deployment(adapter, adapter, key["name"]), "models": [SERVED[adapter]]}
+        body = {"credentials": [key], "deployments": [target]}
         status, text = first.admin(token, "provider-deployments", method="POST", body=body)
         assert status == 200, f"{first.name} refused {adapter}: {status} {text}"
     refusals = {
@@ -687,14 +717,25 @@ def operate(sha: str, home: Path, *args: str, typed: str = "") -> str:
     return done.stdout
 
 
+def configure(home: Path, supplier: str, enabled: list[str]) -> None:
+    """Write the server configuration sending every ``enabled`` adapter to the supplier.
+
+    A build refuses an endpoint it does not know, so the older one must never
+    start with the newer one's file.
+    """
+    endpoints = {"openai": f"{supplier}/v1", **dict.fromkeys(enabled, supplier)}
+    (home / "server.toml").write_text(
+        "[gateway.endpoints]\n"
+        + "".join(f'{name} = "{url}"\n' for name, url in endpoints.items())
+        + '[gateway.price_catalog]\nurl = "http://127.0.0.1:1/prices.json"\n'
+    )
+
+
 def prepare(home: Path, supplier: str) -> None:
     """Write the configuration and keys every replica of both builds mounts."""
     (home / "storage").mkdir()
     (home / "kms").mkdir()
-    (home / "server.toml").write_text(
-        f'[gateway.endpoints]\nopenai = "{supplier}/v1"\n'
-        '[gateway.price_catalog]\nurl = "http://127.0.0.1:1/prices.json"\n'
-    )
+    configure(home, supplier, [])
     signing = home / "signing.pem"
     subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", signing], check=True)
     wrapping = home / "kms" / "v1"
@@ -724,16 +765,26 @@ def cutover(old: str, new: str, enabled: list[str], home: Path, supplier: str) -
     stop(older, traffic)
     operate(new, home, "migrate")
     note("migrated", build=new)
+    configure(home, supplier, enabled)
     newer = start("new", new, home)
     token = access_token(newer[0], key)
     administer(newer, token, supplier, enabled, reads=True)
     none_remain_running(older)
     traffic.still_closed()
+    traffic.models = KEYS | {f"{adapter}/{SERVED[adapter]}": f"sk-{adapter}" for adapter in enabled}
     traffic.open(newer)
 
     drain(newer, traffic)
-    withdraw(newer, token, enabled, traffic)
+    traffic.models = KEYS
+    written = inventory(newer[0], token)
     stop(newer, traffic)
+    configure(home, supplier, [])
+    read_alone(old, home, key, written, traffic)
+    configure(home, supplier, enabled)
+    newer = start("leaving", new, home)
+    withdraw(newer, access_token(newer[0], key), enabled, traffic)
+    stop(newer, traffic)
+    configure(home, supplier, [])
     restored = start("restored", old, home)
     administer(restored, access_token(restored[0], key), supplier, [], reads=False)
     traffic.still_closed()
@@ -797,8 +848,8 @@ def main() -> None:
     )
     options = parser.parse_args()
     enabled = [adapter for adapter in options.enabled.split(",") if adapter]
-    if unknown := set(enabled) - set(NEW_ADAPTERS):
-        parser.error(f"unknown adapters: {sorted(unknown)}")
+    if unknown := set(enabled) - set(SERVED):
+        parser.error(f"no model is known for adapters: {sorted(unknown)}")
     if options.step == "build":
         build([options.old, options.new])
     else:

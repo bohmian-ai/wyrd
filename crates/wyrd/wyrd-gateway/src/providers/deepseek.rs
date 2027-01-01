@@ -221,7 +221,9 @@ mod tests {
             for body in [kept, decoded] {
                 let withheld =
                     DeepSeek::withheld(GatewayOperation::Responses, &body).expect("accepted");
-                let sent = body.to_json(Some("m"), Some(withheld)).expect("encodes");
+                let sent = body
+                    .to_json_without(Some(withheld), Some("m"))
+                    .expect("encodes");
                 let sent: Value = serde_json::from_slice(&sent).expect("json");
                 assert_eq!(sent, json!({"model": "m", "input": "hi"}));
             }
@@ -231,7 +233,9 @@ mod tests {
         let escaped = r#"{"\u0073tore":false,"model":"dep/m","input":"hi"}"#;
         let escaped = RequestJson::parse(escaped.into()).expect("body parses");
         assert!(escaped.text().is_none(), "an escaped name is decoded");
-        let sent = escaped.to_json(Some("m"), Some("store")).expect("encodes");
+        let sent = escaped
+            .to_json_without(Some("store"), Some("m"))
+            .expect("encodes");
         let sent: Value = serde_json::from_slice(&sent).expect("json");
         assert_eq!(sent, json!({"model": "m", "input": "hi"}));
     }

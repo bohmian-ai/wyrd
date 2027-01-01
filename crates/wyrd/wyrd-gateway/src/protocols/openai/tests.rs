@@ -145,7 +145,10 @@ async fn large_bodies_change_only_their_model_and_serialize_once() {
             withheld: None,
         };
         let json = native.to_json().expect("serializes");
-        assert_eq!(json, serde_json::to_vec(&native).expect("serializes"));
+        assert_eq!(
+            json,
+            serde_json::to_vec(&skald_providers::RequestBody::from(native)).expect("serializes")
+        );
         if body.text().is_none() {
             assert_eq!(
                 json.capacity(),

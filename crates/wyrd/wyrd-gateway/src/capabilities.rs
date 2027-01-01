@@ -450,6 +450,8 @@ mod tests {
     /// Panics when another operation is listed or a combination differs.
     #[test]
     fn deepseek_publishes_the_turn_on_both_its_routes() {
+        use GatewayOperation::{ChatCompletions, Responses};
+
         let [.., deepseek] = adapters();
         let (_, reviewed) = described(&deepseek, "deepseek-flash");
         let (_, sibling) = described(&deepseek, "deepseek-v4-pro");
@@ -459,7 +461,6 @@ mod tests {
                 .map(|entry| (entry.operation, entry.verified.len()))
                 .collect()
         };
-        use GatewayOperation::{ChatCompletions, Responses};
         assert_eq!(listed(&reviewed), [(ChatCompletions, 1), (Responses, 1)]);
         assert_eq!(listed(&sibling), [(ChatCompletions, 0), (Responses, 0)]);
         let features = &reviewed.operations[1].verified[0].features;

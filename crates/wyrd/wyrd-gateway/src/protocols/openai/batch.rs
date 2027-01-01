@@ -172,7 +172,6 @@ impl Serialize for NativeLine<'_> {
                 Value::Object(body) if name == "body" => RequestBody::Object {
                     members: body,
                     model: Some(self.native),
-                    withheld: None,
                 },
                 value => RequestBody::Json(value),
             };

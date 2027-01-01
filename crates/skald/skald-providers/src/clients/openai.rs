@@ -1,5 +1,7 @@
 //! OpenAI Chat, Responses, Embeddings, Images, Audio, Files, and Batches client.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::{self, Debug, Formatter};
 use std::io::{Cursor, SeekFrom};
 use std::sync::Arc;
@@ -9,6 +11,7 @@ use rand::Rng;
 use rand::distr::Alphanumeric;
 use reqwest::Method;
 use reqwest::header::HeaderValue;
+use serde::{Serialize as _, Serializer as _};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use skald_spec::{
@@ -238,8 +241,7 @@ impl Debug for MediaAnswer {
 }
 
 /// A request body as the encoders take it: a JSON value, or a borrowed JSON
-/// object with an optional `model` set, and an optional member left out, as it
-/// encodes.
+/// object with an optional `model` set as it encodes.
 ///
 /// Setting the model never copies the object: a present `model` member keeps
 /// its position with the new value, an absent one follows the other members,
@@ -253,10 +255,8 @@ pub enum RequestBody<'a> {
     Object {
         /// The object's members, as submitted.
         members: &'a Map<String, Value>,
-        /// The model to set, or `None` to keep the stored one.
+        /// The model to set, or `None` to encode the members unchanged.
         model: Option<&'a str>,
-        /// Name of a member the provider must not receive, if any.
-        withheld: Option<&'a str>,
     },
 }
 
@@ -267,7 +267,6 @@ impl<'a> From<&'a Value> for RequestBody<'a> {
             Value::Object(members) => Self::Object {
                 members,
                 model: None,
-                withheld: None,
             },
             other => Self::Json(other),
         }
@@ -303,8 +302,23 @@ impl RequestBody<'_> {
     ///
     /// Returns the serialization error of a member serde cannot write.
     pub fn to_json(self) -> serde_json::Result<Vec<u8>> {
+        self.to_json_without(None)
+    }
+
+    /// Serializes the body as [`Self::to_json`] does, leaving out the
+    /// top-level member of an object named `withheld`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialization error of a member serde cannot write.
+    pub fn to_json_without(self, withheld: Option<&str>) -> serde_json::Result<Vec<u8>> {
         let mut json = Vec::with_capacity(self.len_hint());
-        serde_json::to_writer(&mut json, &self)?;
+        let mut serializer = serde_json::Serializer::new(&mut json);
+        match self {
+            Self::Json(value) => value.serialize(&mut serializer)?,
+            Self::Object { members, model } => serializer
+                .collect_map(entries(members, model).filter(|(name, _)| Some(*name) != withheld))?,
+        }
         Ok(json)
     }
 
@@ -312,12 +326,12 @@ impl RequestBody<'_> {
     /// string needs escapes and every float takes its longest form.
     ///
     /// Only a capacity hint: escapes make the output longer, and shorter
-    /// floats, a replaced model or a withheld member make it shorter.
+    /// floats or a replaced model make it shorter.
     #[must_use]
     pub fn len_hint(self) -> usize {
         match self {
             Self::Json(value) => json_len_hint(value),
-            Self::Object { members, model, .. } => {
+            Self::Object { members, model } => {
                 let model = model.map_or(0, |model| model.len() + r#","model":"""#.len());
                 object_len_hint(members) + model
             }
@@ -358,20 +372,16 @@ fn object_len_hint(members: &Map<String, Value>) -> usize {
 }
 
 /// The `members` of a [`RequestBody::Object`] in encoding order with `model`
-/// applied and the `withheld` one left out.
+/// applied.
 fn entries<'a>(
     members: &'a Map<String, Value>,
     model: Option<&'a str>,
-    withheld: Option<&'a str>,
 ) -> impl Iterator<Item = (&'a str, Member<'a>)> {
     let absent = model.filter(|_| !members.contains_key("model"));
-    let stored = members
-        .iter()
-        .filter(move |(name, _)| withheld != Some(name.as_str()))
-        .map(move |(name, value)| match model {
-            Some(model) if name == "model" => (name.as_str(), Member::Model(model)),
-            _ => (name.as_str(), Member::Value(value)),
-        });
+    let stored = members.iter().map(move |(name, value)| match model {
+        Some(model) if name == "model" => (name.as_str(), Member::Model(model)),
+        _ => (name.as_str(), Member::Value(value)),
+    });
     stored.chain(absent.map(|model| ("model", Member::Model(model))))
 }
 
@@ -380,9 +390,8 @@ fn entries<'a>(
 fn fields<'a>(
     members: &'a Map<String, Value>,
     model: Option<&'a str>,
-    withheld: Option<&'a str>,
 ) -> impl Iterator<Item = (&'a str, Member<'a>)> {
-    entries(members, model, withheld).flat_map(|(name, value)| {
+    entries(members, model).flat_map(|(name, value)| {
         let (scalar, items): (_, &[Value]) = match value {
             Member::Value(Value::Array(items)) => (None, items),
             value => (Some((name, value)), &[]),
@@ -397,11 +406,7 @@ impl serde::Serialize for RequestBody<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
             Self::Json(value) => value.serialize(serializer),
-            Self::Object {
-                members,
-                model,
-                withheld,
-            } => serializer.collect_map(entries(members, model, withheld)),
+            Self::Object { members, model } => serializer.collect_map(entries(members, model)),
         }
     }
 }
@@ -809,12 +814,7 @@ impl OpenAiClient {
 /// value.
 async fn multipart(body: RequestBody<'_>, files: &[UploadFile]) -> ProviderResult<Payload> {
     let rejected = |detail: &str| ProviderError::bad_request("openai", detail);
-    let RequestBody::Object {
-        members,
-        model,
-        withheld,
-    } = body
-    else {
+    let RequestBody::Object { members, model } = body else {
         return Err(rejected("a multipart body must be a JSON object"));
     };
     let boundary: String = rand::rng()
@@ -858,7 +858,7 @@ async fn multipart(body: RequestBody<'_>, files: &[UploadFile]) -> ProviderResul
         payload.extend_from_slice(b"\r\n");
         Ok(())
     };
-    for (name, value) in fields(members, model, withheld) {
+    for (name, value) in fields(members, model) {
         text(name, value)?;
     }
     // In-memory parts accumulate in `payload`; each spooled file closes the
@@ -921,7 +921,7 @@ fn multipart_len_hint(
     model: Option<&str>,
     files: &[UploadFile],
 ) -> usize {
-    let text = fields(members, model, None)
+    let text = fields(members, model)
         .map(|(name, value)| {
             let value = match value {
                 Member::Value(Value::Null | Value::Array(_) | Value::Object(_)) => return 0,
@@ -1384,17 +1384,9 @@ mod openai_batch {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Every lifecycle route uses its method and path: an upload is multipart
-    /// with its text fields and file, creation is JSON, and reads, content,
-    /// cancellation, and deletion send no body; answers return unchanged. An
-    /// id that could change the path is rejected before sending.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a request or answer differs from the expected exchange.
-    #[tokio::test]
-    async fn batch_routes_use_their_methods_and_bodies() {
-        let server = MockServer::start().await;
+    /// Mounts one answer for every Files and Batches route, each requiring the
+    /// client's own credential and creation requiring its JSON body.
+    async fn mount_batch_routes(server: &MockServer) {
         for (verb, route, answer) in [
             ("POST", "/files", r#"{"id":"file-up"}"#),
             ("GET", "/files/file-out/content", "{\"custom_id\":\"a\"}\n"),
@@ -1410,7 +1402,7 @@ mod openai_batch {
                 .and(path(route))
                 .and(header("authorization", "Bearer sk-test"))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(answer, "application/json"))
-                .mount(&server)
+                .mount(server)
                 .await;
         }
         Mock::given(method("POST"))
@@ -1421,8 +1413,22 @@ mod openai_batch {
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(r#"{"id":"batch_1"}"#, "application/json"),
             )
-            .mount(&server)
+            .mount(server)
             .await;
+    }
+
+    /// Every lifecycle route uses its method and path: an upload is multipart
+    /// with its text fields and file, creation is JSON, and reads, content,
+    /// cancellation, and deletion send no body; answers return unchanged. An
+    /// id that could change the path is rejected before sending.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a request or answer differs from the expected exchange.
+    #[tokio::test]
+    async fn batch_routes_use_their_methods_and_bodies() {
+        let server = MockServer::start().await;
+        mount_batch_routes(&server).await;
         let client = common::openai_client(&server.uri());
         let file = UploadFile {
             field: "file".to_owned(),

@@ -27,7 +27,6 @@ mod http;
 mod stream;
 
 use base64::Engine as _;
-use serde::Serialize;
 use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 use skald_providers::RequestBody;
@@ -90,39 +89,28 @@ pub(crate) struct NativeBody<'a> {
 
 impl NativeBody<'_> {
     /// Serializes the body as sent upstream, as compact JSON bytes,
-    /// through [`RequestJson::to_json`].
+    /// through [`RequestJson::to_json_without`].
     ///
     /// # Errors
     ///
     /// Returns the serialization error of a member serde cannot write.
     pub(crate) fn to_json(self) -> serde_json::Result<Vec<u8>> {
-        self.body.to_json(self.model, self.withheld)
+        self.body.to_json_without(self.withheld, self.model)
     }
 }
 
 impl<'a> From<NativeBody<'a>> for RequestBody<'a> {
-    /// The decoded body as the provider encoders take it, its model still
-    /// unapplied.
+    /// The decoded body as the media encoders take it, its model still
+    /// unapplied. No provider withholding a member serves media, so `withheld`
+    /// is not carried over.
     fn from(body: NativeBody<'a>) -> Self {
         match body.body.tree() {
             Value::Object(members) => Self::Object {
                 members,
                 model: body.model,
-                withheld: body.withheld,
             },
             other => Self::Json(other),
         }
-    }
-}
-
-impl Serialize for NativeBody<'_> {
-    /// Serializes through [`RequestBody`], the encoders' one member order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the serializer's error.
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RequestBody::from(*self).serialize(serializer)
     }
 }
 

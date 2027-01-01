@@ -184,8 +184,6 @@ impl RequestJson {
     /// [`RequestBody::Object`] applies it: a present `model` member keeps its
     /// position with the new value and an absent one follows the others.
     ///
-    /// A `withheld` member is left out.
-    ///
     /// Kept text is copied member by member, so the bytes equal those of the
     /// decoded body.
     ///
@@ -193,23 +191,31 @@ impl RequestJson {
     ///
     /// Returns the serialization error of a member serde cannot write, or of
     /// a decoded body that is not an object.
-    pub fn to_json(
+    pub fn to_json(&self, model: Option<&str>) -> serde_json::Result<Vec<u8>> {
+        self.to_json_without(None, model)
+    }
+
+    /// The bytes [`Self::to_json`] writes, leaving out the top-level member
+    /// named `withheld`.
+    ///
+    /// Either form skips the member as it is written, so nothing is copied to
+    /// drop it.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Self::to_json`] returns.
+    pub(crate) fn to_json_without(
         &self,
-        model: Option<&str>,
         withheld: Option<&str>,
+        model: Option<&str>,
     ) -> serde_json::Result<Vec<u8>> {
-        let Some((text, members)) = &self.text else {
-            let Value::Object(members) = self.tree() else {
-                return Err(de::Error::custom("request body is not a JSON object"));
-            };
-            return RequestBody::Object {
-                members,
-                model,
-                withheld,
-            }
-            .to_json();
+        if let Some((text, members)) = &self.text {
+            return write_members(text, members, model, withheld, None);
+        }
+        let Value::Object(members) = self.tree() else {
+            return Err(de::Error::custom("request body is not a JSON object"));
         };
-        write_members(text, members, model, withheld, None)
+        RequestBody::Object { members, model }.to_json_without(withheld)
     }
 
     /// This object body with its top-level `model` member set to `model`,
@@ -243,8 +249,8 @@ impl RequestJson {
 /// present `model` member keeps its position with the new value and an
 /// absent one follows the others. The `withheld` member is left out;
 /// comparing its bytes finds every spelling, because kept text writes a name
-/// only as `serde_json` does and [`RequestJson::parse`] decodes any other. When `kept` is given, it receives the
-/// members of the written bytes.
+/// only as `serde_json` does and [`RequestJson::parse`] decodes any other. When
+/// `kept` is given, it receives the members of the written bytes.
 ///
 /// # Errors
 ///

@@ -74,7 +74,8 @@ pub struct Driven {
     /// Arrivals dropped because every in-flight slot was held.
     pub capped: u64,
     /// How long after its scheduled instant each sent arrival's request
-    /// started, microseconds.
+    /// started, microseconds rounded up: a start any part of a microsecond
+    /// past a whole-microsecond limit reads past it.
     pub lateness_us: Vec<u64>,
     /// Most calls open at once.
     pub peak_in_flight: usize,
@@ -137,8 +138,12 @@ where
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(
-                        u64::try_from(sent.saturating_duration_since(at).as_micros())
-                            .unwrap_or(u64::MAX),
+                        u64::try_from(
+                            sent.saturating_duration_since(at)
+                                .as_nanos()
+                                .div_ceil(1_000),
+                        )
+                        .unwrap_or(u64::MAX),
                     );
             }
             drop(slot);

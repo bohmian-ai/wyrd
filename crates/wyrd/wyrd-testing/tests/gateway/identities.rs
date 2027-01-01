@@ -22,6 +22,9 @@ const ADAPTERS: [(&str, &str); 4] = [
 /// Sends one administration request as the tenant's administrator, returning
 /// its status and text.
 ///
+/// Nothing is retried. Dropping it after the request was sent leaves a write's
+/// outcome unknown.
+///
 /// # Panics
 /// Panics when the request cannot be sent or read.
 async fn administer(
@@ -116,6 +119,9 @@ async fn call(journey: &Journey, bearer: &str, model: &str) -> StatusCode {
 /// The envelope is the `openai-key` credential's, sealed for another
 /// identity: loading must not depend on opening it.
 ///
+/// Dropped before the commit it stores nothing. Repeating it fails on the
+/// names already stored.
+///
 /// # Panics
 /// Panics when the rows do not commit.
 async fn store_new_identities(journey: &Journey) {
@@ -159,6 +165,9 @@ async fn store_new_identities(journey: &Journey) {
 
 /// Configures a priced `openai` model and the tenant's own `deepseek`
 /// provider, both served by the journey's upstream.
+///
+/// Each document is its own request, so dropping this midway keeps those
+/// already written; repeating it writes the same configuration.
 ///
 /// # Panics
 /// Panics when a write is refused.

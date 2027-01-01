@@ -100,6 +100,21 @@ impl<'a> GatewayAdministration<'a> {
     /// opaque envelope; the response is the redacted view either way. A
     /// failed seal or write leaves the previously committed value usable.
     ///
+    /// # Cancellation
+    /// The decision is audited before the first await. Dropping the call while
+    /// it seals or writes stores nothing, except that a drop during the commit
+    /// leaves its outcome unknown. The commit precedes the warming of this
+    /// server's caches, so a drop after it leaves the credential created or
+    /// rotated although the caller saw no answer; the commit's own notification
+    /// still reloads every server.
+    ///
+    /// # Retry
+    /// Repeating the same document is safe and ends with the same source and
+    /// secret, whether or not the first call committed. Each repeat seals the
+    /// secret afresh, moves `rotated_at`, and audits another decision. It also
+    /// replaces a value another administrator wrote in between, so read the
+    /// credential back first when that matters.
+    ///
     /// # Errors
     /// Returns a permission error when the caller lacks `gateway:write`,
     /// `GatewayInvalidConfiguration` for a path/body name mismatch, a built-in
@@ -963,6 +978,15 @@ impl<'a> GatewayAdministration<'a> {
 
     /// Validates `write` and its source for the caller and seals a submitted
     /// managed secret, before any transaction opens.
+    ///
+    /// # Cancellation
+    /// Sealing is the only await and stores nothing in Wyrd, so a dropped call
+    /// leaves no credential changed; a remote key service may still have
+    /// served, and recorded, the request.
+    ///
+    /// # Retry
+    /// Safe to repeat. Each call returns a new envelope for the same secret,
+    /// and only the one later written is ever used.
     ///
     /// # Errors
     /// Returns the document, source and sealing errors of

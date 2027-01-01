@@ -366,6 +366,17 @@ impl GatewayAdministration<'_> {
     /// One page of priced or listed models with the analytics and
     /// enforcement price in force, and the requested model's history page.
     ///
+    /// # Cancellation
+    /// Changes no configuration or price. The audited decision precedes the
+    /// first await and survives a dropped call; the tenant transaction only
+    /// reads, and is rolled back when dropped. At most a pinned price catalog
+    /// stays cached in memory.
+    ///
+    /// # Retry
+    /// Safe to repeat with the same query. Each call audits its own decision
+    /// and prices at its own instant, so pages read across a price change may
+    /// differ.
+    ///
     /// # Errors
     /// Returns a permission error without `gateway:read`,
     /// `GatewayInvalidConfiguration` for invalid paging or a malformed

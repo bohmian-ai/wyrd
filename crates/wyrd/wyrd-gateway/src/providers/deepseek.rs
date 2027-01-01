@@ -6,12 +6,13 @@ use skald_providers::auth::OpenAiAuth;
 use skald_spec::ProviderName;
 use skald_spec::wire::openai_responses::{
     OpenAiResponseItemView, OpenAiResponsesInputItem, OpenAiResponsesInputView,
-    OpenAiResponsesRequestView, OpenAiResponsesToolView,
+    OpenAiResponsesToolView,
 };
 use wyrd_spec::gateway::{GatewayOperation, ProviderAuth};
 
 use super::Connection;
 use crate::protocols::UnsupportedRequest;
+use crate::protocols::openai::responses;
 use crate::request::RequestJson;
 
 /// A deployment served by `DeepSeek` itself.
@@ -80,12 +81,12 @@ impl DeepSeek {
     ///
     /// # Errors
     ///
-    /// Returns [`UnsupportedRequest`] naming `previous_response_id`,
-    /// `conversation`, `prompt`, `background`, the first tool that is not a
+    /// Returns [`UnsupportedRequest`] naming a member of
+    /// [`responses::PROVIDER_STATE`], `background`, the first tool that is not a
     /// plain function, the first input item `DeepSeek` would ignore, or `body`
     /// when it is not a Responses request.
     fn stateless(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-        for stored in ["previous_response_id", "conversation", "prompt"] {
+        for stored in responses::PROVIDER_STATE {
             if body.member(stored).is_some_and(|member| !member.is_null()) {
                 return Err(UnsupportedRequest::new(
                     stored,
@@ -102,9 +103,7 @@ impl DeepSeek {
                 "must be false or absent: DeepSeek does not store responses",
             ));
         }
-        let request: OpenAiResponsesRequestView<'_> = body.view().map_err(|error| {
-            UnsupportedRequest::new("body", format!("is not a valid Responses request: {error}"))
-        })?;
+        let request = responses::view(body)?;
         let hosted = request
             .tools
             .iter()

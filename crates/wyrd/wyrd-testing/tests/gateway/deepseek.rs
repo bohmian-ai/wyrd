@@ -132,6 +132,54 @@ fn earlier_offers(listing: &Value, field: &str, name: &str) -> Vec<Value> {
     own.cloned().collect()
 }
 
+/// Negotiates a price for the custom model and budgets its deployment, on top
+/// of what [`configure`] stored, then publishes a newer catalog, so the revision
+/// the budget pinned is no longer the one in force. Returns the pinned revision.
+///
+/// # Panics
+/// Panics when the policy is refused or a catalog revision never takes effect.
+async fn agree_own_terms(journey: &Journey, prices: &MockServer) -> String {
+    let pinned = revision_after(journey, None).await;
+    let rate = |dimension: &str| json!({"dimension": dimension, "unit": "1m_tokens", "price": "2"});
+    let mut policy = read(journey, "governance-policy").await;
+    policy["pricing"]
+        .as_array_mut()
+        .expect("prices")
+        .push(json!({
+            "model": {"deployment": "acme-first", "model": "deepseek-flash"},
+            "version": "negotiated-v1", "currency": "USD",
+            "effective_at": "2020-01-01T00:00:00Z", "active": true,
+            "rates": [rate("input_tokens"), rate("output_tokens")],
+        }));
+    policy["budgets"] = json!([{"subject": "tenant",
+        "target": {"deployment": {"deployment": "acme-first"}},
+        "period": "calendar_day_utc", "amount": "100", "currency": "USD"}]);
+    journey.put("governance-policy", policy).await;
+    serve_prices(prices, 10).await;
+    revision_after(journey, Some(&pinned)).await;
+    pinned
+}
+
+/// The terms the custom model is served on: what a caller holding only an
+/// invoke grant is offered, payer included, the price in force, and the policy
+/// holding its negotiated version, its budget and the catalog revision that
+/// budget is pinned to. Reading them makes one call as that caller.
+///
+/// # Panics
+/// Panics when the caller is refused the model or a read fails or omits it.
+async fn own_terms(journey: &Journey) -> [Value; 3] {
+    let granted = call(journey, &journey.caller, OWN).await;
+    assert_eq!(granted, StatusCode::OK, "the caller's grant still holds");
+    let [_, offered] = listings(journey, &journey.caller).await;
+    let offers = offered["items"].as_array().expect("items");
+    let offer = offers.iter().find(|item| item["address"] == OWN);
+    [
+        offer.expect("the caller is offered the model").clone(),
+        priced(journey, "acme-first").await,
+        read(journey, "governance-policy").await,
+    ]
+}
+
 /// Requires every document that would lend one `deepseek` identity to the
 /// other, send the key another way or to another address, or invent an
 /// identity, to be refused and store nothing.
@@ -237,16 +285,24 @@ async fn assert_second_tenant_apart(journey: &Journey) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn built_in_and_custom_deepseek_stay_apart() {
-    let journey = Journey::start().await;
+    let prices = MockServer::start().await;
+    serve_prices(&prices, 5).await;
+    let source = format!("{}/prices.json", prices.uri());
+    let journey = Journey::start_priced(None, Some(source.parse().expect("catalog URL"))).await;
     configure(&journey).await;
     answer(&journey).await;
-    journey.settled(5).await;
-    let before = listings(&journey).await;
-    let governance = read(&journey, "governance-policy").await;
+    let pinned = agree_own_terms(&journey, &prices).await;
+    journey.settled(6).await;
+    let before = listings(&journey, &journey.admin).await;
+    let terms = own_terms(&journey).await;
+    assert_eq!(terms[0]["payer"], "workspace");
+    assert_eq!(input_rates(&terms[1]), ["2", "2"]);
+    assert_eq!(terms[2]["catalog_revision"], pinned);
     let grants = call(&journey, &journey.caller, MODEL).await;
+    let sent = journey.upstream_calls().await.len();
 
     bind(&journey, "sk-deepseek-first").await;
-    let after = listings(&journey).await;
+    let after = listings(&journey, &journey.admin).await;
     for (index, (field, name)) in [("data", "id"), ("items", "address")]
         .into_iter()
         .enumerate()
@@ -263,15 +319,22 @@ async fn built_in_and_custom_deepseek_stay_apart() {
         flash.expect("the model is discovered")["payer"],
         "workspace"
     );
-    assert_eq!(read(&journey, "governance-policy").await, governance);
     assert!(grants.is_client_error());
     let ungranted = call(&journey, &journey.caller, MODEL).await;
     assert!(ungranted.is_client_error(), "binding grants nobody");
-    assert_eq!(received(&journey, 0).await, []);
+    assert_eq!(received(&journey, sent).await, []);
+    assert_eq!(own_terms(&journey).await, terms, "binding changed them");
 
     assert_apart(&journey, "sk-deepseek-first").await;
+    journey.drain_calls().await;
+    let status = read(&journey, "status").await;
+    // Three calls to the custom model at 2 + 2 per million; the built-in
+    // model's call draws on no budget.
+    let spent = status["quotas"][0]["consumed"].as_str().map(str::parse);
+    assert_eq!(spent, Some(Ok(0.000_012_f64)), "{status}");
     assert_crossings_refused(&journey).await;
     let journey = journey.restart().await;
+    assert_eq!(own_terms(&journey).await, terms, "a reload changed them");
     assert_apart(&journey, "sk-deepseek-first").await;
 
     let heard = journey.invalidations();
@@ -309,17 +372,24 @@ async fn answered(journey: &Journey, route: &str, model: &str) {
     assert_eq!(answer.status(), StatusCode::OK, "{route}");
 }
 
-/// The input price of the built-in model in force for analytics and for
-/// enforcement.
+/// The pricing view's entry for `deepseek-flash` on `deployment`.
 ///
 /// # Panics
 /// Panics when the pricing view cannot be read or omits the model.
-async fn input_prices(journey: &Journey) -> [Value; 2] {
+async fn priced(journey: &Journey, deployment: &str) -> Value {
     let view = read(journey, "views/pricing").await;
     let models = view["models"].as_array().expect("models");
-    let served = json!({"deployment": "deepseek", "model": "deepseek-flash"});
+    let served = json!({"deployment": deployment, "model": "deepseek-flash"});
     let model = models.iter().find(|model| model["model"] == served);
-    let model = model.expect("the model is priced");
+    model.expect("the model is priced").clone()
+}
+
+/// The input prices of a pricing view `model` in force for analytics and for
+/// enforcement.
+///
+/// # Panics
+/// Panics when either has no input price.
+fn input_rates(model: &Value) -> [Value; 2] {
     ["analytics", "enforcement"].map(|book| {
         let rates = model[book]["rates"].as_array().expect("rates");
         let input = rates
@@ -327,6 +397,14 @@ async fn input_prices(journey: &Journey) -> [Value; 2] {
             .find(|rate| rate["dimension"] == "input_tokens");
         input.expect("input rate")["price"].clone()
     })
+}
+
+/// [`input_rates`] of the built-in model now.
+///
+/// # Panics
+/// Panics when the model is not priced.
+async fn input_prices(journey: &Journey) -> [Value; 2] {
+    input_rates(&priced(journey, "deepseek").await)
 }
 
 /// The governance document valuing nothing itself, with a report-only budget

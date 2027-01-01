@@ -53,26 +53,22 @@ struct ChatUsage {
 }
 
 impl ChatUsage {
-    /// Prompt tokens read from the cache, with `nested` the count
-    /// `prompt_tokens_details` reported, if it reported one.
+    /// Whether the prompt cache counts can all be true, with `cached` the
+    /// prompt tokens read from the cache as `prompt_tokens_details` or the
+    /// top level reported them, if either did.
     ///
-    /// The outer `None` means the counts contradict each other: two cached
-    /// counts differ, either part exceeds the prompt, or the cached and
-    /// uncached parts do not add up to it. The inner `None` means no cached
-    /// count was reported; an uncached count alone never implies one.
-    fn cached(&self, nested: Option<u64>) -> Option<Option<u64>> {
+    /// Two cached counts must be equal, either part must fit the prompt, and
+    /// the cached and uncached parts must add up to it.
+    fn consistent(&self, cached: Option<u64>) -> bool {
         let (hit, miss) = (self.prompt_cache_hit_tokens, self.prompt_cache_miss_tokens);
-        if hit.is_some() && nested.is_some() && hit != nested {
-            return None;
-        }
-        let cached = hit.or(nested);
         let prompt = self.usage.prompt_tokens;
-        let consistent = match (cached, miss) {
-            (Some(cached), Some(miss)) => cached.checked_add(miss) == Some(prompt),
-            (Some(part), None) | (None, Some(part)) => part <= prompt,
-            (None, None) => true,
-        };
-        consistent.then_some(cached)
+        let agreed = hit.is_none() || hit == cached;
+        agreed
+            && match (cached, miss) {
+                (Some(cached), Some(miss)) => cached.checked_add(miss) == Some(prompt),
+                (Some(part), None) | (None, Some(part)) => part <= prompt,
+                (None, None) => true,
+            }
     }
 }
 
@@ -95,9 +91,15 @@ pub(crate) fn chat_counts(object: &Value) -> Option<TokenCounts> {
         return None;
     }
     let (report, json) = typed::<ChatUsage>(object)?;
-    // The typed details read an absent count as zero, which is no report.
-    let nested = object.pointer("/prompt_tokens_details/cached_tokens");
-    let cached = report.cached(nested.and_then(Value::as_u64))?;
+    // The typed details read an absent count as zero, which is no report. An
+    // uncached count alone never implies a cached one.
+    let cached = object
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or(report.prompt_cache_hit_tokens);
+    if !report.consistent(cached) {
+        return None;
+    }
     let usage = report.usage;
     let prompt = usage.prompt_tokens_details.unwrap_or_default();
     let completion = usage.completion_tokens_details.unwrap_or_default();

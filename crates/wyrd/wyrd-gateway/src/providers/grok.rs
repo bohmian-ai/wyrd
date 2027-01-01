@@ -211,13 +211,12 @@ mod tests {
         let bare = json!({"type": "reasoning", "id": "rs_1", "summary": []});
         let file = json!({"type": "input_file", "file_id": "f"});
         let function = json!({"type": "function", "name": "f"});
-        let named = json!({"type": "function", "name": "f"});
         let allowed = json!({"type": "allowed_tools", "mode": "auto",
             "tools": [{"type": "web_search"}]});
         let mcp = json!({"type": "mcp", "server_label": "s", "server_url": "https://s.example"});
         let cases = [
             (json!({"input": [user, sealed, call, result]}), None),
-            (json!({"tools": [function], "tool_choice": named}), None),
+            (json!({"tools": [function], "tool_choice": function}), None),
             (
                 json!({"tools": [function], "tool_choice": "required"}),
                 None,

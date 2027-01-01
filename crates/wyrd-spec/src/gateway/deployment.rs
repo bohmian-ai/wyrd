@@ -182,6 +182,10 @@ pub enum VerifiedCombination {
     /// several calls, the parallel-call switch, and the replay of those calls
     /// with their results.
     StreamedChatTools,
+    /// [`Self::StreamedChatTools`] without the parallel-call switch, for a
+    /// supplier that cannot be told to call one function at a time. The replay
+    /// includes the opaque signature the supplier attached to a call.
+    StreamedParallelChatTools,
     /// Jev's typed questions about one text, answered whole by key, either
     /// natively or as the last user message of a Chat Completions request.
     KeyedQuestions,
@@ -202,6 +206,16 @@ impl VerifiedCombination {
                 GatewayFeature::ToolChoiceNamed,
                 GatewayFeature::ParallelToolCalls,
                 GatewayFeature::SequentialToolCalls,
+            ],
+            Self::StreamedParallelChatTools => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::ToolChoiceNone,
+                GatewayFeature::ToolChoiceRequired,
+                GatewayFeature::ToolChoiceNamed,
+                GatewayFeature::ParallelToolCalls,
             ],
             Self::KeyedQuestions => &[GatewayFeature::KeyedQuestions],
         }
@@ -254,12 +268,30 @@ impl ModelFacts {
     }
 }
 
+/// What was reviewed of a Gemini model, on each Google channel separately.
+const GOOGLE_INTERFACES: &[InterfaceFacts] = &[
+    InterfaceFacts {
+        dialect: GatewayDialect::OpenAi,
+        operation: GatewayOperation::ChatCompletions,
+        input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+        cache_controls: &[],
+        verified: &[VerifiedCombination::StreamedParallelChatTools],
+    },
+    InterfaceFacts {
+        dialect: GatewayDialect::GeminiGenerateContent,
+        operation: GatewayOperation::ChatCompletions,
+        input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+        cache_controls: &[],
+        verified: &[],
+    },
+];
+
 /// Every reviewed model, each bound to its built-in provider and exact
 /// identifier.
 ///
 /// The one source routing enforces and discovery publishes. A model or
 /// combination absent here is unknown, which never enables a translation.
-const MODEL_FACTS: [ModelFacts; 2] = [
+const MODEL_FACTS: [ModelFacts; 4] = [
     ModelFacts {
         provider: "anthropic",
         model: "claude-sonnet-4-6",
@@ -283,6 +315,23 @@ const MODEL_FACTS: [ModelFacts; 2] = [
                 verified: &[],
             },
         ],
+    },
+    ModelFacts {
+        provider: "gemini",
+        model: "gemini-3.5-flash",
+        // Google does not document the identifier as pinned to one revision.
+        revision: None,
+        context_tokens: Some(1_048_576),
+        max_output_tokens: Some(65_536),
+        interfaces: GOOGLE_INTERFACES,
+    },
+    ModelFacts {
+        provider: "vertex",
+        model: "gemini-3.5-flash",
+        revision: None,
+        context_tokens: Some(1_048_576),
+        max_output_tokens: Some(65_536),
+        interfaces: GOOGLE_INTERFACES,
     },
     ModelFacts {
         provider: "jev",
@@ -849,13 +898,21 @@ mod tests {
 
     /// Proves a verified combination holds only for its exact provider and
     /// model, whatever the deployment is named, and never past an allowlist.
+    /// Each Google channel is its own provider, and neither has the parallel
+    /// switch the full combination includes.
     ///
     /// # Panics
     /// Panics when a fixture is invalid or another target counts as verified.
     #[test]
     fn verified_combinations_bind_one_provider_and_exact_model() {
         let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
+        let vertex = json!({"vertex": {"project": "acme", "location": "global"}});
         for (adapter, models, model, verified) in [
+            (json!("gemini"), json!(null), "gemini-3.5-flash", true),
+            (vertex.clone(), json!(null), "gemini-3.5-flash", true),
+            (json!("gemini"), json!(null), "gemini-3.6-flash", false),
+            (vertex.clone(), json!(["other"]), "gemini-3.5-flash", false),
+            (json!("anthropic"), json!(null), "gemini-3.5-flash", false),
             (json!("anthropic"), json!(null), "claude-sonnet-4-6", true),
             (json!("anthropic"), json!(null), "claude-sonnet-4-5", false),
             (
@@ -876,14 +933,20 @@ mod tests {
             let target = decode(
                 json!({"name": "anthropic", "adapter": adapter, "auth": "none", "models": models}),
             );
-            assert_eq!(
-                target.verified(
-                    &ModelId::new(model).expect("model"),
-                    VerifiedCombination::StreamedChatTools
+            let google = adapter == json!("gemini") || adapter == vertex;
+            for (combination, holds) in [
+                (VerifiedCombination::StreamedChatTools, verified && !google),
+                (
+                    VerifiedCombination::StreamedParallelChatTools,
+                    verified && google,
                 ),
-                verified,
-                "{adapter} {models} {model}"
-            );
+            ] {
+                assert_eq!(
+                    target.verified(&ModelId::new(model).expect("model"), combination),
+                    holds,
+                    "{adapter} {models} {model} {combination:?}"
+                );
+            }
         }
     }
 

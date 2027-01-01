@@ -26,7 +26,7 @@ use skald_spec::wire::google_generate::{
 };
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatRequest, OpenAiChatResponse, OpenAiChatSettings,
-    OpenAiMessageContent, OpenAiToolCall, OpenAiToolFunctionCall,
+    OpenAiMessageContent, OpenAiToolCall,
 };
 use skald_spec::{Prompt as SpecPrompt, ProviderName, ProviderRequest, ProviderResponse};
 use skald_tool::{AgentTool, ToolError};
@@ -822,12 +822,5 @@ fn openai_tool_call_response(calls: Vec<OpenAiToolCall>) -> ProviderResponse {
 
 /// Builds one OpenAI function tool call.
 fn tool_call(id: impl Into<String>, name: impl Into<String>, args: Value) -> OpenAiToolCall {
-    OpenAiToolCall {
-        id: id.into(),
-        kind: "function".to_owned(),
-        function: OpenAiToolFunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    }
+    OpenAiToolCall::function(id, name, args.to_string())
 }

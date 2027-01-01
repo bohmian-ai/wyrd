@@ -67,8 +67,8 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 
 ## Execution record
 
-**Pinned reader-only build: `1ff94ad36565fed254faddb5f0678e5a3d5e26b3`.**
-Base and older build: `08f60d687f35e2fe073eaba96876bd3ec3507168`. Commits after
+**Pinned reader-only build: `017b2df068ca3eb827faf4bb9b6d1e82900ce9ca`.**
+Base and older build: `83719c25a08f9103bc653cd33ef874b097718dd0`, which is merged. Commits after
 the pinned one change this file only. If the branch is squashed, pin the merge
 commit instead and rerun the lane on it: the lane needs a commit it can check out.
 
@@ -95,31 +95,54 @@ commit instead and rerun the lane on it: the lane needs a commit it can check ou
   `inactive_adapters_match_their_identity_and_are_refused` pin the grammar and
   pairings. `test_a_built_in_that_is_not_enabled_cannot_be_written` covers the
   CLI and the Python SDK.
-- **Item 3.** `mise run test:gateway:cutover 08f60d687f 1ff94ad365` passed. It
+- **Item 3.** `mise run test:gateway:cutover 83719c25a0 017b2df068` passed. It
   ran two replicas of each build for one tenant on one Postgres, upgraded, then
-  rolled back. At each of the three stops the last open call finished, both
-  replicas exited 0, and no process, port or database session remained before
-  the next start. Ordinary admin writes and refusal of all four identities were
-  checked before traffic returned, and the supplier heard nothing in between.
-  The lane fails on a missing, altered or mislabelled build, a surviving
-  replica, reversed commits, and `--enabled deepseek` against this reader.
-  The run is recorded in `target/cutover/record-08f60d687f-1ff94ad365.json`.
+  rolled back. At each of the three stops traffic closed, the last open call
+  finished, both replicas exited 0, and no process, port or database session
+  remained before the next start. Ordinary admin writes and refusal of all four
+  identities were checked before traffic returned, and the supplier heard
+  nothing in between. Record:
+  `target/cutover/record-83719c25a0-017b2df068-reader-passed.json`, SHA-256
+  `886fcbf6ccafe7195afa45ed441a86008952bcd63e055eaf4990f9df4317f1fb`.
+- **Build provenance.** Each build runs in a checkout named after its commit.
+  The compiler writes that directory into the executable, and the lane requires
+  it to name exactly the requested commit, whatever is recorded beside it. This
+  needs no server change, so older commits prove themselves too. Every run first
+  swaps the two real servers, with matching digests, and requires refusal; it
+  also refuses a missing, altered, mislabelled or unproven one. A swapped server
+  put in the real artifact directory stopped the lane with "compiled from".
+- **Records.** A record's name holds the enabled adapters and the outcome.
+  `--enabled deepseek` against this reader failed as required, wrote
+  `record-83719c25a0-017b2df068-deepseek-failed.json`, and left the passing
+  record's SHA-256 unchanged.
+- **Rollback order.** The lane and the guide close traffic, let open calls
+  finish, remove the new configuration while the newer build still runs, then
+  stop it and start the older one.
+- **Not proven here.** A reader-only build cannot store a new identity, so the
+  lane's removal step ran with none to remove. TASK-004 to TASK-006 must prove it
+  with their own adapters. Rollback with new rows still stored and rolling
+  upgrades are not claimed.
 - **Finding.** A stopping server cancels the gateway calls it still holds; it
-  does not finish them. This is existing, tested behavior. The lane and the
-  operator guide therefore let open calls finish before `SIGTERM`.
+  does not finish them. This is existing, tested behavior, and why traffic
+  drains before `SIGTERM`.
 - **Reuse.** TASK-004 to TASK-006 run
   `mise run test:gateway:cutover <pinned reader> <writer> --enabled <adapters>`.
-  The writer must accept those adapters and refuse the rest, and the lane
-  removes the new rows before rolling back. This task does not prove rollback
-  with new rows still stored, nor rolling upgrades.
-- **Guide.** "Upgrade to a new release" in the team deployment page.
-- **Commands, all exit 0.** On the pinned commit: `test:gateway:native` (34
-  Rust, 9 Python), `test:gateway:cutover`, `lints`, `fmt:check`,
-  `lint:workspace:governance` (base `08f60d687f`), `codegen:check`,
-  `docs:check`, `git diff --check origin/main HEAD`. On `70a21e277e`, which
-  differs in production code only by one file's lint opt-in:
-  `wyrd-server-gateway --lib` under Postgres (116), `test_gateway_admin.py`
-  (11), `test:principals:integration`, `check:deps`. Earlier, on contracts and
-  SDK files unchanged since: `dev:test` for `wyrd-spec` gateway (27) and
-  `wyrd-gateway` (123), `py:lints`, `py:typecheck`, `ui:check` (199).
-- **Baseline.** No failure remained, so no base comparison was needed.
+  The writer must accept those adapters and refuse the rest.
+- **Guide.** "Upgrade to a new release" and "Go back to the old release" in the
+  team deployment page.
+- **Rustdoc.** `put_credential`, `prepare_credential` and `pricing_view` state
+  their cancellation and retry behavior, including that a credential commit
+  precedes cache warming.
+- **Commands on `017b2df068`, base `83719c25a0`, all exit 0.** `dev:test` for
+  `wyrd-spec` gateway (27) and `wyrd-gateway` (131); `wyrd-server-gateway --lib`
+  under Postgres (117); `test:gateway:native` (34 Rust including `identities::`,
+  11 Python); Clippy `-D warnings` on `wyrd-spec`, `wyrd-gateway`,
+  `wyrd-server-gateway` and `wyrd-testing`, all targets and features;
+  `fmt:check`, `lint:workspace:governance`, `py:lints`, `docs:check`,
+  `git diff --check origin/main HEAD`.
+- **Commands before the merge, not rerun.** On `1ff94ad365`: workspace `lints`,
+  `codegen:check`. On `70a21e277e`: `test_gateway_admin.py` (11),
+  `test:principals:integration`, `check:deps`. Earlier: `py:typecheck`,
+  `ui:check` (199).
+- **Baseline.** No required check failed on the candidate, so no base comparison
+  was needed.

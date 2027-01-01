@@ -611,9 +611,9 @@ mod tests {
         );
     }
 
-    /// A Responses call that refers to state its provider holds stays on the
+    /// A Responses call tied to its provider account stays on the
     /// requested deployment: it loses every fallback, and a target that cannot
-    /// continue it refuses the call instead of passing it on. A self-contained
+    /// continue it refuses the call instead of passing it on. A portable
     /// call keeps the fallbacks that can serve it, and a history no provider
     /// could follow refuses the call instead of moving to one.
     ///
@@ -695,21 +695,37 @@ mod tests {
         assert_eq!(retained("chat/gpt-4o", orphan).1, native);
     }
 
-    /// Members of Responses bodies naming something one account holds, and of
-    /// similar bodies naming nothing held.
+    /// Members of Responses bodies only one account can serve, and of similar
+    /// bodies any account can.
     fn referring_bodies() -> (Vec<Value>, Vec<Value>) {
         let file = json!({"type": "input_file", "file_id": "file_1"});
-        let output = |parts: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
-        let reasoning = |extra: &str| json!({"input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": extra}, {"role": "user", "content": "hi"}]});
+        let output = |parts: Value| json!({"input": [{"type": "function_call", "id": "fc_1", "call_id": "a", "name": "w", "arguments": "{}"}, {"type": "function_call_output", "call_id": "a", "output": parts}]});
+        let replay = |item: Value| json!({"input": [item, {"role": "user", "content": "hi"}]});
+        let called_by = |caller: Value| json!({"input": [{"type": "function_call", "call_id": "a", "name": "w", "arguments": "{}", "caller": caller}, {"type": "function_call_output", "call_id": "a", "output": "3 C", "caller": caller}]});
+        let allowed = |tool: Value| json!({"tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [tool]}});
+        let held_names = json!({"file_id": "a", "vector_store_ids": ["a"], "tunnel_id": "a"});
         let tool = |tool: Value| json!({"tools": [tool]});
-        let mut stored = reasoning("");
-        stored["input"][0]["encrypted_content"] = Value::Null;
         let held = vec![
             json!({"input": [file]}),
             json!({"input": [{"role": "user", "content": [file]}]}),
             json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a \"b\""}, file]}]}),
             output(json!([file])),
-            stored,
+            replay(json!({"type": "reasoning", "summary": []})),
+            replay(json!({"type": "reasoning", "summary": [], "id": "rs_1"})),
+            replay(json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAA"})),
+            replay(
+                json!({"type": "reasoning", "summary": [], "id": "rs_1", "encrypted_content": "gAAA"}),
+            ),
+            replay(json!({"type": "compaction", "encrypted_content": "gAAA"})),
+            replay(json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAA"})),
+            called_by(json!({"type": "program", "caller_id": "prog_1"})),
+            allowed(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
+            allowed(
+                json!({"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_1"}}),
+            ),
+            allowed(
+                json!({"type": "shell", "environment": {"type": "container_auto", "skills": [{"type": "skill_reference", "skill_id": "skill_1"}]}}),
+            ),
             tool(json!({"type": "file_search", "vector_store_ids": ["vs_1"]})),
             tool(json!({"type": "code_interpreter", "container": "cntr_1"})),
             tool(
@@ -725,14 +741,23 @@ mod tests {
         let free = vec![
             json!({"input": [{"role": "user", "content": "file_id"}]}),
             output(json!([{"type": "input_text", "text": "3 C"}])),
-            reasoning("gAAA"),
+            called_by(json!({"type": "direct"})),
+            allowed(json!({"type": "function", "name": "w"})),
+            json!({"reasoning": {"effort": "low"}, "include": ["reasoning.encrypted_content"]}),
+            json!({"store": true}),
             tool(json!({"type": "file_search", "vector_store_ids": []})),
             tool(
                 json!({"type": "code_interpreter", "container": {"type": "auto", "file_ids": []}}),
             ),
             tool(json!({"type": "image_generation", "input_image_mask": {"image_url": "data:"}})),
             tool(
-                json!({"type": "function", "name": "w", "parameters": {"properties": {"file_id": {"type": "string"}}}}),
+                json!({"type": "function", "name": "w", "parameters": {"properties": held_names}, "output_schema": {"properties": held_names}}),
+            ),
+            tool(
+                json!({"type": "namespace", "name": "n", "description": "d", "tools": [{"type": "function", "name": "w", "parameters": {"properties": held_names}, "output_schema": {"properties": held_names}}]}),
+            ),
+            tool(
+                json!({"type": "mcp", "server_label": "s", "server_url": "", "headers": held_names}),
             ),
             json!({"prompt_cache_options": {"mode": "explicit"}}),
         ];

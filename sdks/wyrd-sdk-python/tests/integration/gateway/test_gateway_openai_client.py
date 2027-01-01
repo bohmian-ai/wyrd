@@ -1408,7 +1408,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
     tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
-    # A second account that could serve the call, had it not referred to the first's state.
+    # A second account that could serve the call, were it not tied to the first.
     deploy(server, "openai", name="spare", models=["gpt-4o"], secret="sk-spare-payer")
     Gateway(client_of(server)).put_fallback_policy(
         {
@@ -1425,6 +1425,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
     )
     client = openai_client(server, server.access_token())
     turn: dict[str, Any] = {**STATELESS, "model": "openai/gpt-4o", "input": "hi"}
+    user = {"role": "user", "content": "hi"}
     file = {"type": "input_file", "file_id": "file_1"}
     held: list[dict[str, Any]] = [
         {"previous_response_id": "resp_1"},
@@ -1432,6 +1433,9 @@ def test_provider_held_response_state_never_moves_to_another_target(
         {"input": [{"role": "user", "content": [file]}]},
         {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]},
         {"tools": [{"type": "image_generation", "input_image_mask": {"file_id": "file_1"}}]},
+        # Opaque content that only the account it was issued to can read.
+        {"input": [{"type": "reasoning", "summary": [], "encrypted_content": "gAAA"}, user]},
+        {"input": [{"type": "compaction", "encrypted_content": "gAAA"}, user]},
     ]
     upstream.script("/v1/responses", *[THROTTLED] * (len(held) + 2))
     requested = ("/v1/responses", f"Bearer {PAYERS['openai']}", None)
@@ -1452,7 +1456,7 @@ def test_provider_held_response_state_never_moves_to_another_target(
     ]
     assert sent_to() == moved
 
-    # One that refers to the first account's state stays there, even once that account has
+    # One tied to the first account stays there, even once that account has
     # failed often enough to be tried last.
     for count, state in enumerate(held, start=1):
         with pytest.raises(openai.RateLimitError):

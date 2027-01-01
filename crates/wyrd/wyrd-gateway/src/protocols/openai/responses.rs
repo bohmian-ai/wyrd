@@ -25,13 +25,6 @@ use crate::request::RequestJson;
 /// provider account holds.
 const PROVIDER_STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 
-/// Members of an item or a tool, at any depth, that name something one provider
-/// account holds: uploaded files, vector stores, or a private MCP tunnel.
-///
-/// An MCP `connector_id` is not one: it names a public service, reached with
-/// the caller's own authorization.
-const HELD: [&str; 4] = ["file_id", "file_ids", "vector_store_ids", "tunnel_id"];
-
 /// Request members a response object repeats, each with the value it reports
 /// when the caller gave none.
 const REPEATED: [(&str, &str); 6] = [
@@ -70,11 +63,14 @@ fn not_responses(error: serde_json::Error) -> UnsupportedRequest {
     UnsupportedRequest::new("body", format!("is not a valid Responses request: {error}"))
 }
 
-/// Whether a Responses `body` refers to anything its requested provider account
-/// holds, which no other deployment can serve: a conversation it
-/// [continues](continues), a response it compares prompt caching with, an
-/// uploaded file, a vector store, a code container, an MCP tunnel, or a
-/// reasoning item sent by identifier without its content.
+/// Whether a Responses `body` is tied to its requested provider account, so that
+/// no other deployment can serve it: it [continues](continues) a conversation,
+/// compares prompt caching with a stored response, replays an
+/// [item](item_refers) only that account can read, or offers a
+/// [tool](tool_refers) naming something it holds.
+///
+/// A body may hold its whole conversation and still be tied: replayed reasoning
+/// is complete, yet opaque to any other account.
 ///
 /// A body whose lists cannot be read counts as referring to such state, so the
 /// requested deployment alone judges it.
@@ -170,7 +166,7 @@ const PART_MEMBERS: [&str; 2] = ["type", "text"];
 /// Members of a function tool a translation accounts for.
 const TOOL_MEMBERS: [&str; 5] = ["type", "name", "description", "parameters", "strict"];
 
-/// The object lists of a Responses body, read by member name only.
+/// The members of a Responses body that hold objects, read by name only.
 #[derive(Deserialize)]
 struct Members<'a> {
     /// The conversation.
@@ -179,6 +175,9 @@ struct Members<'a> {
     /// The offered tools.
     #[serde(borrow, default)]
     tools: Option<Member<'a>>,
+    /// Which tools the model may call, which can define them again.
+    #[serde(borrow, default)]
+    tool_choice: Option<Member<'a>>,
 }
 
 /// The members of one JSON object by name.
@@ -207,44 +206,105 @@ fn says(object: &Object<'_>, name: &str) -> bool {
     object.get(name).is_some_and(|member| !member.silent())
 }
 
-impl Members<'_> {
-    /// Whether an item, a part of one, or a tool refers to something the
-    /// provider holds.
-    fn refer_to_state(&self) -> bool {
-        self.input.objects().iter().any(item_refers)
-            || self.tools.iter().flat_map(Member::objects).any(tool_refers)
+/// The `type` of an item, a part, a tool or a caller, empty when it gives none,
+/// as an easy input message may.
+fn kind<'o>(object: &'o Object<'_>) -> &'o str {
+    match object.get("type") {
+        Some(Member::Text(kind)) => kind,
+        _ => "",
     }
 }
 
-/// Whether an input `item` refers to something the provider holds: anything it
-/// [names](names_held), or reasoning sent by identifier without the encrypted
-/// content that stands for it.
-fn item_refers(item: &Object<'_>) -> bool {
-    let reasoning = matches!(item.get("type"), Some(Member::Text(kind)) if kind == "reasoning");
-    names_held(item) || (reasoning && says(item, "id") && !says(item, "encrypted_content"))
+impl Members<'_> {
+    /// Whether an input item, an offered tool, or a tool `tool_choice` allows
+    /// is tied to the provider account.
+    fn refer_to_state(&self) -> bool {
+        let allowed = self
+            .tool_choice
+            .as_ref()
+            .and_then(Member::object)
+            .and_then(|choice| choice.get("tools"));
+        self.input.objects().iter().any(item_refers)
+            || self
+                .tools
+                .iter()
+                .chain(allowed)
+                .flat_map(Member::objects)
+                .any(tool_refers)
+    }
 }
 
-/// Whether a `tool` refers to something the provider holds: anything it
-/// [names](names_held), or a code container given by its identifier. A
-/// container the provider is to create refers to nothing by itself.
-fn tool_refers(tool: &Object<'_>) -> bool {
-    names_held(tool) || matches!(tool.get("container"), Some(Member::Text(_)))
-}
-
-/// Whether `object`, or an object at any depth in it, has one of the
-/// [`HELD`] members.
+/// Whether an input `item` is tied to the account that produced it or holds
+/// what it names.
 ///
-/// A function's `parameters` are skipped: they are the caller's own schema,
-/// whose property names refer to nothing.
-fn names_held(object: &Object<'_>) -> bool {
-    HELD.iter().any(|name| says(object, name))
-        || object
+/// Reasoning and compaction items always are: their content is opaque and made
+/// for the account that issued it, so having all of it does not let another
+/// account read it. Otherwise an item is tied by the program that made its call,
+/// by an uploaded file, or by a [part](part_refers) of it. Identifiers that only
+/// label an item or pair a call with its result tie it to nothing.
+fn item_refers(item: &Object<'_>) -> bool {
+    let program = item
+        .get("caller")
+        .and_then(Member::object)
+        .is_some_and(|caller| kind(caller) == "program" && says(caller, "caller_id"));
+    matches!(kind(item), "reasoning" | "compaction")
+        || program
+        || says(item, "file_id")
+        || ["content", "output"]
             .iter()
-            .filter(|(name, _)| *name != "parameters")
-            .any(|(_, member)| match member {
-                Member::Object(inner) => names_held(inner),
-                _ => member.objects().iter().any(names_held),
-            })
+            .filter_map(|name| item.get(*name))
+            .flat_map(Member::objects)
+            .any(part_refers)
+}
+
+/// Whether a content `part` names an uploaded file, or an answer's annotation
+/// in it cites a file the provider holds.
+fn part_refers(part: &Object<'_>) -> bool {
+    says(part, "file_id")
+        || part
+            .get("annotations")
+            .into_iter()
+            .flat_map(Member::objects)
+            .any(|citation| says(citation, "file_id"))
+}
+
+/// Whether a `tool` names something the provider account holds: vector stores,
+/// a [container](container_refers), an uploaded image mask, or an MCP tunnel.
+///
+/// Only the members each hosted tool defines for this are read. What the caller
+/// writes freely, such as a function's schemas or an MCP server's `headers`,
+/// refers to nothing, whatever its names are. An MCP `connector_id` names a
+/// public service.
+fn tool_refers(tool: &Object<'_>) -> bool {
+    match kind(tool) {
+        "file_search" => says(tool, "vector_store_ids"),
+        "code_interpreter" => tool.get("container").is_some_and(container_refers),
+        "shell" => tool.get("environment").is_some_and(container_refers),
+        "image_generation" => tool
+            .get("input_image_mask")
+            .and_then(Member::object)
+            .is_some_and(|mask| says(mask, "file_id")),
+        "mcp" => says(tool, "tunnel_id"),
+        _ => false,
+    }
+}
+
+/// Whether a tool's `container` is one the provider holds, given by its
+/// identifier, or a new one to be given uploaded files or stored skills.
+fn container_refers(container: &Member<'_>) -> bool {
+    match container {
+        Member::Text(_) => true,
+        Member::Object(container) => {
+            says(container, "container_id")
+                || says(container, "file_ids")
+                || container
+                    .get("skills")
+                    .into_iter()
+                    .flat_map(Member::objects)
+                    .any(|skill| says(skill, "skill_id"))
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Member<'a> {
@@ -262,6 +322,14 @@ impl<'a> Member<'a> {
         match self {
             Self::Objects(objects) => objects,
             _ => &[],
+        }
+    }
+
+    /// The one object held, or none.
+    fn object(&self) -> Option<&Object<'a>> {
+        match self {
+            Self::Object(object) => Some(object),
+            _ => None,
         }
     }
 
@@ -290,7 +358,7 @@ impl<'a> Member<'a> {
 /// Returns [`UnsupportedRequest`] naming the first such member, or `body` when
 /// it has no such lists to read.
 pub(crate) fn whole(body: &RequestJson) -> Result<(), UnsupportedRequest> {
-    let Members { input, tools } = body.view().map_err(not_responses)?;
+    let Members { input, tools, .. } = body.view().map_err(not_responses)?;
     let dropped = input
         .unknown("input", &ITEM_MEMBERS)
         .or_else(|| {

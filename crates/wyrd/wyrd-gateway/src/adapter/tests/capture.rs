@@ -15,7 +15,8 @@ use wyrd_spec::gateway::{
 };
 
 use super::{
-    api_key, attempt, bearer, collect, deployment, dispatch, later, model_of, request, unbounded,
+    api_key, attempt, bearer, collect, deployment, dispatch, later, model_of, request, tokens,
+    unbounded,
 };
 use crate::PreparedDeployment;
 use crate::adapter::{
@@ -26,7 +27,7 @@ use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
 use crate::protocols::openai::media::MediaRequest;
-use crate::protocols::usage::{self, counted, usage_member};
+use crate::protocols::usage::{accounted, reported, usage_member};
 use crate::protocols::{IngressDialect, Wire};
 
 /// Credential scrubbing of a captured answer edits it in place.
@@ -88,7 +89,7 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
     let cases = [
         (Wire::OpenAi, json!({"choices": [{"message": {"content": padding}}], "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}}).to_string()),
         (Wire::OpenAi, r#"{"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}}"#.to_owned()),
-        (Wire::OpenAi, r#"{"usage": {"input_tokens": 2, "output_tokens": 4, "total_tokens": 6}}"#.to_owned()),
+        (Wire::OpenAiResponses, r#"{"usage": {"input_tokens": 2, "output_tokens": 4, "total_tokens": 6}}"#.to_owned()),
         (Wire::OpenAi, r#"{"choices": {"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}}"#.to_owned()),
         (Wire::OpenAi, r#"{"usage": null}"#.to_owned()),
         (Wire::OpenAi, r#"{"usage": "3 tokens"}"#.to_owned()),
@@ -120,7 +121,7 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
                 assert_eq!(selected_raw.get(), body, "{label}");
                 assert!(decoded.is_none(), "{label}");
                 assert_eq!(usage, selected, "{label}");
-                assert_eq!(usage, usage::usage(wire, &whole), "{label}");
+                assert_eq!(usage, accounted(reported(wire, &whole)), "{label}");
                 known += usize::from(usage.normalized.is_some());
                 let member = usage_member(wire, &body).expect("the answer decodes");
                 let names = wire.usage_names();
@@ -139,6 +140,96 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
     assert_eq!(known, 5, "the cases that carry representable usage");
 }
 
+/// Malformed or absent usage never costs a caller a valid typed answer: it
+/// maps with no usage for the caller or accounting, while valid usage reaches
+/// both. An answer malformed anywhere else is still undecodable.
+///
+/// # Panics
+///
+/// Panics when an answer is lost or a usage is invented.
+#[test]
+fn a_typed_answer_survives_malformed_usage() {
+    let anthropic = json!({"id": "m", "type": "message", "role": "assistant", "model": "c",
+        "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"});
+    let google =
+        json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}]});
+    let jev = json!({"model": "jev", "answers": {"q": {"type": "noul", "noul": 0.5}}});
+    let anthropic_usage = json!({"input_tokens": 3, "output_tokens": 1});
+    for (wire, translated, answer, name, counted, garbled) in [
+        (
+            Wire::Anthropic,
+            true,
+            &anthropic,
+            "usage",
+            anthropic_usage.clone(),
+            json!({"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": null}),
+        ),
+        (
+            Wire::Google,
+            true,
+            &google,
+            "usageMetadata",
+            json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4}),
+            json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": null}),
+        ),
+        (
+            Wire::Jev,
+            true,
+            &jev,
+            "usage",
+            anthropic_usage.clone(),
+            json!({"input_tokens": 3}),
+        ),
+        (
+            Wire::Jev,
+            false,
+            &jev,
+            "usage",
+            anthropic_usage,
+            json!({"input_tokens": "3"}),
+        ),
+    ] {
+        let map = |usage: Option<Value>| {
+            let mut answer = answer.clone();
+            if let Some(usage) = usage {
+                answer[name] = usage;
+            }
+            let text = answer.to_string();
+            let (body, usage, _) =
+                complete(Answer::Typed(text), wire, translated, false, "id", "m")
+                    .expect("the answer maps");
+            let body: Value = serde_json::from_str(body.get()).expect("json");
+            (body, usage.normalized)
+        };
+        let (body, usage) = map(Some(counted));
+        assert_eq!(usage, Some(tokens(3, 1)), "{wire:?}");
+        assert!(body["usage"].is_object(), "{body}");
+        for usage in [None, Some(Value::Null), Some(json!([3, 1])), Some(garbled)] {
+            let (body, accounted) = map(usage.clone());
+            assert_eq!(accounted, None, "{wire:?} {usage:?}");
+            assert!(body["usage"].is_null(), "{usage:?}: {body}");
+            let kept = if translated {
+                body["choices"][0]["message"]["content"].is_string()
+            } else {
+                body["answers"] == jev["answers"]
+            };
+            assert!(kept, "{usage:?}: {body}");
+        }
+        let broken = complete(
+            Answer::Typed("\"hi\"".to_owned()),
+            wire,
+            translated,
+            false,
+            "id",
+            "m",
+        );
+        assert!(
+            matches!(broken, Err(Unmapped::Undecodable(_))),
+            "{broken:?}"
+        );
+    }
+}
+
 /// Usage member of the native answers the mapping tests send.
 const USAGE: &str = r#"{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}"#;
 
@@ -154,12 +245,12 @@ fn two_scans(wire: Wire, body: &str, capture: bool) -> Mapped {
     let text = raw.get().to_owned();
     if capture {
         let whole: Value = serde_json::from_str(raw.get()).map_err(|_| false)?;
-        return Ok((text, usage::usage(wire, &whole), Some(whole)));
+        return Ok((text, accounted(reported(wire, &whole)), Some(whole)));
     }
     let usage = usage_member(wire, raw.get())
         .map_err(|_| false)?
-        .map_or_else(AttemptUsage::default, |member| counted(wire, &member));
-    Ok((text, usage, None))
+        .and_then(|member| wire.counts(&member));
+    Ok((text, accounted(usage), None))
 }
 
 /// Native answer text maps exactly as [`two_scans`] does: the same trimmed

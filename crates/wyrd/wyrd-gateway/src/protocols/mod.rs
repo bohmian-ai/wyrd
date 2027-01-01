@@ -18,7 +18,7 @@ pub(crate) mod openai;
 pub(crate) mod usage;
 
 use serde_json::Value;
-use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
+use skald_spec::wire::openai_chat::OpenAiChatStreamChunk;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 
@@ -27,7 +27,7 @@ use wyrd_runtime::resources::ByteCharge;
 use anthropic::{AnthropicBetas, AnthropicStream};
 use google::GoogleStream;
 use openai::ChatChunks;
-use usage::{TokenCounts, UsageSubsets};
+use usage::TokenCounts;
 
 /// Protocol of the request body a caller submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +122,15 @@ impl UnsupportedRequest {
 /// Upstream protocol family of a deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
-    /// `OpenAI` routes other than Responses, built-in or compatible.
+    /// `OpenAI` Chat Completions, built-in or compatible, and the `OpenAI`
+    /// routes that report no usage of their own.
     OpenAi,
     /// `OpenAI` Responses, whose stream events differ from Chat Completions.
     OpenAiResponses,
+    /// `OpenAI` Embeddings, whose usage has no output tokens.
+    OpenAiEmbeddings,
+    /// `OpenAI` Images and Audio, whose usage has the form Responses reports.
+    OpenAiMedia,
     /// Anthropic Messages.
     Anthropic,
     /// Google `GenerateContent` on Gemini or Vertex.
@@ -148,7 +153,11 @@ impl Wire {
             Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {
                 &[GatewayDialect::JevSystemone]
             }
-            Self::OpenAi | Self::OpenAiResponses | Self::Jev => &[GatewayDialect::OpenAi],
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::OpenAiEmbeddings
+            | Self::OpenAiMedia
+            | Self::Jev => &[GatewayDialect::OpenAi],
             Self::Anthropic => &[GatewayDialect::OpenAi, GatewayDialect::AnthropicMessages],
             Self::Google => &[
                 GatewayDialect::OpenAi,
@@ -170,7 +179,9 @@ impl Wire {
     /// Decisions never stream.
     pub(crate) fn terminal(self, data: &str, event: Option<&Value>) -> Option<GatewayCallOutcome> {
         match self {
-            Self::OpenAi => openai::chat_terminal(data),
+            Self::OpenAi | Self::OpenAiEmbeddings | Self::OpenAiMedia => {
+                openai::chat_terminal(data)
+            }
             Self::OpenAiResponses => openai::responses_terminal(event?),
             Self::Anthropic => anthropic::terminal(event?),
             Self::Google => google::terminal(event?),
@@ -190,7 +201,9 @@ impl Wire {
     /// usage-only, and lifecycle events carry none.
     pub(crate) fn has_content(self, event: &Value) -> bool {
         match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::has_content(event),
+            Self::OpenAi | Self::OpenAiResponses | Self::OpenAiEmbeddings | Self::OpenAiMedia => {
+                openai::has_content(event)
+            }
             Self::Anthropic => anthropic::has_content(event),
             Self::Google => google::has_content(event),
             Self::Jev | Self::GoogleDecisions => false,
@@ -200,7 +213,9 @@ impl Wire {
     /// The usage object one stream `event` carries, if any.
     pub(crate) fn event_usage(self, event: &Value) -> Option<&Value> {
         match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::event_usage(event),
+            Self::OpenAi | Self::OpenAiResponses | Self::OpenAiEmbeddings | Self::OpenAiMedia => {
+                openai::event_usage(event)
+            }
             Self::Anthropic => anthropic::event_usage(event),
             Self::Google => google::event_usage(event),
             Self::Jev | Self::GoogleDecisions => None,
@@ -213,13 +228,15 @@ impl Wire {
         self == Self::Anthropic && anthropic::provisional_usage(event, member)
     }
 
-    /// Chat completion usage of a translated stream's merged usage `object`,
-    /// or `None` when it does not decode or its totals overflow.
-    pub(crate) fn chat_usage(self, object: &Value) -> Option<OpenAiUsage> {
+    /// The members of a streamed usage object that carry its counts, every
+    /// spelling included. Empty for a protocol that never streams.
+    pub(crate) const fn usage_members(self) -> &'static [&'static str] {
         match self {
-            Self::Anthropic => anthropic::stream_usage(object),
-            Self::Google => google::stream_usage(object),
-            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
+            Self::OpenAi => openai::CHAT_USAGE_MEMBERS,
+            Self::OpenAiResponses => openai::RESPONSES_USAGE_MEMBERS,
+            Self::Anthropic => anthropic::USAGE_MEMBERS,
+            Self::Google => google::USAGE_MEMBERS,
+            Self::OpenAiEmbeddings | Self::OpenAiMedia | Self::Jev | Self::GoogleDecisions => &[],
         }
     }
 
@@ -228,7 +245,9 @@ impl Wire {
     /// streams.
     pub(crate) fn error_frame(self, error: &WyrdError, message: &str) -> Option<Vec<u8>> {
         match self {
-            Self::OpenAi => Some(openai::chat_error_frame(error, message)),
+            Self::OpenAi | Self::OpenAiEmbeddings | Self::OpenAiMedia => {
+                Some(openai::chat_error_frame(error, message))
+            }
             Self::OpenAiResponses => Some(openai::responses_error_frame(error, message)),
             Self::Anthropic => Some(anthropic::error_frame(error, message)),
             Self::Google | Self::Jev | Self::GoogleDecisions => None,
@@ -242,33 +261,27 @@ impl Wire {
             Self::Google => google::USAGE_NAMES,
             Self::OpenAi
             | Self::OpenAiResponses
+            | Self::OpenAiEmbeddings
+            | Self::OpenAiMedia
             | Self::Anthropic
             | Self::Jev
             | Self::GoogleDecisions => &["usage"],
         }
     }
 
-    /// Token totals of a usage `object`, or `None` when it does not decode or
-    /// a total overflows.
-    fn counts(self, object: &Value) -> Option<TokenCounts> {
+    /// The token counts of a usage `object`, read with this protocol's own
+    /// schema, or `None` when it is not a JSON object, does not decode, or its
+    /// counts cannot all be true. The one judgment behind accounting and a
+    /// translated caller's usage, buffered or streamed.
+    pub(crate) fn counts(self, object: &Value) -> Option<TokenCounts> {
         match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::counts(object),
+            Self::OpenAi => openai::chat_counts(object),
+            Self::OpenAiResponses | Self::OpenAiMedia => openai::responses_counts(object),
+            Self::OpenAiEmbeddings => openai::embedding_counts(object),
             Self::Anthropic => anthropic::counts(object),
             Self::Google => google::counts(object),
             Self::Jev => jev::counts(object),
             Self::GoogleDecisions => google::decisions::counts(object),
-        }
-    }
-
-    /// Usage subset dimensions this protocol reports. Each subset is a part of
-    /// its parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an
-    /// addition to it.
-    const fn usage_subsets(self) -> UsageSubsets {
-        match self {
-            Self::OpenAi | Self::OpenAiResponses => openai::USAGE_SUBSETS,
-            Self::Anthropic => anthropic::USAGE_SUBSETS,
-            Self::Google => google::USAGE_SUBSETS,
-            Self::Jev | Self::GoogleDecisions => &[],
         }
     }
 
@@ -279,7 +292,11 @@ impl Wire {
             Self::Anthropic => anthropic::refusal_message(body),
             Self::Google => google::refusal_message(body),
             Self::Jev => jev::refusal_message(body),
-            Self::OpenAi | Self::OpenAiResponses | Self::GoogleDecisions => None,
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::OpenAiEmbeddings
+            | Self::OpenAiMedia
+            | Self::GoogleDecisions => None,
         }
     }
 }
@@ -362,7 +379,12 @@ impl ChatStream {
         match wire {
             Wire::Anthropic => Some(Self::Anthropic(AnthropicStream::new(chat))),
             Wire::Google => Some(Self::Google(GoogleStream::new(chat))),
-            Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions => None,
+            Wire::OpenAi
+            | Wire::OpenAiResponses
+            | Wire::OpenAiEmbeddings
+            | Wire::OpenAiMedia
+            | Wire::Jev
+            | Wire::GoogleDecisions => None,
         }
     }
 
@@ -392,12 +414,12 @@ impl ChatStream {
         }
     }
 
-    /// Final usage chunk from the stream's `merged` usage, when the caller
-    /// asked for one and the usage decodes.
-    pub(crate) fn usage(&self, merged: &Value) -> Option<OpenAiChatStreamChunk> {
+    /// Final usage chunk of the stream's accepted `counts`, when the caller
+    /// asked for one.
+    pub(crate) fn usage(&self, counts: &TokenCounts) -> Option<OpenAiChatStreamChunk> {
         match self {
-            Self::Anthropic(stream) => stream.chat().usage(Wire::Anthropic, merged),
-            Self::Google(stream) => stream.chat().usage(Wire::Google, merged),
+            Self::Anthropic(stream) => stream.chat().usage(counts),
+            Self::Google(stream) => stream.chat().usage(counts),
         }
     }
 }
@@ -423,8 +445,8 @@ mod tests {
     use serde_json::json;
 
     use super::Wire;
-    use super::usage::counted;
-    use crate::engine::AttemptUsage;
+    use super::usage::accounted;
+    use crate::adapter::tests::tokens;
 
     /// Answer deltas, tool calls, and Google parts count as first content;
     /// role-only, usage-only, empty, and lifecycle events do not.
@@ -495,14 +517,35 @@ mod tests {
         }
     }
 
-    /// Provider token counts that overflow or contradict themselves are unknown
-    /// to the caller and to accounting alike, instead of a wrapped total or a
-    /// one-sided count.
+    /// Provider token counts that overflow, contradict themselves, or are not
+    /// the counts their protocol requires are unknown to the caller and to
+    /// accounting alike, instead of a wrapped total or a one-sided count. Cache
+    /// counts Anthropic leaves out are zero.
     #[test]
     fn impossible_provider_counts_are_unknown_everywhere() {
         for (wire, usage) in [
             (
                 Wire::Anthropic,
+                json!({"input_tokens": u64::MAX, "output_tokens": 1}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": u64::MAX}),
+            ),
+            (Wire::Anthropic, json!([3, 1])),
+            (Wire::Anthropic, json!({"input_tokens": 3})),
+            (Wire::Anthropic, json!({"output_tokens": 1})),
+            (
+                Wire::Anthropic,
+                json!({"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": null}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"input_tokens": 3, "output_tokens": 1, "cache_creation_input_tokens": null}),
+            ),
+            (Wire::Jev, json!([3, 1])),
+            (
+                Wire::Jev,
                 json!({"input_tokens": u64::MAX, "output_tokens": 1}),
             ),
             (
@@ -518,8 +561,9 @@ mod tests {
                 json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 3}),
             ),
         ] {
-            assert!(wire.chat_usage(&usage).is_none(), "{usage}");
-            assert_eq!(counted(wire, &usage), AttemptUsage::default(), "{usage}");
+            assert_eq!(wire.counts(&usage), None, "{usage}");
         }
+        let counts = Wire::Anthropic.counts(&json!({"input_tokens": 3, "output_tokens": 1}));
+        assert_eq!(accounted(counts).normalized, Some(tokens(3, 1)));
     }
 }

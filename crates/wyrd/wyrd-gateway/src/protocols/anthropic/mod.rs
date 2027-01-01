@@ -3,7 +3,6 @@
 mod betas;
 mod stream;
 
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use skald_spec::wire::anthropic_messages::{
     AnthropicContentBlock, AnthropicImageSource, AnthropicMessage, AnthropicMessagesRequest,
@@ -16,8 +15,8 @@ use skald_spec::wire::openai_chat::{
     OpenAiChatRequestView, OpenAiChatResponse, OpenAiChatSettings, OpenAiChatSettingsView,
     OpenAiChatToolChoice, OpenAiContentPart, OpenAiContentPartView, OpenAiFunction,
     OpenAiJsonSchema, OpenAiJsonSchemaView, OpenAiMessageContent, OpenAiMessageContentView,
-    OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
-    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiUsage,
+    OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool, OpenAiToolCall,
+    OpenAiToolChoiceMode, OpenAiUsage,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::GatewayCallOutcome;
@@ -25,7 +24,7 @@ use wyrd_spec::gateway::native::{AnthropicError, AnthropicErrorEnvelope};
 
 use super::UnsupportedRequest;
 use super::openai::{chat, schema};
-use super::usage::{TokenCounts, UsageSubsets, typed};
+use super::usage::{TokenCounts, TokenSubsets, typed};
 use crate::request::RequestJson;
 
 pub use betas::AnthropicBetas;
@@ -37,13 +36,12 @@ const ADAPTER: &str = "anthropic";
 /// Largest sampling temperature Anthropic accepts.
 const MAX_TEMPERATURE: f32 = 1.0;
 
-/// Usage subset dimensions Anthropic reports.
-pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
-    ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
-    (
-        "cache_write_input_tokens",
-        &["/cache_creation_input_tokens"],
-    ),
+/// Members of an Anthropic usage object that carry its counts.
+pub(crate) const USAGE_MEMBERS: &[&str] = &[
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
 ];
 
 /// String formats Anthropic holds an answer to.
@@ -546,16 +544,31 @@ fn output(format: Option<OpenAiResponseFormat>) -> Option<AnthropicOutputConfig>
     }
 }
 
-/// Translates an Anthropic answer into a chat completion.
+/// Decodes a Messages `answer` whose usage was already read. The usage it
+/// returns is always zero, so usage that does not decode never costs the caller
+/// the answer.
+///
+/// # Errors
+///
+/// Returns the decode error of anything else that is not a Messages answer.
+pub(crate) fn answer(mut answer: Value) -> serde_json::Result<AnthropicMessagesResponse> {
+    if let Some(members) = answer.as_object_mut() {
+        let unread = serde_json::to_value(AnthropicUsage::default())?;
+        members.insert("usage".to_owned(), unread);
+    }
+    serde_json::from_value(answer)
+}
+
+/// Translates an Anthropic answer into a chat completion reporting `usage`.
 ///
 /// Text blocks join into the message content and `tool_use` blocks become
-/// tool calls. Cache tokens count toward prompt tokens, with cache reads
-/// reported as cached tokens.
+/// tool calls. `native`'s own usage is not read.
 ///
 /// Returns `None` for thinking, citation, or other blocks and for a pause or
 /// missing stop reason, none of which a chat completion represents.
 pub(crate) fn response(
     native: AnthropicMessagesResponse,
+    usage: Option<OpenAiUsage>,
     model: &str,
 ) -> Option<OpenAiChatResponse> {
     let mut content = String::new();
@@ -590,7 +603,7 @@ pub(crate) fn response(
             finish_reason: Some(finish.to_owned()),
             logprobs: None,
         }],
-        usage: chat_usage(&native.usage),
+        usage,
         system_fingerprint: None,
         service_tier: None,
     })
@@ -608,41 +621,25 @@ const fn finish(reason: &AnthropicStopReason) -> Option<&'static str> {
     }
 }
 
-/// Chat completion usage of Anthropic token counts: cache tokens count toward
-/// prompt tokens, with cache reads reported as cached tokens. `None` when a
-/// total overflows.
-fn chat_usage(usage: &AnthropicUsage) -> Option<OpenAiUsage> {
-    let prompt = input_tokens(usage)?;
-    Some(OpenAiUsage {
-        prompt_tokens: prompt,
-        completion_tokens: usage.output_tokens,
-        total_tokens: prompt.checked_add(usage.output_tokens)?,
-        prompt_tokens_details: Some(OpenAiPromptTokensDetails {
-            audio_tokens: 0,
-            cached_tokens: usage.cache_read_input_tokens,
-        }),
-        completion_tokens_details: None,
-    })
-}
-
-/// Every input token of `usage`, cache writes and reads included, or `None`
-/// when the sum overflows.
-fn input_tokens(usage: &AnthropicUsage) -> Option<u64> {
-    usage
-        .input_tokens
-        .checked_add(usage.cache_creation_input_tokens)?
-        .checked_add(usage.cache_read_input_tokens)
-}
-
-/// Token totals of a usage `object`, or `None` when it does not decode or its
-/// input overflows.
+/// Token counts of a usage `object`, or `None` when it does not decode or a
+/// total overflows. Cache reads and writes count toward the input.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<AnthropicUsage>(object)?;
-    Some(TokenCounts {
-        input: input_tokens(&usage)?,
-        output: Some(usage.output_tokens),
+    let input = usage
+        .input_tokens
+        .checked_add(usage.cache_creation_input_tokens)?
+        .checked_add(usage.cache_read_input_tokens)?;
+    TokenCounts::new(
+        input,
+        Some(usage.output_tokens),
+        None,
+        TokenSubsets {
+            cache_read: Some(usage.cache_read_input_tokens),
+            cache_write: Some(usage.cache_creation_input_tokens),
+            ..TokenSubsets::default()
+        },
         json,
-    })
+    )
 }
 
 /// Success when stream `event` is the `message_stop` terminator.
@@ -672,12 +669,6 @@ pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
 /// has no output total and its usage stays unknown.
 pub(crate) fn provisional_usage(event: &Value, member: &str) -> bool {
     member == "output_tokens" && event.get("type").and_then(Value::as_str) == Some("message_start")
-}
-
-/// Chat completion usage of a stream's merged usage `object`, or `None` when
-/// it does not decode or overflows.
-pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
-    chat_usage(&AnthropicUsage::deserialize(object).ok()?)
 }
 
 /// Terminal `error` event of `error` with `message`: a timeout for a passed

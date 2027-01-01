@@ -13,7 +13,8 @@ use wyrd_spec::gateway::GatewayCallOutcome;
 
 use super::chat::now;
 use super::openai_error_body;
-use crate::protocols::{Wire, items, present};
+use crate::protocols::usage::TokenCounts;
+use crate::protocols::{items, present};
 use crate::request::RequestJson;
 
 /// The terminal frame of a successful Chat Completions stream.
@@ -54,11 +55,12 @@ pub(crate) fn has_content(event: &Value) -> bool {
 }
 
 /// Usage of a Chat Completions chunk, or of the response a Responses event
-/// carries.
+/// carries. Both send `null` until they have usage to report.
 pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
     event
         .get("usage")
         .or_else(|| event.pointer("/response/usage"))
+        .filter(|usage| !usage.is_null())
 }
 
 /// Terminal Chat Completions frames: the error envelope of `error` with
@@ -191,12 +193,10 @@ impl ChatChunks {
         }
     }
 
-    /// Final usage chunk from the `merged` usage of a `wire` stream, when the
-    /// caller asked for one and the usage decodes.
-    pub(crate) fn usage(&self, wire: Wire, merged: &Value) -> Option<OpenAiChatStreamChunk> {
-        if !self.include_usage {
-            return None;
-        }
-        Some(self.envelope(Vec::new(), Some(wire.chat_usage(merged)?)))
+    /// Final usage chunk of the stream's accepted `counts`, when the caller
+    /// asked for one.
+    pub(crate) fn usage(&self, counts: &TokenCounts) -> Option<OpenAiChatStreamChunk> {
+        self.include_usage
+            .then(|| self.envelope(Vec::new(), Some(counts.chat())))
     }
 }

@@ -27,7 +27,9 @@ pub(crate) use stream::{
     ChatChunks, DONE_FRAME, chat_error_frame, chat_terminal, event_usage, has_content,
     responses_error_frame, responses_terminal,
 };
-pub(crate) use usage::{USAGE_SUBSETS, counts};
+pub(crate) use usage::{
+    CHAT_USAGE_MEMBERS, RESPONSES_USAGE_MEMBERS, chat_counts, embedding_counts, responses_counts,
+};
 
 /// Checks a native `body` of `operation` before it passes through. Only
 /// Embeddings bodies have bounds to check; the provider judges the rest.

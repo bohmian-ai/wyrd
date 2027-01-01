@@ -1559,6 +1559,14 @@ def recording_client(
     return openai_client(server, token).with_options(http_client=client), sent
 
 
+def reserved(body: dict[str, Any]) -> int:
+    """Tokens a Chat or Responses call of ``body`` reserves: a token for each byte of
+    its compact JSON, and the output it allows."""
+    text = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    output = body.get("max_completion_tokens") or body["max_output_tokens"]
+    return len(text.encode()) + output
+
+
 def assert_received_as_sent(
     upstream: Receiver, sent: list[dict[str, Any]], token: str, paths: list[str]
 ) -> None:
@@ -1981,15 +1989,18 @@ def test_contradictory_usage_is_unknown_and_keeps_its_reservation(
 ) -> None:
     server, upstream = backends
     limit_calls(server)
-    client = openai_client(server, server.access_token())
-    # More reasoning than output cannot be true.
-    chat_usage = {
-        "prompt_tokens": 11,
-        "completion_tokens": 20,
-        "total_tokens": 31,
-        "completion_tokens_details": {"reasoning_tokens": 30},
-    }
-    upstream.script("/v1/chat/completions", chat_answer({"content": "hi"}, usage=chat_usage))
+    client, sent = recording_client(server, server.access_token())
+    chat_usages: list[dict[str, Any]] = [
+        # More reasoning than output cannot be true.
+        {
+            "prompt_tokens": 11,
+            "completion_tokens": 20,
+            "total_tokens": 31,
+            "completion_tokens_details": {"reasoning_tokens": 30},
+        },
+        # Without its output this reads like an embeddings report.
+        {"prompt_tokens": 3, "completion_tokens": None, "total_tokens": 3},
+    ]
     responses_usage = {
         "input_tokens": 11,
         "output_tokens": 20,
@@ -1999,20 +2010,26 @@ def test_contradictory_usage_is_unknown_and_keeps_its_reservation(
     answer = responses_body(responses_message("hi"), usage=responses_usage)
     upstream.script("/v1/responses", json_answer(answer))
 
-    completion = client.chat.completions.create(
-        model=REVIEWED, messages=MESSAGES, max_completion_tokens=64
-    )
-    requests, held = consumed(server, "openai")
-    assert (requests, held >= 64) == (1, True)
-    client.responses.create(model=REVIEWED, input="hi", max_output_tokens=64)
-    requests, both = consumed(server, "openai")
-    assert (requests, both - held >= 64) == (2, True)
+    held = 0
+    for count, chat_usage in enumerate(chat_usages, start=1):
+        upstream.script("/v1/chat/completions", chat_answer({"content": "hi"}, usage=chat_usage))
+        completion = client.chat.completions.create(
+            model=REVIEWED, messages=MESSAGES, max_completion_tokens=64
+        )
+        # A native caller still reads what the supplier reported.
+        assert completion.choices[0].message.content == "hi"
+        assert completion.usage is not None
+        assert completion.usage.completion_tokens == chat_usage["completion_tokens"]
+        held += reserved(sent[-1])
+        assert consumed(server, "openai") == (count, held)
+    response = client.responses.create(model=REVIEWED, input="hi", max_output_tokens=64)
+    assert response.output_text == "hi"
+    assert consumed(server, "openai") == (3, held + reserved(sent[-1]))
 
-    # A native caller still reads what the supplier reported.
-    assert completion.usage is not None
-    assert completion.usage.completion_tokens == 20
-    rows = calls(server, "outcome = 'succeeded'", "usage")
-    assert rows == [{"usage": None}] * 2
+    rows = calls(server, "outcome = 'succeeded'", "usage, attempts")
+    assert [(row["usage"], [a["usage"] for a in row["attempts"]]) for row in rows] == [
+        (None, [None])
+    ] * 3
 
 
 def test_google_usage_is_counted_whole_or_keeps_its_reservation(
@@ -2021,27 +2038,30 @@ def test_google_usage_is_counted_whole_or_keeps_its_reservation(
     server, upstream = gateway_server
     deploy(server, "gemini", models=["gemini-3.5-flash"])
     limit_calls(server, "gemini")
-    client = openai_client(server, server.access_token())
+    client, sent = recording_client(server, server.access_token())
     parts = {"promptTokenCount": 3, "candidatesTokenCount": 1, "thoughtsTokenCount": 2}
 
-    def ask(**reported: int) -> CompletionUsage | None:
-        """The chat usage of one call Google reports ``parts`` and ``reported`` for."""
+    def ask(**reported: int | None) -> CompletionUsage | None:
+        """The chat usage of one answered call Google reports ``parts`` and ``reported`` for."""
         answer = {
             **google_answer([{"text": "hi"}], final=True),
             "usageMetadata": {**parts, **reported},
         }
         upstream.script(f"{GEMINI_35}:generateContent", json_answer(answer))
-        return client.chat.completions.create(
+        completion = client.chat.completions.create(
             model="gemini/gemini-3.5-flash", messages=MESSAGES, max_completion_tokens=64
-        ).usage
+        )
+        assert completion.choices[0].message.content == "hi"
+        return completion.usage
 
     whole = ask(toolUsePromptTokenCount=5, totalTokenCount=11)
     assert whole is not None
     assert (whole.prompt_tokens, whole.completion_tokens, whole.total_tokens) == (8, 3, 11)
     assert consumed(server, "gemini") == (1, 11)
 
-    # Each of these cannot be true, so none may release its reservation.
-    contradictory = [
+    # Each of these is malformed or cannot be true, so none may release its reservation.
+    contradictory: list[dict[str, int | None]] = [
+        {"totalTokenCount": None},
         {"totalTokenCount": 0},
         {"totalTokenCount": 11},
         {"toolUsePromptTokenCount": 5, "totalTokenCount": 6},
@@ -2050,14 +2070,15 @@ def test_google_usage_is_counted_whole_or_keeps_its_reservation(
     held = 11
     for count, reported in enumerate(contradictory, start=2):
         assert ask(**reported) is None, reported
-        requests, tokens = consumed(server, "gemini")
-        assert (requests, tokens - held >= 64) == (count, True), reported
-        held = tokens
+        held += reserved(sent[-1])
+        assert consumed(server, "gemini") == (count, held), reported
 
-    first, *rest = calls(server, "outcome = 'succeeded'", "usage")
+    first, *rest = calls(server, "outcome = 'succeeded'", "usage, attempts")
     assert usage([first]) == {
         ("input_tokens", "8"),
         ("output_tokens", "3"),
         ("reasoning_output_tokens", "2"),
     }
-    assert rest == [{"usage": None}] * len(contradictory)
+    assert [(row["usage"], [a["usage"] for a in row["attempts"]]) for row in rest] == [
+        (None, [None])
+    ] * len(contradictory)

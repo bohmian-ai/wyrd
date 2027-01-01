@@ -2,13 +2,13 @@
 //! chunks.
 
 use serde_json::Value;
-use skald_spec::wire::google_generate::{GoogleGenerateContentResponse, GooglePart};
+use skald_spec::wire::google_generate::GooglePart;
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoiceDelta, OpenAiChatStreamChunk, OpenAiToolCall, OpenAiToolCallDelta,
     OpenAiToolFunctionCallDelta,
 };
 
-use super::{choice_index, finish, tool_call};
+use super::{answer, choice_index, finish, tool_call};
 use crate::protocols::openai::ChatChunks;
 use crate::protocols::{Retained, Untranslated};
 
@@ -44,7 +44,7 @@ impl GoogleStream {
 
     /// Chat completion chunks of one stream `event`: one per candidate,
     /// carrying its text, its function calls and its finish reason. Thought
-    /// parts are omitted.
+    /// parts are omitted, and so is the event's usage, which the relay reads.
     ///
     /// The relay has already failed the stream for a finish reason that is not
     /// text, which would decode here as none when it is `null`.
@@ -62,8 +62,7 @@ impl GoogleStream {
         event: Value,
         kept: &mut Retained,
     ) -> Result<Vec<OpenAiChatStreamChunk>, Untranslated> {
-        let native: GoogleGenerateContentResponse =
-            serde_json::from_value(event).map_err(|_| Untranslated::Event)?;
+        let native = answer(event).map_err(|_| Untranslated::Event)?;
         let mut answered = Vec::with_capacity(native.candidates.len());
         let mut chunks = Vec::with_capacity(native.candidates.len());
         for (position, candidate) in native.candidates.into_iter().enumerate() {

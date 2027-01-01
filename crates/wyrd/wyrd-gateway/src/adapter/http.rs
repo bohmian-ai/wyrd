@@ -11,7 +11,6 @@ use skald_providers::{
     AnthropicClient, GoogleClient, HttpTransport, JevClient, MediaAnswer, OpenAiClient,
     OpenAiMediaRoute, ProviderByteStream, ProviderError, ProviderResult, RetryPolicy, VertexClient,
 };
-use skald_spec::ProviderRequest;
 use wyrd_spec::gateway::GatewayOperation;
 
 use super::stream::{Frames, MediaCapture, relay, relay_media};
@@ -143,13 +142,9 @@ impl Client {
         operation: GatewayOperation,
         prepared: Prepared<'_>,
     ) -> ProviderResult<ProviderByteStream> {
-        let body = match &prepared {
-            Prepared::Native(body) => body.to_json(),
-            Prepared::Anthropic(request) => serde_json::to_vec(request),
-            Prepared::Google(request) => serde_json::to_vec(request),
-            Prepared::Jev(request) => serde_json::to_vec(request),
-        }
-        .map_err(|error| ProviderError::decode("gateway", error))?;
+        let body = prepared
+            .to_json()
+            .map_err(|error| ProviderError::decode("gateway", error))?;
         match (self, prepared) {
             (Self::OpenAi(client), Prepared::Native(_)) => {
                 client.stream_raw(route(operation)?, body).await
@@ -243,9 +238,9 @@ impl Client {
     /// Sends `prepared` for `operation` in the `wire` protocol the provider
     /// binding selected.
     ///
-    /// Native bodies go to the client's raw route and come back as
-    /// [`Answer::Native`] text, unchanged and not yet validated; translated
-    /// requests go through the typed route and come back typed.
+    /// Every body goes to the client's raw route and its answer comes back as
+    /// text, not yet validated: [`Answer::Native`] for a native body and
+    /// [`Answer::Typed`] for a request the adapter built.
     ///
     /// # Errors
     ///
@@ -269,49 +264,34 @@ impl Client {
         operation: GatewayOperation,
         prepared: Prepared<'_>,
     ) -> ProviderResult<Answer> {
-        let raw = |body: &NativeBody<'_>| {
-            body.to_json()
-                .map_err(|error| ProviderError::decode("gateway", error))
-        };
-        let response = match (self, prepared) {
-            (Self::OpenAi(client), Prepared::Native(body)) => {
-                Answer::Native(client.send_raw_text(route(operation)?, raw(&body)?).await?)
+        let body = prepared
+            .to_json()
+            .map_err(|error| ProviderError::decode("gateway", error))?;
+        let native = matches!(prepared, Prepared::Native(_));
+        let text = match (self, prepared) {
+            (Self::OpenAi(client), Prepared::Native(_)) => {
+                client.send_raw_text(route(operation)?, body).await?
             }
-            (Self::Anthropic(client), Prepared::Native(body)) => {
-                Answer::Native(client.send_raw_text(raw(&body)?).await?)
+            (Self::Anthropic(client), Prepared::Native(_) | Prepared::Anthropic(_)) => {
+                client.send_raw_text(body).await?
             }
-            (Self::Google(client), Prepared::Native(body)) if wire == Wire::GoogleDecisions => {
-                Answer::Native(client.send_decisions_text(raw(&body)?).await?)
+            (Self::Google(client), Prepared::Native(_)) if wire == Wire::GoogleDecisions => {
+                client.send_decisions_text(body).await?
             }
-            (Self::Google(client), Prepared::Native(body)) => {
-                Answer::Native(client.send_raw_text(raw(&body)?).await?)
+            (Self::Google(client), Prepared::Native(_) | Prepared::Google(_)) => {
+                client.send_raw_text(body).await?
             }
-            (Self::Vertex(client), Prepared::Native(body)) => {
-                Answer::Native(client.send_raw_text(raw(&body)?).await?)
+            (Self::Vertex(client), Prepared::Native(_) | Prepared::Google(_)) => {
+                client.send_raw_text(body).await?
             }
-            (Self::Anthropic(client), Prepared::Anthropic(request)) => Answer::Typed(Box::new(
-                client
-                    .send_native(&ProviderRequest::AnthropicMessage(*request))
-                    .await?,
-            )),
-            (Self::Google(client), Prepared::Google(request)) => Answer::Typed(Box::new(
-                client
-                    .send_native(&ProviderRequest::GeminiGenerateContent(*request))
-                    .await?,
-            )),
-            (Self::Vertex(client), Prepared::Google(request)) => Answer::Typed(Box::new(
-                client
-                    .send_native(&ProviderRequest::GeminiGenerateContent(*request))
-                    .await?,
-            )),
-            (Self::Jev(client), Prepared::Jev(request)) => Answer::Typed(Box::new(
-                client
-                    .send_native(&ProviderRequest::JevSystemOne(*request))
-                    .await?,
-            )),
+            (Self::Jev(client), Prepared::Jev(_)) => client.send_raw_text(body).await?,
             (_, _) => return Err(mismatch()),
         };
-        Ok(response)
+        Ok(if native {
+            Answer::Native(text)
+        } else {
+            Answer::Typed(text)
+        })
     }
 }
 

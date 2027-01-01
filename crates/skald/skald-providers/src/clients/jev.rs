@@ -6,6 +6,8 @@
 //! [`skald_spec::JevResponse`], exactly as the other provider clients carry
 //! their native wire structs.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use async_trait::async_trait;
 use skald_spec::{ProviderRequest, ProviderResponse};
 
@@ -75,6 +77,29 @@ impl JevClient {
             "{}/v1/systemone",
             self.auth.base_url().trim_end_matches('/')
         )
+    }
+
+    /// Posts a caller-built `systemone` `body` and returns the successful
+    /// answer as text without validating it as JSON, for a caller that decodes
+    /// it in its own single pass. The body is not validated here. Retries
+    /// follow the client's policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Status`] for a non-success answer,
+    /// [`ProviderError::Decode`] when the credential is not a valid header, and
+    /// [`ProviderError::Connect`], [`ProviderError::Timeout`], or
+    /// [`ProviderError::Upstream`] when the exchange fails.
+    pub async fn send_raw_text(&self, body: Vec<u8>) -> ProviderResult<String> {
+        crate::raw::send_raw_text(
+            &self.transport,
+            PROVIDER,
+            &self.systemone_url(),
+            self.auth.headers()?,
+            body,
+            &self.retry,
+        )
+        .await
     }
 
     /// Sends a typed Jev request and decodes the typed answer.

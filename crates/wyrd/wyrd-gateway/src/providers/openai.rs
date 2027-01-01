@@ -34,10 +34,9 @@ impl OpenAi {
     pub(super) const fn protocol(operation: GatewayOperation) -> Wire {
         match operation {
             GatewayOperation::Responses => Wire::OpenAiResponses,
+            GatewayOperation::Embeddings => Wire::OpenAiEmbeddings,
+            GatewayOperation::Images | GatewayOperation::Audio => Wire::OpenAiMedia,
             GatewayOperation::ChatCompletions
-            | GatewayOperation::Embeddings
-            | GatewayOperation::Images
-            | GatewayOperation::Audio
             | GatewayOperation::Batches
             | GatewayOperation::SystemOne
             | GatewayOperation::Decisions => Wire::OpenAi,

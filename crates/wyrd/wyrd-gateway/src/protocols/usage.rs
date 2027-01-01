@@ -1,8 +1,10 @@
 //! Token usage reading shared by every protocol.
 //!
-//! Each protocol names where its usage object sits, how it decodes to
-//! [`TokenCounts`] and which subsets it reports, through its [`Wire`]. This
-//! module finds that object in an answer and normalizes the counts once.
+//! Each protocol names where its usage object sits and decodes it with its own
+//! schema, through its [`Wire`]. What it decodes becomes one [`TokenCounts`],
+//! which holds only counts that can all be true. Accounting and the usage a
+//! translated caller reads are both built from that one value, so they cannot
+//! disagree.
 
 use std::borrow::Cow;
 
@@ -11,25 +13,25 @@ use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
 };
 use serde_json::Value;
+use skald_spec::wire::openai_chat::{
+    OpenAiCompletionTokensDetails, OpenAiPromptTokensDetails, OpenAiUsage,
+};
 use wyrd_spec::gateway::GatewayUsageAmount;
 
 use super::Wire;
 use crate::engine::AttemptUsage;
 use crate::pricing::subset_parent;
 
-/// Reads token usage of `wire` from a provider answer.
-///
-/// The usage object decodes through the matching typed Skald usage — chat,
-/// Responses, then embeddings usage for `OpenAI` — and only that projection
-/// is kept, as canonical JSON, so unknown or oversized members never reach
-/// accounting. Normalized input and output tokens feed pricing. A missing
-/// object, one no typed usage decodes, or counts whose sum overflows leave
-/// usage unknown.
-pub(crate) fn usage(wire: Wire, body: &Value) -> AttemptUsage {
-    wire.usage_names()
-        .iter()
-        .find_map(|name| body.get(name))
-        .map_or_else(AttemptUsage::default, |object| counted(wire, object))
+/// The token counts a provider answer `body` in `wire` format reports, or
+/// `None` when it has no usage object or [`Wire::counts`] accepts none.
+pub(crate) fn reported(wire: Wire, body: &Value) -> Option<TokenCounts> {
+    let object = wire.usage_names().iter().find_map(|name| body.get(name))?;
+    wire.counts(object)
+}
+
+/// Accounting usage of accepted `counts`; usage is unknown without any.
+pub(crate) fn accounted(counts: Option<TokenCounts>) -> AttemptUsage {
+    counts.map_or_else(AttemptUsage::default, |counts| counts.accounting)
 }
 
 /// Reads the usage member of a `wire` answer `body` without decoding the
@@ -37,7 +39,7 @@ pub(crate) fn usage(wire: Wire, body: &Value) -> AttemptUsage {
 ///
 /// `body` is read as `serde_json::from_str::<Value>` reads it, with the same
 /// syntax, number, and nesting checks, top-level arrays and scalars included,
-/// and the last of duplicate members kept, so the member is the one [`usage`]
+/// and the last of duplicate members kept, so the member is the one [`reported`]
 /// finds in the whole decode. Only that member is decoded; every other value
 /// is checked and dropped, so a metadata-only answer never owns its content.
 ///
@@ -155,81 +157,146 @@ impl<'de> Visitor<'de> for UsageMember {
 #[serde(transparent)]
 struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 
-/// Reads token usage of `wire` from its usage `object`: input and output
-/// totals plus each nonzero subset of [`Wire::usage_subsets`].
-///
-/// Usage is unknown when the object does not decode or contradicts itself, as
-/// when a subset exceeds the total it is part of, or when its input and output
-/// together overflow. A translated chat completion reports no usage then
-/// either, so a caller and accounting always agree on whether usage is known.
-/// Pricing and token limits rely on every subset fitting its total.
-pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
-    let Some(TokenCounts {
-        input,
-        output,
-        json,
-    }) = wire.counts(object)
-    else {
-        return AttemptUsage::default();
-    };
-    if input.checked_add(output.unwrap_or(0)).is_none() {
-        return AttemptUsage::default();
-    }
-    let subsets = wire.usage_subsets().iter().map(|(dimension, pointers)| {
-        let quantity = pointers
-            .iter()
-            .find_map(|pointer| object.pointer(pointer)?.as_u64())
-            .filter(|quantity| *quantity > 0);
-        (*dimension, quantity)
-    });
-    let exceeds = |(dimension, quantity): (&str, Option<u64>)| {
-        let total = match subset_parent(dimension) {
-            Some("output_tokens") => output.unwrap_or(0),
-            _ => input,
-        };
-        quantity.is_some_and(|quantity| quantity > total)
-    };
-    if subsets.clone().any(exceeds) {
-        return AttemptUsage::default();
-    }
-    let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
+/// Parts of the input and output totals a provider counts separately. `None`
+/// when its protocol does not count that part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TokenSubsets {
+    /// Input tokens read from a prompt cache.
+    pub(crate) cache_read: Option<u64>,
+    /// Input tokens written to a prompt cache.
+    pub(crate) cache_write: Option<u64>,
+    /// Audio input tokens.
+    pub(crate) audio_input: Option<u64>,
+    /// Reasoning output tokens.
+    pub(crate) reasoning: Option<u64>,
+    /// Audio output tokens.
+    pub(crate) audio_output: Option<u64>,
+}
+
+impl TokenSubsets {
+    /// Each nonzero part under its dimension in
+    /// [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`].
+    fn amounts(self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            ("cache_read_input_tokens", self.cache_read),
+            ("cache_write_input_tokens", self.cache_write),
+            ("audio_input_tokens", self.audio_input),
+            ("reasoning_output_tokens", self.reasoning),
+            ("audio_output_tokens", self.audio_output),
+        ]
         .into_iter()
-        .chain(subsets)
-        .filter_map(|(dimension, quantity)| Some((dimension, quantity?)))
-        .map(|(dimension, quantity)| {
-            Some(GatewayUsageAmount {
-                dimension: dimension.to_owned(),
-                unit: "tokens".to_owned(),
-                quantity: wyrd_spec::accounting::Decimal::new(&quantity.to_string()).ok()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(normalized) = normalized else {
-        return AttemptUsage::default();
-    };
-    AttemptUsage {
-        provider_usage_json: Some(json),
-        normalized: Some(normalized),
+        .filter_map(|(dimension, quantity)| Some((dimension, quantity.filter(|part| *part > 0)?)))
     }
 }
 
-/// Token totals a protocol's typed usage decodes to.
+/// Token counts one usage object reported, accepted only when they can all be
+/// true.
+///
+/// [`Self::new`] is the only constructor, so every part fits its total and no
+/// sum overflows. Pricing and token limits rely on that.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TokenCounts {
     /// Every input token, cached ones included.
-    pub(crate) input: u64,
-    /// Every output token, or `None` for an operation without output tokens.
-    pub(crate) output: Option<u64>,
-    /// The typed projection as canonical JSON.
-    pub(crate) json: String,
+    input: u64,
+    /// Every output token; zero for an operation without output tokens.
+    output: u64,
+    /// Input and output together.
+    total: u64,
+    /// Parts of the input and output counted separately.
+    subsets: TokenSubsets,
+    /// The same counts as accounting records them.
+    accounting: AttemptUsage,
 }
 
-/// Usage subset dimensions, each with the JSON pointers into a usage object
-/// that carry it, first match wins.
-pub(crate) type UsageSubsets = &'static [(&'static str, &'static [&'static str])];
+impl TokenCounts {
+    /// Accepts `input`, `output` and their `subsets`, kept for accounting with
+    /// `json`, the typed usage they were decoded from as canonical JSON.
+    ///
+    /// `output` is `None` for an operation without output tokens. Returns
+    /// `None` when input and output overflow together or differ from the
+    /// `total` the provider reported, if it reported one, or when a subset
+    /// exceeds the total it is part of.
+    pub(crate) fn new(
+        input: u64,
+        output: Option<u64>,
+        total: Option<u64>,
+        subsets: TokenSubsets,
+        json: String,
+    ) -> Option<Self> {
+        let produced = output.unwrap_or(0);
+        let sum = input.checked_add(produced)?;
+        let fits = |(dimension, quantity): (&str, u64)| {
+            let parent = match subset_parent(dimension) {
+                Some("output_tokens") => produced,
+                _ => input,
+            };
+            quantity <= parent
+        };
+        if total.is_some_and(|total| total != sum) || !subsets.amounts().all(fits) {
+            return None;
+        }
+        let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
+            .into_iter()
+            .filter_map(|(dimension, quantity)| Some((dimension, quantity?)))
+            .chain(subsets.amounts())
+            .map(|(dimension, quantity)| {
+                Some(GatewayUsageAmount {
+                    dimension: dimension.to_owned(),
+                    unit: "tokens".to_owned(),
+                    quantity: wyrd_spec::accounting::Decimal::new(&quantity.to_string()).ok()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            input,
+            output: produced,
+            total: sum,
+            subsets,
+            accounting: AttemptUsage {
+                provider_usage_json: Some(json),
+                normalized: Some(normalized),
+            },
+        })
+    }
+
+    /// The same counts as a translated chat completion reports them. Details
+    /// appear only for the parts the provider's protocol counts.
+    pub(crate) fn chat(&self) -> OpenAiUsage {
+        let TokenSubsets {
+            cache_read,
+            audio_input,
+            reasoning,
+            audio_output,
+            ..
+        } = self.subsets;
+        OpenAiUsage {
+            prompt_tokens: self.input,
+            completion_tokens: self.output,
+            total_tokens: self.total,
+            prompt_tokens_details: cache_read
+                .or(audio_input)
+                .map(|_| OpenAiPromptTokensDetails {
+                    audio_tokens: audio_input.unwrap_or(0),
+                    cached_tokens: cache_read.unwrap_or(0),
+                }),
+            completion_tokens_details: reasoning.or(audio_output).map(|_| {
+                OpenAiCompletionTokensDetails {
+                    reasoning_tokens: reasoning.unwrap_or(0),
+                    audio_tokens: audio_output.unwrap_or(0),
+                    ..OpenAiCompletionTokensDetails::default()
+                }
+            }),
+        }
+    }
+}
 
 /// Decodes `object` as the typed usage `T` and serializes that projection as
-/// canonical JSON, or `None` when either step fails.
+/// canonical JSON, or `None` when either step fails or `object` is not a JSON
+/// object: a `T` would otherwise also decode from an array, by position.
 pub(crate) fn typed<T: DeserializeOwned + Serialize>(object: &Value) -> Option<(T, String)> {
+    if !object.is_object() {
+        return None;
+    }
     let usage = T::deserialize(object).ok()?;
     let json = serde_jcs::to_string(&usage).ok()?;
     Some((usage, json))
@@ -241,6 +308,11 @@ mod tests {
     use serde_json::json;
 
     use crate::adapter::tests::{tokens, tokens_with};
+
+    /// Accounting usage of an answer `body`, as the adapter reads it.
+    fn usage(wire: Wire, body: &Value) -> AttemptUsage {
+        accounted(reported(wire, body))
+    }
 
     /// Each wire's cached, cache-write, audio, and reasoning counts become
     /// subset dimensions of the input and output totals they are part of; zero
@@ -264,7 +336,7 @@ mod tests {
                 ),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"usage": {"input_tokens": 8, "output_tokens": 5, "total_tokens": 13,
                     "input_tokens_details": {"cached_tokens": 2},
                     "output_tokens_details": {"reasoning_tokens": 4}}}),
@@ -329,7 +401,7 @@ mod tests {
         assert!(!kept.contains("padding") && kept.len() < 256, "{kept}");
 
         let responses = usage(
-            Wire::OpenAi,
+            Wire::OpenAiResponses,
             &json!({"usage": {"input_tokens": 2, "output_tokens": 4, "total_tokens": 6}}),
         );
         assert_eq!(responses.normalized, Some(tokens(2, 4)));
@@ -367,90 +439,196 @@ mod tests {
         }
     }
 
-    /// Counts that cannot all be true leave usage unknown, while a subset equal
-    /// to its total stays known.
+    /// Counts that cannot all be true, are malformed, or belong to another
+    /// operation's schema leave usage unknown, while a subset equal to its total
+    /// and each operation's own valid form stay known.
     #[test]
     fn contradictory_usage_is_unknown() {
-        let chat = |total: u64, cached: u64, audio: u64, reasoning: u64, spoken: u64| {
-            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": total,
-                "prompt_tokens_details": {"cached_tokens": cached, "audio_tokens": audio},
-                "completion_tokens_details": {"reasoning_tokens": reasoning, "audio_tokens": spoken}}})
+        let chat = |total: u64, prompt: Value, completion: Value| {
+            json!({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": total,
+                "prompt_tokens_details": prompt, "completion_tokens_details": completion})
         };
-        let responses = |cached: u64, reasoning: u64| {
-            json!({"usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
-                "input_tokens_details": {"cached_tokens": cached},
-                "output_tokens_details": {"reasoning_tokens": reasoning}}})
+        let prompt = |details: Value| chat(30, details, Value::Null);
+        let completion = |details: Value| chat(30, Value::Null, details);
+        let responses = |input: Value, output: Value| {
+            json!({"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+                "input_tokens_details": input, "output_tokens_details": output})
         };
-        for (wire, body, known) in [
-            (Wire::OpenAi, chat(30, 10, 10, 20, 20), true),
-            (Wire::OpenAi, chat(30, 11, 0, 0, 0), false),
-            (Wire::OpenAi, chat(30, 0, 11, 0, 0), false),
-            (Wire::OpenAi, chat(30, 0, 0, 21, 0), false),
-            (Wire::OpenAi, chat(30, 0, 0, 0, 21), false),
-            (Wire::OpenAi, chat(29, 0, 0, 0, 0), false),
-            (Wire::OpenAi, chat(31, 0, 0, 0, 0), false),
-            (Wire::OpenAiResponses, responses(10, 20), true),
-            (Wire::OpenAiResponses, responses(11, 0), false),
-            (Wire::OpenAiResponses, responses(0, 21), false),
+        let cached = |tokens: u64| json!({"cached_tokens": tokens});
+        let reasoned = |tokens: u64| json!({"reasoning_tokens": tokens});
+        let embedding = json!({"prompt_tokens": 3, "total_tokens": 3});
+        let full = chat(
+            30,
+            json!({"cached_tokens": 10, "audio_tokens": 10}),
+            json!({"reasoning_tokens": 20, "audio_tokens": 20,
+                "accepted_prediction_tokens": 20, "rejected_prediction_tokens": 20}),
+        );
+        let plain = chat(30, Value::Null, Value::Null);
+        for (wire, known, unknown) in [
+            (
+                Wire::OpenAi,
+                vec![full, plain.clone()],
+                vec![
+                    chat(29, Value::Null, Value::Null),
+                    chat(31, Value::Null, Value::Null),
+                    prompt(cached(11)),
+                    prompt(json!({"audio_tokens": 11})),
+                    prompt(json!({"cached_tokens": null})),
+                    prompt(json!([0, 4])),
+                    completion(reasoned(21)),
+                    completion(json!({"audio_tokens": 21})),
+                    completion(json!({"accepted_prediction_tokens": 21})),
+                    completion(json!({"rejected_prediction_tokens": 21})),
+                    completion(json!({"reasoning_tokens": "3"})),
+                    completion(json!([0, 0, 3, 0])),
+                    // Without a completion count this is an Embeddings report.
+                    embedding.clone(),
+                    json!({"prompt_tokens": 3, "completion_tokens": null, "total_tokens": 3}),
+                    json!({"prompt_tokens": 3, "completion_tokens": "0", "total_tokens": 3}),
+                    json!([3, 1, 4]),
+                    responses(Value::Null, Value::Null),
+                ],
+            ),
+            (
+                Wire::OpenAiEmbeddings,
+                vec![embedding],
+                vec![
+                    json!([3, 3]),
+                    json!({"prompt_tokens": 3, "total_tokens": 4}),
+                ],
+            ),
+            (
+                Wire::OpenAiResponses,
+                vec![responses(cached(10), reasoned(20))],
+                vec![
+                    responses(cached(11), Value::Null),
+                    responses(Value::Null, reasoned(21)),
+                    responses(json!([4]), Value::Null),
+                    plain,
+                    json!([3, 1, 4]),
+                ],
+            ),
         ] {
-            let counted = usage(wire, &body);
-            assert_eq!(counted.normalized.is_some(), known, "{body}");
-            assert_eq!(counted.provider_usage_json.is_some(), known, "{body}");
+            for usage in known {
+                let accounting = accounted(wire.counts(&usage));
+                assert!(accounting.normalized.is_some(), "{wire:?} {usage}");
+                assert!(accounting.provider_usage_json.is_some(), "{wire:?} {usage}");
+            }
+            for usage in unknown {
+                assert_eq!(wire.counts(&usage), None, "{wire:?} {usage}");
+            }
         }
     }
 
-    /// Google usage is known when its total is absent or the sum of its four
-    /// parts, with tool-use prompts counted as input, and unknown otherwise.
-    /// The caller of a translated chat completion reads the same counts.
+    /// Details of another operation's schema are unknown members: they neither
+    /// supply nor override a count.
+    #[test]
+    fn foreign_details_never_supply_a_count() {
+        let chat = json!({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 4},
+            "output_tokens_details": {"reasoning_tokens": 25}});
+        let responses = json!({"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 25}});
+        for (wire, usage) in [(Wire::OpenAi, chat), (Wire::OpenAiResponses, responses)] {
+            let accounting = accounted(wire.counts(&usage));
+            assert_eq!(accounting.normalized, Some(tokens(10, 20)), "{usage}");
+        }
+    }
+
+    /// Google usage is known when it counts something and its total is absent or
+    /// the sum of its four parts, with tool-use prompts counted as input. A
+    /// malformed, empty, positional or contradictory report is unknown. The
+    /// caller of a translated chat completion reads the same counts.
     #[test]
     fn google_totals_must_account_for_every_part() {
-        let base = json!({"promptTokenCount": 3, "cachedContentTokenCount": 3,
-            "candidatesTokenCount": 1, "thoughtsTokenCount": 2});
-        for (reported, input) in [
-            (json!({}), Some(3)),
-            (json!({"totalTokenCount": 6}), Some(3)),
-            (json!({"toolUsePromptTokenCount": 5}), Some(8)),
-            (
-                json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 11}),
-                Some(8),
-            ),
-            (
-                json!({"tool_use_prompt_token_count": 5, "total_token_count": 11}),
-                Some(8),
-            ),
-            (json!({"totalTokenCount": 0}), None),
-            (json!({"totalTokenCount": 5}), None),
-            (json!({"totalTokenCount": 11}), None),
-            (
-                json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 6}),
-                None,
-            ),
-            (
-                json!({"toolUsePromptTokenCount": 5, "cachedContentTokenCount": 4}),
-                None,
-            ),
-            (json!({"toolUsePromptTokenCount": u64::MAX}), None),
-        ] {
-            let mut object = base.clone();
+        let parts = |reported: Value| {
+            let mut object = json!({"promptTokenCount": 3, "cachedContentTokenCount": 3,
+                "candidatesTokenCount": 1, "thoughtsTokenCount": 2});
             object
                 .as_object_mut()
                 .expect("object")
                 .extend(reported.as_object().expect("object").clone());
-            let expected = input.map(|input| {
-                let subsets = [
-                    ("cache_read_input_tokens", 3),
-                    ("reasoning_output_tokens", 2),
-                ];
-                tokens_with(input, 3, &subsets)
-            });
-            let recorded = counted(Wire::Google, &object).normalized;
-            assert_eq!(recorded, expected, "{object}");
-            let read = Wire::Google.chat_usage(&object).map(|usage| {
+            object
+        };
+        let mut cases = vec![
+            (parts(json!({})), Some((3, 3))),
+            (parts(json!({"totalTokenCount": 6})), Some((3, 3))),
+            (parts(json!({"toolUsePromptTokenCount": 5})), Some((8, 3))),
+            (
+                parts(json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 11})),
+                Some((8, 3)),
+            ),
+            (
+                parts(json!({"tool_use_prompt_token_count": 5, "total_token_count": 11})),
+                Some((8, 3)),
+            ),
+            (parts(json!({"trafficType": "ON_DEMAND"})), Some((3, 3))),
+            (parts(json!({"totalTokenCount": 0})), None),
+            (parts(json!({"totalTokenCount": 5})), None),
+            (parts(json!({"totalTokenCount": 11})), None),
+            (
+                parts(json!({"toolUsePromptTokenCount": 5, "totalTokenCount": 6})),
+                None,
+            ),
+            (
+                parts(json!({"toolUsePromptTokenCount": 5, "cachedContentTokenCount": 4})),
+                None,
+            ),
+            (parts(json!({"toolUsePromptTokenCount": u64::MAX})), None),
+            // A part Google leaves out is zero beside one it counted.
+            (json!({"promptTokenCount": 8}), Some((8, 0))),
+            (
+                json!({"thoughtsTokenCount": 2, "totalTokenCount": 2}),
+                Some((0, 2)),
+            ),
+            (
+                json!({"promptTokenCount": 0, "totalTokenCount": 0}),
+                Some((0, 0)),
+            ),
+            (json!({"totalTokenCount": 0}), Some((0, 0))),
+            (json!({"totalTokenCount": 4}), None),
+            (json!({"cachedContentTokenCount": 0}), None),
+            (json!({"trafficType": "ON_DEMAND"}), None),
+            (json!({}), None),
+            (json!([]), None),
+            (json!([3, 1]), None),
+            (Value::Null, None),
+        ];
+        for member in [
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "toolUsePromptTokenCount",
+            "thoughtsTokenCount",
+            "cachedContentTokenCount",
+            "totalTokenCount",
+        ] {
+            cases.push((parts(json!({member: null})), None));
+        }
+        for (object, expected) in cases {
+            let body = json!({"usageMetadata": object});
+            let counts = reported(Wire::Google, &body);
+            let read = counts.as_ref().map(|counts| {
+                let usage = counts.chat();
                 let sum = usage.prompt_tokens + usage.completion_tokens;
                 assert_eq!(usage.total_tokens, sum, "{object}");
                 (usage.prompt_tokens, usage.completion_tokens)
             });
-            assert_eq!(read, input.map(|input| (input, 3)), "{object}");
+            assert_eq!(read, expected, "{object}");
+            let recorded = accounted(counts).normalized.map(|amounts| {
+                let of = |dimension: &str| {
+                    amounts
+                        .iter()
+                        .find(|amount| amount.dimension == dimension)
+                        .and_then(|amount| amount.quantity.as_str().parse::<u64>().ok())
+                };
+                (
+                    of("input_tokens").expect("input"),
+                    of("output_tokens").expect("output"),
+                )
+            });
+            assert_eq!(recorded, expected, "{object}");
         }
     }
 }

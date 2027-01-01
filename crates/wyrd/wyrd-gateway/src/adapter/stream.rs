@@ -41,7 +41,7 @@ use crate::engine::{
     AttemptUsage, EventStream, Frame, ProviderAttempt, ResponseCapture, StreamEnd,
 };
 use crate::protocols::openai::DONE_FRAME;
-use crate::protocols::usage::counted;
+use crate::protocols::usage::accounted;
 use crate::protocols::{ChatStream, Retained, Untranslated, Wire};
 use wyrd_runtime::resources::{ByteCharge, Inherited};
 
@@ -53,11 +53,6 @@ pub(crate) const FRAME_BUFFER: usize = 16;
 /// several frames, so the frames a slow caller leaves queued hold at most
 /// [`FRAME_BUFFER`] times this many bytes.
 pub(crate) const FRAME_BYTES: usize = 64 * 1024;
-
-/// Most usage members one stream remembers; typed usage reads only a few,
-/// so further new members a provider sends are ignored while those kept
-/// still update.
-const USAGE_MEMBERS: usize = 32;
 
 /// Longest wait to hand a terminal error frame to a caller that is not
 /// reading; past it the stream stays unterminated and the caller aborts.
@@ -814,8 +809,9 @@ impl Relay {
     ///
     /// A translated stream first delivers the chunks its translation still
     /// owes, each built only once the one before it was accepted, then its
-    /// optional usage chunk and `[DONE]`. The stream's usage is parsed from
-    /// `merged`, the usage objects its events carried.
+    /// usage chunk and `[DONE]`. The stream's usage is judged once, from
+    /// `merged`, the counts its events carried: a caller who asked for usage
+    /// gets the chunk only when accounting has usage too.
     ///
     /// Returns [`Ended::Terminated`] with the terminator's `outcome` and that
     /// usage, or the [`Ended`] state of a tail frame that could not be encoded
@@ -825,8 +821,7 @@ impl Relay {
     ///
     /// Panics when polled outside a Tokio runtime with time enabled.
     async fn settle(&mut self, merged: Map<String, Value>, outcome: GatewayCallOutcome) -> Ended {
-        let reported = !merged.is_empty();
-        let merged = Value::Object(merged);
+        let counts = self.wire.counts(&Value::Object(merged));
         while let Frames::Chat(chat) = &mut self.frames
             && let Some(chunk) = chat.tail()
         {
@@ -835,7 +830,7 @@ impl Relay {
             }
         }
         if let Frames::Chat(chat) = &self.frames {
-            if let Some(chunk) = chat.usage(&merged)
+            if let Some(chunk) = counts.as_ref().and_then(|counts| chat.usage(counts))
                 && let Err(ended) = self.deliver_chunk(&chunk).await
             {
                 return ended;
@@ -846,27 +841,34 @@ impl Relay {
         }
         Ended::Terminated {
             outcome,
-            usage: if reported {
-                counted(self.wire, &merged)
-            } else {
-                AttemptUsage::default()
-            },
+            usage: accounted(counts),
         }
     }
 }
 
-/// Overlays the usage object a `wire` `event` carries, if any, onto `merged`,
-/// leaving out counts the protocol calls provisional.
-/// At most [`USAGE_MEMBERS`] members are remembered.
+/// Overlays the counts of the usage a `wire` `event` reports, if any, onto
+/// `merged`, leaving out counts the protocol calls provisional.
+///
+/// Only [`Wire::usage_members`] are kept, so a provider's other members neither
+/// grow `merged` nor displace a count. A count that is malformed is kept as
+/// sent and fails the final judgment. A report with no count at all replaces
+/// everything before it: the stream's usage is then unknown, unless a later
+/// event reports it again.
 fn merge_usage(wire: Wire, event: &Value, merged: &mut Map<String, Value>) {
-    if let Some(Value::Object(object)) = wire.event_usage(event) {
-        for (member, value) in object {
-            if (merged.len() < USAGE_MEMBERS || merged.contains_key(member))
-                && !wire.provisional_usage(event, member)
-            {
+    let Some(usage) = wire.event_usage(event) else {
+        return;
+    };
+    let mut counted = false;
+    for (member, value) in usage.as_object().into_iter().flatten() {
+        if wire.usage_members().contains(&member.as_str()) {
+            counted = true;
+            if !wire.provisional_usage(event, member) {
                 merged.insert(member.clone(), value.clone());
             }
         }
+    }
+    if !counted {
+        merged.clear();
     }
 }
 
@@ -880,32 +882,102 @@ fn frame(chunk: &OpenAiChatStreamChunk) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     use wyrd_runtime::resources::ByteLedger;
 
-    use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, merge_usage};
+    use super::{MediaCapture, StreamCapture, Wire, merge_usage};
 
-    /// A provider sending a new usage member in every event cannot grow what
-    /// the relay remembers past [`USAGE_MEMBERS`], and a remembered member
-    /// still takes its latest value.
+    /// A provider's other usage members are never kept, so however many it
+    /// sends, they cannot displace a count.
     #[test]
-    fn merged_usage_keeps_a_bounded_set_of_members() {
+    fn merged_usage_keeps_only_counts() {
         let mut merged = Map::new();
         for member in 0..1_000 {
             merge_usage(
                 Wire::OpenAi,
-                &json!({"usage": {format!("member_{member}"): member}}),
+                &json!({"usage": {format!("member_{member}"): member, "prompt_tokens": member}}),
                 &mut merged,
             );
         }
         merge_usage(
             Wire::OpenAi,
-            &json!({"usage": {"member_0": "latest"}}),
+            &json!({"usage": {"completion_tokens": 1, "total_tokens": 1_000}}),
             &mut merged,
         );
-        assert_eq!(merged.len(), USAGE_MEMBERS);
-        assert_eq!(merged["member_0"], "latest", "a kept member still updates");
+        assert_eq!(
+            Value::Object(merged),
+            json!({"prompt_tokens": 999, "completion_tokens": 1, "total_tokens": 1_000})
+        );
+    }
+
+    /// The last usage a stream reports decides: one that is malformed or counts
+    /// nothing leaves no earlier count behind, a later valid one is read again,
+    /// and the `null` `OpenAI` sends before it has usage reports nothing.
+    #[test]
+    fn malformed_usage_replaces_earlier_counts() {
+        let google = |usage: Value| json!({"usageMetadata": usage});
+        let chat = |usage: Value| json!({"usage": usage});
+        let counted = json!({"promptTokenCount": 3, "candidatesTokenCount": 1});
+        let completed = json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4});
+        for (wire, sent, known) in [
+            (Wire::Google, vec![google(counted.clone())], true),
+            (
+                Wire::Google,
+                vec![
+                    google(counted.clone()),
+                    google(json!({"totalTokenCount": null})),
+                ],
+                false,
+            ),
+            (
+                Wire::Google,
+                vec![google(counted.clone()), google(json!("4"))],
+                false,
+            ),
+            (
+                Wire::Google,
+                vec![google(counted.clone()), google(json!([3, 1]))],
+                false,
+            ),
+            (
+                Wire::Google,
+                vec![google(counted.clone()), google(json!({}))],
+                false,
+            ),
+            (
+                Wire::Google,
+                vec![google(counted.clone()), google(Value::Null)],
+                false,
+            ),
+            (
+                Wire::Google,
+                vec![google(json!({"trafficType": "ON_DEMAND"})), google(counted)],
+                true,
+            ),
+            (
+                Wire::OpenAi,
+                vec![chat(completed.clone()), chat(Value::Null)],
+                true,
+            ),
+            (
+                Wire::OpenAi,
+                vec![chat(completed.clone()), chat(json!([3, 1, 4]))],
+                false,
+            ),
+            (
+                Wire::OpenAi,
+                vec![chat(completed), chat(json!({"completion_tokens": "1"}))],
+                false,
+            ),
+        ] {
+            let mut merged = Map::new();
+            for event in &sent {
+                merge_usage(wire, event, &mut merged);
+            }
+            let counts = wire.counts(&Value::Object(merged));
+            assert_eq!(counts.is_some(), known, "{sent:?}");
+        }
     }
 
     /// A stream capture is charged for what it keeps; an event process

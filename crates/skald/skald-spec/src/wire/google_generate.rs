@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::wire::common::{SharedSchema, TokenUsage};
@@ -460,10 +460,12 @@ pub struct GoogleUsageMetadata {
     pub tool_use_prompt_token_count: u64,
     /// Total tokens, the sum of the prompt, candidate, tool-use prompt and
     /// reasoning counts, or `None` when not reported; decodes from
-    /// `total_token_count` or `totalTokenCount`.
+    /// `total_token_count` or `totalTokenCount`, neither of which may be
+    /// `null`.
     #[serde(
         default,
         alias = "totalTokenCount",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub total_token_count: Option<u64>,
@@ -473,6 +475,18 @@ pub struct GoogleUsageMetadata {
     /// Reasoning tokens; decodes from `thoughts_token_count` or `thoughtsTokenCount`.
     #[serde(default, alias = "thoughtsTokenCount")]
     pub thoughts_token_count: u64,
+}
+
+/// Decodes a member that was sent, so `null` is refused like any other value
+/// that is not a `T` and only an omitted member reads as `None`.
+///
+/// # Errors
+///
+/// Returns the deserializer's error for a value that is not a `T`.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl From<GoogleUsageMetadata> for TokenUsage {
@@ -494,4 +508,45 @@ pub struct GoogleSafetyRating {
     pub probability: String,
     #[serde(default)]
     pub blocked: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::GoogleUsageMetadata;
+
+    /// A total Google left out stays apart from one it sent, in either spelling
+    /// and through a round trip, and a sent value that is not a count is
+    /// refused, `null` included.
+    #[test]
+    fn a_total_is_absent_only_when_google_left_it_out() {
+        for name in ["total_token_count", "totalTokenCount"] {
+            for total in [None, Some(0), Some(7)] {
+                let mut sent = json!({"promptTokenCount": 3});
+                if let Some(total) = total {
+                    sent[name] = json!(total);
+                }
+                let usage: GoogleUsageMetadata = serde_json::from_value(sent).expect("decodes");
+                assert_eq!(usage.total_token_count, total, "{name}");
+                let written = serde_json::to_value(&usage).expect("encodes");
+                assert_eq!(
+                    written.get("total_token_count").and_then(Value::as_u64),
+                    total,
+                    "{name}"
+                );
+                assert_eq!(
+                    serde_json::from_value::<GoogleUsageMetadata>(written).expect("decodes"),
+                    usage
+                );
+            }
+            for total in [json!(null), json!("7"), json!(true), json!(-1), json!(1.5)] {
+                let sent = json!({name: total});
+                assert!(
+                    serde_json::from_value::<GoogleUsageMetadata>(sent).is_err(),
+                    "{name}: {total}"
+                );
+            }
+        }
+    }
 }

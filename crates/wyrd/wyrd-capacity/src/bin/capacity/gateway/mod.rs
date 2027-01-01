@@ -1,6 +1,6 @@
-//! AI gateway benchmark experiments: L1 `overhead` and L2 `capacity`.
+//! The AI gateway benchmark experiment, L1 `overhead`.
 //!
-//! Both read as the production journey they measure. An operator starts one
+//! It reads as the production journey it measures. An operator starts one
 //! release `wyrd-server` through the local-development guide (`migrate`,
 //! serve, `setup`) as a plain child process. The tenant administrator
 //! configures `openai_compatible` deployments against a local upstream, an
@@ -10,26 +10,19 @@
 //! client timings, the benchmark snapshot, tenant capture reads, and the OS's readings of
 //! the server process.
 //!
-//! - L1 `overhead` ([`run`]): closed-loop clients at 1 and 64 for each
-//!   [`Case`] against an instant upstream. It measures the server's added
-//!   overhead (arrival to handoff, less the provider exchange) at every
-//!   applicable handoff point without a latency target; every window needs
-//!   1,000 samples behind each handoff's p99, zero refused or invalid
-//!   answers, one staged capture per arrival, no drop, no loss, no
-//!   shedding, and a bounded drain, and every answered call's record is
-//!   read back by request id ([`reconcile`]).
-//! - L2 `capacity` ([`capacity`]): one open-loop step whose every repetition
-//!   runs capacity → overload → recovery against a paced upstream with four
-//!   contending tenants, judging completion, first token, chunk lag, and full
-//!   stream p99 against declared SLOs in capacity and recovery, only declared
-//!   admission refusals in overload, bounded backlog and drain, and capture
-//!   accounting throughout.
+//! Closed-loop clients run at 1 and 64 for each [`Case`] against an instant
+//! upstream. It measures the server's added
+//! overhead (arrival to handoff, less the provider exchange) at every
+//! applicable handoff point without a latency target; every window needs
+//! 1,000 samples behind each handoff's p99, zero refused or invalid
+//! answers, one staged capture per arrival, no drop, no loss, no
+//! shedding, and a bounded drain, and every answered call's record is
+//! read back by request id ([`reconcile`]); [`run`] drives it.
 //!
-//! Each module declares its experiment here and drives it through the shared
-//! lifecycle in `wyrd_capacity::experiment`, which owns repetitions, validity,
-//! judgment, the record, and the report.
+//! The experiment is declared here and driven through the shared lifecycle in
+//! `wyrd_capacity::experiment`, which owns repetitions, validity, judgment,
+//! the record, and the report.
 
-pub mod capacity;
 pub mod reconcile;
 pub mod run;
 pub mod schedule;
@@ -38,19 +31,14 @@ pub mod workload;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use wyrd_capacity::capacity::Population;
 use wyrd_capacity::experiment::{
-    Criterion, Declaration, Derive, Direction, Engine, Level, Metric, Op, Role, Step,
+    Criterion, Declaration, Derive, Direction, Engine, Metric, Op, Role, Step,
 };
 use wyrd_capacity::release_server::LocalServer;
 
 use crate::levels::{Context, Plan};
-use capacity::{
-    ADMISSION_REFUSALS, KEYS_PER_TENANT, MAX_IN_FLIGHT, OVERLOAD_FACTOR, PACING, RECOVERY_GRACE,
-    Slo, TENANTS,
-};
-use schedule::MISS_AFTER;
 use workload::CapturePolicy;
 
 /// Error type of every workload step; the shared lifecycle records it.
@@ -71,24 +59,10 @@ pub const SMALL_BYTES: usize = 1024;
 /// Request and answer content of the L1 payload-capture case.
 pub const LARGE_BYTES: usize = 64 * 1024;
 
-/// The L2 aggregate offered rate when `--rate` is not given, requests/s.
-pub const DEFAULT_RATE: f64 = 250.0;
-
-/// The L2 experiment's only step.
-pub const CONTENTION: &str = "contention";
-
 /// L1 flags that take a value: `--pace` offers every window open loop at
 /// that many requests/s, capped at the step's client count in flight, a
 /// matched-load diagnostic beside the closed-loop default.
 pub const OVERHEAD_FLAGS: [&str; 1] = ["--pace"];
-
-/// L2 flags that take a value.
-pub const CAPACITY_FLAGS: [&str; 4] = [
-    "--rate",
-    "--max-completion-ms",
-    "--max-first-token-ms",
-    "--max-stream-ms",
-];
 
 /// One L1 overhead case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +151,7 @@ impl Case {
     }
 }
 
-/// Plans the Gateway experiment at the context's level: refuses unknown
+/// Plans the Gateway experiment: refuses unknown
 /// flags, declares it, and builds its workload, which starts nothing until
 /// the lifecycle prepares it.
 ///
@@ -185,49 +159,33 @@ impl Case {
 ///
 /// Returns a message for an unknown argument or an invalid declared value.
 pub fn plan(context: &Context<'_>, base: Declaration) -> std::result::Result<Plan, String> {
-    let valued: &[&str] = match context.level {
-        Level::One => &OVERHEAD_FLAGS,
-        Level::Two => &CAPACITY_FLAGS,
-    };
-    context.known(valued, &[])?;
-    let declaration = declare(context.level, context.arguments, base, context.root)?;
+    context.known(&OVERHEAD_FLAGS, &[])?;
+    let declaration = declare(context.arguments, base)?;
     let log = context
         .output(Engine::Gateway, &declaration.experiment)
         .join("server.log");
-    let workload: Box<dyn wyrd_capacity::experiment::Workload> = match context.level {
-        Level::One => Box::new(run::Overhead::new(
-            log,
-            positive_rate(context.arguments, "--pace")?,
-        )),
-        Level::Two => Box::new(capacity::Capacity::new(log)),
-    };
+    let workload: Box<dyn wyrd_capacity::experiment::Workload> = Box::new(run::Overhead::new(
+        log,
+        positive_rate(context.arguments, "--pace")?,
+    ));
     Ok(Plan {
         declaration,
         workload,
     })
 }
 
-/// Fills `base` with the Gateway experiment at `level`: its id, question,
+/// Fills `base` with the Gateway experiment: its id, question,
 /// sweep, controls, metrics, criteria, and steps. Pure: it reads only
 /// `arguments`, so tests judge the real declaration without a server.
 ///
 /// # Errors
 ///
-/// Returns a message for an invalid `--pace`, `--rate` or SLO override.
+/// Returns a message for an invalid `--pace`.
 pub fn declare(
-    level: Level,
     arguments: &[String],
     base: Declaration,
-    _root: &Path,
 ) -> std::result::Result<Declaration, String> {
-    match level {
-        Level::One => Ok(overhead(base, positive_rate(arguments, "--pace")?)),
-        Level::Two => Ok(capacity_declaration(
-            base,
-            positive_rate(arguments, "--rate")?,
-            Slo::parse(arguments)?,
-        )),
-    }
+    Ok(overhead(base, positive_rate(arguments, "--pace")?))
 }
 
 /// The positive, finite requests/s `flag` gives, or `None` without it.
@@ -247,13 +205,9 @@ fn positive_rate(arguments: &[String], flag: &str) -> std::result::Result<Option
         .transpose()
 }
 
-/// How the driver and its local upstream handle each call, declared so
-/// records of a different method are never compared as one.
-const FIXTURE_METHOD: &str = "prepared-borrowed: each caller's URL, credential, and content type built once, benchmark labels read per request; buffered answers and upstream requests read only by the members they judge or route by, under decoded-value rules, borrowing unescaped text";
-
-/// The L1 driver's method: [`FIXTURE_METHOD`]'s client and upstream, with
-/// bodies that tell calls apart and a readback of every answered call, so an
-/// L1 record with shared bodies is never compared with one without.
+/// How the driver and its local upstream handle each call: prepared
+/// requests, bodies that tell calls apart and a readback of every answered
+/// call, declared so records of a different method are never compared as one.
 const OVERHEAD_METHOD: &str = "prepared-borrowed, distinct bodies: each caller's URL, credential, and content type built once, benchmark labels read per request; each call's request and answer carry its own eight-byte marker at unchanged sizes; every answered call read back by request id after the last drain";
 
 /// The L1 `overhead` declaration over `base`, offered open loop at `pace`
@@ -691,292 +645,6 @@ fn efficiency_metrics() -> Vec<Metric> {
     ]
 }
 
-/// The L2 `capacity` declaration over `base` at `rate` (or
-/// [`DEFAULT_RATE`]) with `slo`.
-fn capacity_declaration(mut base: Declaration, rate: Option<f64>, slo: Slo) -> Declaration {
-    let rate = rate.unwrap_or(DEFAULT_RATE);
-    let phases = capacity::Phases::of(std::time::Duration::from_secs(
-        base.timing.repetition_seconds,
-    ));
-    "capacity".clone_into(&mut base.experiment);
-    base.question = format!(
-        "At {rate} requests/s offered open-loop by four contending tenants, does the gateway meet its server completion, first-token handoff, and final-frame handoff SLOs with bounded backlog, refuse only by declared admission limits under {OVERLOAD_FACTOR}x overload, recover within {} s, drain within {} s, and account for every capture?",
-        RECOVERY_GRACE.as_secs(),
-        run::DRAIN_LIMIT.as_secs()
-    );
-    base.variables = BTreeMap::from([(
-        "phase".to_owned(),
-        json!(["capacity", "overload", "recovery"]),
-    )]);
-    base.controls.extend([
-        ("fixture_method".to_owned(), json!(FIXTURE_METHOD)),
-        (
-            "fixture".to_owned(),
-            json!({
-                "upstream": "paced local upstream",
-                "buffered_delay_ms": PACING.buffered_delay.as_millis(),
-                "buffered_bytes": PACING.buffered_bytes,
-                "stream_delay_ms": PACING.stream_delay.as_millis(),
-                "chunks": PACING.chunks,
-                "chunk_interval_ms": PACING.chunk_interval.as_millis(),
-            }),
-        ),
-        (
-            "workload".to_owned(),
-            json!({
-                "tenants": TENANTS,
-                "shares": [70, 10, 10, 10],
-                "modes": "every tenant alternates buffered and streamed calls",
-                "keys_per_tenant": KEYS_PER_TENANT,
-                "capture": "metadata",
-                "rate": rate,
-                "overload_rate": rate * OVERLOAD_FACTOR,
-                "phases_of_repetition_seconds": {
-                    "capacity": phases.capacity.as_secs(),
-                    "overload": phases.overload.as_secs(),
-                    "recovery": phases.recovery.as_secs(),
-                    "recovery_grace": phases.grace.as_secs(),
-                },
-                "max_in_flight": MAX_IN_FLIGHT,
-                "miss_after_ms": MISS_AFTER.as_millis(),
-            }),
-        ),
-        (
-            "limits".to_owned(),
-            json!({
-                "slo_p99_ms": slo.limits(),
-                "slo_overrides": slo.overrides,
-                "backlog_growth_requests": rate,
-                "admission_refusals": ADMISSION_REFUSALS,
-                "drain_seconds": run::DRAIN_LIMIT.as_secs(),
-                "recovery_seconds": RECOVERY_GRACE.as_secs(),
-                "capture": "lost always zero; shedding only in overload",
-            }),
-        ),
-        ("server_processes".to_owned(), json!([PROCESS])),
-    ]);
-    base.metrics = capacity_metrics();
-    base.steps = vec![Step::measured(
-        CONTENTION,
-        json!({
-            "case": "tenant-contention",
-            "tenants": TENANTS.len(),
-            "rate": rate,
-            "overload_rate": rate * OVERLOAD_FACTOR,
-        }),
-    )];
-    let step = [CONTENTION.to_owned()];
-    let mut criteria = Vec::new();
-    for phase in ["capacity", "recovery"] {
-        for (name, bound) in [
-            ("completion", slo.completion),
-            ("first_token", slo.first_token),
-            ("stream", slo.stream),
-        ] {
-            criteria.push(
-                Criterion::limit(
-                    &format!("{phase}-{}", name.replace('_', "-")),
-                    &format!("{phase}.{name}_p99_ms"),
-                    &step,
-                    Op::Le,
-                    bound,
-                )
-                .percentile(99),
-            );
-        }
-        criteria.push(Criterion::every(
-            &format!("{phase}-errors"),
-            &format!("{phase}.errors"),
-            &step,
-            Op::Le,
-            0.0,
-        ));
-    }
-    criteria.extend([
-        Criterion::every(
-            "capacity-backlog",
-            "capacity.backlog_growth",
-            &step,
-            Op::Le,
-            rate,
-        ),
-        Criterion::every(
-            "overload-refusals",
-            "overload.unexpected",
-            &step,
-            Op::Le,
-            0.0,
-        ),
-        Criterion::every("drained", "undrained", &step, Op::Le, 0.0),
-        Criterion::every("capture-lost", "capture.lost", &step, Op::Le, 0.0),
-        Criterion::every("capture-dropped", "capture.dropped", &step, Op::Le, 0.0),
-        Criterion::every(
-            "capture-per-admitted",
-            "capture.unstaged",
-            &step,
-            Op::Le,
-            0.0,
-        ),
-        Criterion::every(
-            "capture-shed-outside-overload",
-            "capture.shed_outside_overload",
-            &step,
-            Op::Le,
-            0.0,
-        ),
-        Criterion::every(
-            "capture-ownership",
-            "capture.misattributed",
-            &step,
-            Op::Le,
-            0.0,
-        ),
-    ]);
-    base.criteria = criteria;
-    base
-}
-
-/// Every metric an L2 repetition reads or derives, phase metrics flattened
-/// as `<phase>.<metric>`.
-fn capacity_metrics() -> Vec<Metric> {
-    let from = "server: handler entry until";
-    let mut metrics = Vec::new();
-    for (phase, scope, client) in [
-        (
-            "capacity",
-            "observations completed in the capacity phase, every tenant together",
-            "calls scheduled in the capacity phase; the worst tenant's p99",
-        ),
-        (
-            "recovery",
-            "observations completed after the recovery grace, every tenant together",
-            "calls scheduled after the recovery grace; every tenant together",
-        ),
-    ] {
-        for (name, boundary) in [
-            (
-                "completion",
-                "the buffered answer's handoff (`gateway.buffered`)",
-            ),
-            (
-                "first_token",
-                "a stream's head handoff (`gateway.stream.head`)",
-            ),
-            (
-                "chunk_lag",
-                "each stream data event's receipt, measured behind its upstream send",
-            ),
-            (
-                "stream",
-                "a stream's final frame handoff (`gateway.stream.end`)",
-            ),
-        ] {
-            let boundary = if name == "chunk_lag" {
-                format!("diagnostic only, client: {boundary}, {client}; never judged")
-            } else {
-                format!(
-                    "{from} {boundary}, {scope}; successful calls' nearest-rank bucket bounds of the server's timing histograms"
-                )
-            };
-            metrics.push(Metric::raw(
-                &format!("{phase}.{name}_p99_ms"),
-                "ms",
-                &boundary,
-            ));
-        }
-        metrics.push(Metric::raw(
-            &format!("{phase}.errors"),
-            "requests",
-            &format!(
-                "client: {phase} calls that did not end with a validated answer, refusals included"
-            ),
-        ));
-    }
-    metrics.extend([
-        Metric::raw(
-            "capacity.backlog_growth",
-            "requests",
-            "driver in-flight calls, server active calls, and outbox items: the largest growth of a series' mean from the first to the last 3 s of the capacity phase",
-        ),
-        Metric::raw(
-            "capacity.overhead_p99_ms",
-            "ms",
-            "server: diagnostic per-call buffered completion less the union of the call's own provider waits, calls completed in the capacity phase; nearest-rank bucket bounds of the server's timing histograms",
-        ),
-        Metric::raw(
-            "overload.refused",
-            "requests",
-            "client: overload and recovery-grace calls refused with a declared admission code",
-        ),
-        Metric::raw(
-            "overload.unexpected",
-            "requests",
-            "client: overload and recovery-grace calls that ended unanswered other than by a declared admission refusal",
-        ),
-        Metric::raw(
-            "overload.shed",
-            "items",
-            "server: outbox items shed at the staging limit from the overload start to the recovery grace end",
-        ),
-        Metric::raw(
-            "requests",
-            "requests",
-            "client: calls answered with a validated answer over the whole sequence",
-        ),
-        Metric::raw(
-            "errors",
-            "requests",
-            "client: calls that ended unanswered other than by a declared overload admission refusal",
-        ),
-        Metric::raw(
-            "capture.staged",
-            "captures",
-            "server: staged captures over the sequence and its drain",
-        ),
-        Metric::raw(
-            "capture.unstaged",
-            "captures",
-            "server: |staged captures − calls the server admitted and settled|",
-        ),
-        Metric::raw("capture.dropped", "captures", "server: captures dropped before staging"),
-        Metric::raw(
-            "capture.lost",
-            "items",
-            "server: outbox items lost for every reason but accounted shedding",
-        ),
-        Metric::raw(
-            "capture.shed_outside_overload",
-            "items",
-            "server: outbox items shed in the capacity phase, the judged recovery, or the drain",
-        ),
-        Metric::raw(
-            "capture.misattributed",
-            "tenants",
-            "tenant reads: tenants whose readable capture rows fall outside their own answered-to-admissible calls, plus one when rows do not sum to the staged captures",
-        ),
-        Metric::raw(
-            "capture_bytes",
-            "bytes",
-            "server: accounted bytes the Scribe outbox wrote while arrivals ran",
-        ),
-        Metric::raw(
-            "drain_s",
-            "s",
-            "server: arrivals completed until no gateway call is active and every outbox is empty",
-        ),
-        Metric::raw(
-            "undrained",
-            "items",
-            "server: active gateway calls plus pending outbox items still present when the drain limit passed",
-        ),
-    ]);
-    metrics.extend(latency_metrics(
-        "client: scheduled arrival until the complete validated buffered answer, every tenant, capacity phase",
-    ));
-    metrics.extend(efficiency_metrics());
-    metrics
-}
-
 /// Server log lines that report an outbox item lost.
 const LOSS_MARKERS: [&str; 3] = ["was lost", "items unwritten", "write task failed"];
 
@@ -1029,15 +697,9 @@ pub async fn shutdown(server: LocalServer, log: &Path) -> Result<()> {
     }
 }
 
-/// A declared step's float parameter `name`.
-fn param(step: &Step, name: &str) -> Option<f64> {
-    step.params.get(name).and_then(Value::as_f64)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
 
     use serde_json::{Value, json};
     use wyrd_capacity::experiment::{
@@ -1045,7 +707,7 @@ mod tests {
     };
     use wyrd_capacity::release_server::Host;
 
-    use super::{CLIENTS, CONTENTION, Case, DEFAULT_RATE, declare};
+    use super::{CLIENTS, Case, declare};
 
     /// A command line of `arguments` after the program name.
     fn line(arguments: &[&str]) -> Vec<String> {
@@ -1055,20 +717,20 @@ mod tests {
             .collect()
     }
 
-    /// A base declaration at `level` that needs no release binary, with a
+    /// A base declaration that needs no release binary, with a
     /// shared `timing` control as the runner assembles one.
     ///
     /// # Panics
     ///
     /// Panics when the host cannot be read.
-    fn base(level: Level) -> Declaration {
+    fn base() -> Declaration {
         let host = Host::detect().expect("the host");
         Declaration {
             engine: Engine::Gateway,
             experiment: String::new(),
-            level,
+            level: Level::One,
             question: String::new(),
-            timing: level.timing(),
+            timing: Level::timing(),
             validity: Validity::default(),
             variables: BTreeMap::new(),
             controls: BTreeMap::from([("timing".to_owned(), json!({ "method": "shared" }))]),
@@ -1080,7 +742,6 @@ mod tests {
             build: Value::Null,
             command: Invocation::new(&[], &[]),
             host: HostRecord::new(&host, "test"),
-            refusals: Vec::new(),
             mode: Mode::Full,
         }
     }
@@ -1096,8 +757,7 @@ mod tests {
     /// Panics when a step or criterion is missing or misdeclared.
     #[test]
     fn overhead_declares_every_case_at_every_client_count() {
-        let declared = declare(Level::One, &line(&[]), base(Level::One), Path::new("."))
-            .expect("the L1 declaration");
+        let declared = declare(&line(&[]), base()).expect("the L1 declaration");
         assert_eq!(declared.experiment, "overhead");
         assert_eq!(declared.steps.len(), Case::ALL.len() * CLIENTS.len());
         assert!(
@@ -1168,15 +828,8 @@ mod tests {
     /// its workload, or a bad rate is accepted.
     #[test]
     fn paced_overhead_records_its_rate_and_refuses_bad_ones() {
-        let closed = declare(Level::One, &line(&[]), base(Level::One), Path::new("."))
-            .expect("the L1 declaration");
-        let paced = declare(
-            Level::One,
-            &line(&["--pace", "4970"]),
-            base(Level::One),
-            Path::new("."),
-        )
-        .expect("the paced L1 declaration");
+        let closed = declare(&line(&[]), base()).expect("the L1 declaration");
+        let paced = declare(&line(&["--pace", "4970"]), base()).expect("the paced L1 declaration");
         assert_eq!(paced.steps.len(), closed.steps.len());
         assert_eq!(paced.criteria.len(), closed.criteria.len());
         let workload = paced.controls["workload"].as_str().expect("a workload");
@@ -1187,70 +840,7 @@ mod tests {
             &["--pace", "nan"],
             &["--pace", "1", "--pace", "2"],
         ] {
-            assert!(
-                declare(Level::One, &line(refused), base(Level::One), Path::new(".")).is_err(),
-                "{refused:?}"
-            );
-        }
-    }
-
-    /// L2 declares one contention step at the default rate with the SLO
-    /// defaults, keeps the shared timing control, fixes explicit overrides before execution in its controls,
-    /// and refuses invalid values.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a default, override, or refusal is wrong.
-    #[test]
-    fn capacity_declares_default_slos_and_recorded_overrides() {
-        let declared = declare(Level::Two, &line(&[]), base(Level::Two), Path::new("."))
-            .expect("the L2 declaration");
-        assert_eq!(declared.experiment, "capacity");
-        assert_eq!(declared.steps.len(), 1);
-        assert_eq!(declared.steps[0].id, CONTENTION);
-        assert_eq!(declared.steps[0].params["rate"], json!(DEFAULT_RATE));
-        assert_eq!(declared.controls["timing"], json!({ "method": "shared" }));
-        let limit = |declared: &super::Declaration, id: &str| {
-            declared
-                .criteria
-                .iter()
-                .find(|criterion| criterion.id == id)
-                .map(|criterion| criterion.rule.limit)
-        };
-        for (id, bound) in [
-            ("capacity-completion", 200.0),
-            ("capacity-first-token", 350.0),
-            ("capacity-stream", 1_100.0),
-            ("recovery-completion", 200.0),
-            ("capacity-backlog", DEFAULT_RATE),
-        ] {
-            assert_eq!(limit(&declared, id), Some(bound), "{id}");
-        }
-        assert!(declared.refusals().is_empty(), "{:?}", declared.refusals());
-        let overridden = declare(
-            Level::Two,
-            &line(&["--rate", "100", "--max-completion-ms", "150"]),
-            base(Level::Two),
-            Path::new("."),
-        )
-        .expect("an overridden declaration");
-        assert_eq!(limit(&overridden, "capacity-completion"), Some(150.0));
-        assert_eq!(limit(&overridden, "capacity-backlog"), Some(100.0));
-        assert_eq!(
-            overridden.controls["limits"]["slo_overrides"],
-            json!(["--max-completion-ms"])
-        );
-        for refused in [
-            &["--rate", "0"][..],
-            &["--rate", "-5"],
-            &["--max-stream-ms", "inf"],
-            &["--max-first-token-ms", "0"],
-            &["--rate", "1", "--rate", "2"],
-        ] {
-            assert!(
-                declare(Level::Two, &line(refused), base(Level::Two), Path::new(".")).is_err(),
-                "{refused:?}"
-            );
+            assert!(declare(&line(refused), base()).is_err(), "{refused:?}");
         }
     }
 }

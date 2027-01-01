@@ -26,7 +26,6 @@ use uuid::Uuid;
 use wyrd_benchmark::Observation;
 use wyrd_capacity::gateway_upstream::{self, Leaf, Step, pick};
 use wyrd_capacity::release_server::{SERVER_URL, SetupTenant};
-use wyrd_client::bifrost::BifrostOptions;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::gateway_admin::{
     GatewayCaptureMode, GatewayCapturePolicyWrite, GatewayPayloadField,
@@ -137,29 +136,6 @@ impl Tenant {
     /// payloads.
     pub fn reader(&self) -> Bifrost {
         Bifrost::query_only(&self.admin)
-    }
-
-    /// The captured call rows this tenant's administrator can read in
-    /// `bifrost.gateway.calls`, which only this tenant's calls may land in.
-    ///
-    /// # Errors
-    ///
-    /// Returns the connection or query failure.
-    pub async fn captured(&self) -> Result<u64> {
-        let bifrost = Bifrost::connect_with(&self.admin, BifrostOptions::default()).await?;
-        let result = bifrost
-            .sql("SELECT count(*) AS calls FROM bifrost.gateway.calls", &[])
-            .await?;
-        let mut calls = 0;
-        for batch in result.batches() {
-            let column = batch.column(0);
-            let counts = column
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .ok_or("count(*) is not an Int64 column")?;
-            calls += counts.iter().flatten().sum::<i64>();
-        }
-        Ok(u64::try_from(calls)?)
     }
 }
 
@@ -375,11 +351,6 @@ impl Outcome {
     /// Whether the call ended with a complete, valid answer.
     pub const fn answered(&self) -> bool {
         matches!(self, Self::Answered)
-    }
-
-    /// Whether the gateway refused the call with a stable code.
-    pub const fn refused(&self) -> bool {
-        matches!(self, Self::Refused(_))
     }
 }
 

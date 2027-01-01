@@ -54,7 +54,7 @@ Every command runs through `mise`. Find the owning task in `mise.toml`
 (`mise tasks ls --hidden`) before inventing one. Never override
 `CARGO_TARGET_DIR`, never invoke build or benchmark scripts directly when a
 `mise` task owns them (`bench:build`, `benchmark:bifrost:clickbench`,
-`benchmark:l1:*`, `bench:l2:*`), and never replace a `mise` task with an ad hoc
+`benchmark:l1:*`), and never replace a `mise` task with an ad hoc
 `mise exec -- cargo build` that drops its flags, features, or env contract.
 
 Choose commands by [verification stage](TESTING.md#which-lane-do-i-run).

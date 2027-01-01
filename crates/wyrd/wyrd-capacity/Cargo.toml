@@ -6,7 +6,7 @@ license = { workspace = true }
 rust-version = { workspace = true }
 repository = { workspace = true }
 authors = { workspace = true }
-description = "Out-of-process capacity, L1/L2, and ClickBench benchmark driver and harness."
+description = "Out-of-process L1 and ClickBench benchmark driver and harness."
 
 [dependencies]
 arrow = { workspace = true }
@@ -58,8 +58,8 @@ sqlx = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = { workspace = true }
 
-# The opt-in benchmark experiments. Run only through `mise run benchmark:l1:*`,
-# `mise run benchmark:bifrost:clickbench`, and `mise run bench:l2:*`; only
+# The opt-in benchmark experiments. Run only through `mise run benchmark:l1:*`
+# and `mise run benchmark:bifrost:clickbench`; only
 # their unit tests run in a lane, and their sweep smoke in `test:benchmark:l1`.
 [[bin]]
 name = "capacity"

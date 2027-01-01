@@ -34,7 +34,7 @@ use crate::query::ui::{self, workload::Ui};
 use crate::query::workload::{Case, Fixture, Rows, TABLE};
 use crate::query::{
     Experiment, Half, Lane, OTLP_DECODE_PHASE, PAIR, PHASE_STATISTICS, PRODUCTION_UI,
-    PRODUCTION_UI_TENANT, Read, Residence, SETTLED, SPLIT, Scale, WRITE_EVENT_ROWS_PER_DAY,
+    PRODUCTION_UI_TENANT, Read, Residence, SAMPLED, SETTLED, Scale, WRITE_EVENT_ROWS_PER_DAY,
     WRITE_FIXTURE_ROWS, WRITE_PHASES, WriteOp, client, clients, lanes, learn_span_layout,
     parquet_bytes, read_op, start, table_files,
 };
@@ -663,9 +663,7 @@ impl Isolated {
             set_write_phases(&mut repetition, &population, write, case, phase.label());
             repetition.set(
                 "visibility_p99_ms",
-                Reading::missing(
-                    "L1 measures closed-loop acknowledgement; visibility is judged at L2",
-                ),
+                Reading::missing("the case measures acknowledgement, not visibility"),
             );
             repetition.set(
                 "storage_ratio",
@@ -939,7 +937,7 @@ async fn settled(
     };
     let mut facts = vec![shredding, pruned];
     let mut compression = Vec::new();
-    for (op, _) in SPLIT {
+    for op in SAMPLED {
         let sampled = samples.iter().find(|(sampled, ..)| *sampled == op);
         // `ratio` of the sample's published table growth, its inserted Arrow
         // bytes, and its outcome, or why the sample cannot give one.
@@ -1018,7 +1016,7 @@ impl Workload for Isolated {
         } else if self.experiment == Experiment::Production {
             (PRODUCTION_UI_TENANT + 1, vec![WriteOp::Spans])
         } else {
-            (1, SPLIT.map(|(op, _)| op).to_vec())
+            (1, SAMPLED.to_vec())
         };
         let server = start(self.experiment.env(), tenants)
             .await

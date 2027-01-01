@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use wyrd_capacity::experiment::{Declaration, Level, Mode, Record, Verdict};
+use wyrd_capacity::experiment::{Declaration, Mode, Record, Verdict};
 
 use crate::cases::Clock;
 use crate::summary::{CaseRecord, SweepMode};
@@ -462,12 +462,11 @@ fn load(path: &Path, key: &Key) -> Result<Reference, String> {
 pub fn store(root: &Path, clock: Clock) -> Result<Store, String> {
     let arguments = ["capacity", "--steps", SOLO].map(str::to_owned);
     let context = crate::levels::Context {
-        level: Level::One,
         arguments: &arguments,
         root,
     };
     let base = crate::levels::base(wyrd_capacity::experiment::Engine::Verification, &context)?;
-    let declaration = super::declare(Level::One, &arguments, base)?;
+    let declaration = super::declare(&arguments, base)?;
     Ok(Store::new(root, Key::declared(&declaration, clock)))
 }
 
@@ -488,7 +487,7 @@ pub fn named(path: &Path, declaration: &Declaration) -> Result<Reference, String
 pub mod tests {
     use chrono::Duration;
     use serde_json::json;
-    use wyrd_capacity::experiment::{Level, Verdict};
+    use wyrd_capacity::experiment::Verdict;
     use wyrd_capacity::profile::ProfileMode;
 
     use super::{Clock, Key, Reference, SOLO, Solo, Store};
@@ -499,12 +498,9 @@ pub mod tests {
     /// A provisional reference whose solo run completed `rate` a second.
     pub fn reference(rate: f64) -> Reference {
         let arguments = ["capacity", "--steps", SOLO].map(str::to_owned);
-        let declaration = crate::verification::declare(
-            Level::One,
-            &arguments,
-            crate::verification::tests::base(Level::One),
-        )
-        .expect("the solo case declares");
+        let declaration =
+            crate::verification::declare(&arguments, crate::verification::tests::base())
+                .expect("the solo case declares");
         let source = Solo {
             record: "solo.json".to_owned(),
             started_at: chrono::Utc::now(),

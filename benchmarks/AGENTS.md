@@ -12,8 +12,6 @@ whoever runs it.
   documented flags: `--list-cases`, `--cases <id>[,<id>...]`,
   `--profile [cpu|heap|both]`, `--allow-dirty`, `--soak` for Gateway and
   Verification, and Gateway's `--pace`.
-  Run L2 through `mise run bench:l2:<engine>` with its documented flags
-  (`--steps`, `--profile`, `--smoke`, `--allow-dirty`).
   Run ClickBench through `mise run benchmark:bifrost:clickbench -- <flags>`
   (which owns `bench:build` and the `16 vCPU / 32 GiB` pod limits).
 - Use the L1 vocabulary: a **case** is one declared workload, fixture and
@@ -43,11 +41,12 @@ whoever runs it.
   verbatim from its saved `summary.md` (or `capacity report <sweep.json>`,
   which renders the same table), then add interpretation in prose below it. Read a case's full
   evidence with `capacity report <case-record.json>`.
-- Report an L2 run by pasting its `capacity report <record.json>` output.
-  Compare two L2 runs, or two L1 sweeps or case records, with
+- Compare two L1 sweeps or case records with
   `capacity compare <before.json> <after.json>` and paste its output as the
   Comparison; it refuses runs that were not measured the same way.
-  `mise run bench:results` charts an L2 metric across history.
+- Nothing runs L2 any more. Read a saved L2 record with the same
+  `capacity report` and `capacity compare`, and chart its history with
+  `mise run bench:results`.
 - `capacity report` shows every series the server records for each step. A
   value the run keeps but the report omits is a reader defect: extend the
   reader.
@@ -70,13 +69,10 @@ Every benchmark report, from any implementor, has these sections in this
 order and nothing else:
 
 1. **Question.** One sentence: what the run was meant to answer.
-2. **Run.** The exact `mise run benchmark:l1:*` or `mise run bench:l2:*`
-   command, the commit and dirty state, the sweep or record path, and the
-   verdict (each case's status for a sweep; `VALID` or `INVALID` with its
-   reasons for an L2 record).
-3. **Report.** For an L1 sweep, its summary table, pasted verbatim; for an
-   L2 run, the `capacity report <record.json>` output, pasted unedited. For
-   a profiled run, also the `capacity profile` output for the frames the
+2. **Run.** The exact `mise run benchmark:l1:*` command, the commit and
+   dirty state, the sweep path, and each case's status.
+3. **Report.** The sweep's summary table, pasted verbatim. For a profiled
+   run, also the `capacity profile` output for the frames the
    answer relies on.
 4. **Comparison.** The named earlier record the run is compared
    against (same task, same flags, same host), and for each metric the
@@ -92,9 +88,8 @@ Rules:
 
 - Never put a number in the report that is not in a pasted report or record.
 - A difference inside the repetitions' spread is "no measured change".
-- A profiled or `--pace` L1 sweep, and a profiled, `--steps`, `--pace` or
-  `--smoke` L2 run, is diagnostic: say so in the answer, and never present
-  it as a qualification. An L1 `--cases` selection is not diagnostic: it
+- A profiled or `--pace` L1 sweep is diagnostic: say so in the answer, and
+  never present it as a qualification. An L1 `--cases` selection is not diagnostic: it
   changes coverage, which the table's Coverage line states.
 - When a run is INVALID, report that first and do not interpret its numbers.
 
@@ -122,8 +117,7 @@ whether an existing reading already answers the question.
 
 ## Records
 
-`benchmarks/history/` is the `benchmark-records` branch. A clean,
-unprofiled, full L2 run enters it. Every L1 sweep writes its sweep and case
+`benchmarks/history/` is the `benchmark-records` branch. Every L1 sweep writes its sweep and case
 records under `target/benchmarks/l1/<category>/<sweep>/`; a clean, unprofiled
 routine sweep on the full clock (no `--cases` or `--pace`, and Gateway and
 Verification with `--soak`) whose every case is VALID is
@@ -131,8 +125,8 @@ published to history as `l1/<category>/<sweep>-<sha9>/`, holding
 `sweep.json` and its case records without their artifact directories;
 commit it on `benchmark-records` yourself. A Verification sweep must also
 have run on the designated Linux host and used a confirmed
-[queue reference](README.md#history). L1 records never feed L2
-calibration or `bench:results`. Every other run stays under
+[queue reference](README.md#history). `bench:results` charts earlier
+schema-3 experiment records, never L1 sweeps. Every other run stays under
 `target/benchmarks/`. Never commit records on a code branch.
 
 History holds results: compact records that render every measurement on

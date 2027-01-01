@@ -234,12 +234,11 @@ Bifrost `wyrd-spec` or SDK files also take the ordinary selection, because that
 gate runs no codegen, contract, or SDK static checks.
 
 Performance is measured by opt-in benchmark experiments, never by a test lane,
-`gate`, or CI: `mise run benchmark:l1:<category>` and
-`mise run bench:l2:<engine>` for `bifrost`, `verification`, and `gateway`.
+`gate`, or CI: `mise run benchmark:l1:<category>`.
 `mise run test:benchmark:l1` is the harness lane for the L1 sweep path: one
 smoke-scale case per category must run VALID, keep its records, and clean up.
 It checks the workflow, never performance.
-`benchmarks/README.md` explains levels, verdicts, records, baselines, and
+`benchmarks/README.md` explains cases, verdicts, records, baselines, and
 how reviewed same-method references are qualified and promoted.
 
 ### What CI selects

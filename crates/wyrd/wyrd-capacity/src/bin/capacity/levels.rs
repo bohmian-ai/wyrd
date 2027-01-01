@@ -1,59 +1,50 @@
-//! The level plumbing every engine shares: the declaration base, flags,
-//! the L2 `l2 <engine>` run, and `report <record.json>`; the L1 sweep and
-//! case process live in [`crate::sweep`].
+//! The plumbing every engine shares: the declaration base, flags, and the
+//! record readers behind `report`, `compare` and `results`, which still
+//! read earlier L1 and L2 experiment records; the L1 sweep and case process
+//! live in [`crate::sweep`].
 //!
 //! An engine contributes only a [`Plan`]: its declaration (question, sweep,
 //! controls, metrics, criteria, steps) and the [`Workload`] that drives its
 //! production calls. This module fills the declaration's source, build, host,
-//! and invocation, applies `--steps`, `--allow-dirty`, `--profile`,
-//! and `--smoke`, runs
-//! [`wyrd_capacity::experiment::run`], publishes the record
-//! ([`wyrd_capacity::experiment::Record::publish`]), prints the report, and
-//! returns the verdict's exit code.
+//! and invocation, and reads `--steps`, `--allow-dirty`, `--profile`, and
+//! `--smoke`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use wyrd_capacity::capacity::{
     binary_identity, release_binary, timer_resolution_ns, timing_declaration,
 };
-use wyrd_capacity::experiment::Profiling;
 use wyrd_capacity::experiment::{
     Declaration, Engine, HISTORY_DIRECTORY, HostRecord, Invocation, LOCAL_DIRECTORY, Level, Mode,
-    Options, Record, SMOKE_DIRECTORY, Source, Validity, Verdict, Workload, run,
+    Record, SMOKE_DIRECTORY, Source, Validity, Workload,
 };
-use wyrd_capacity::profile::{ProfileMode, SAMPLY, SYMBOLS, SymbolizedCapture};
-use wyrd_capacity::release_server::{Host, HostLoad};
+use wyrd_capacity::profile::{ProfileMode, SymbolizedCapture};
+use wyrd_capacity::release_server::Host;
 
 use crate::flags;
 
-/// Switches every level command accepts.
+/// Switches every engine plan accepts.
 pub const SWITCHES: [&str; 3] = ["--profile", "--allow-dirty", "--smoke"];
 
-/// Valued flags every level command accepts.
+/// Valued flags every engine plan accepts.
 pub const VALUED: [&str; 1] = ["--steps"];
-
-/// The engines, in documentation order.
-pub const ENGINES: [Engine; 3] = [Engine::Bifrost, Engine::Verification, Engine::Gateway];
 
 /// Where the declared server runs, as records keep it.
 const STORAGE: &str = "file:// store in a temporary directory on the local filesystem";
 
 /// What an engine's plan reads.
 pub struct Context<'a> {
-    /// The level.
-    pub level: Level,
-    /// The command line, program name first, without the level and engine.
+    /// The command line, program name first, without the command and engine.
     pub arguments: &'a [String],
     /// The repository root that holds `benchmarks/`.
     pub root: &'a Path,
 }
 
 impl Context<'_> {
-    /// Refuses any argument that is neither a shared level flag nor one of
+    /// Refuses any argument that is neither a shared flag nor one of
     /// the engine's own `valued` flags and `switches`.
     ///
     /// # Errors
@@ -86,7 +77,7 @@ impl Context<'_> {
 
 /// One engine experiment ready to run.
 pub struct Plan {
-    /// The declaration, sealed by [`execute`] before any work.
+    /// The declaration, sealed by the case process before any work.
     pub declaration: Declaration,
     /// The engine's production workload.
     pub workload: Box<dyn Workload>,
@@ -137,7 +128,7 @@ pub fn base(engine: Engine, context: &Context<'_>) -> Result<Declaration, String
     ))
 }
 
-/// `engine` at the context's level with the level's timing, the default
+/// `engine`'s L1 declaration with the standard timing, the default
 /// validity thresholds, the server timing method with this host's measured
 /// timer resolution as the `timing` control, and the measured `source`,
 /// `build`, `host`, and invocation with its `WYRD_*` `config`. The engine fills the experiment
@@ -151,19 +142,16 @@ pub fn assemble(
     host: HostRecord,
     config: &[(&str, &str)],
 ) -> Declaration {
-    let mut command = vec![
-        format!("l{}", u8::from(context.level)),
-        engine.name().to_owned(),
-    ];
+    let mut command = vec!["l1".to_owned(), engine.name().to_owned()];
     command.extend(context.arguments.iter().skip(1).cloned());
     let mut timing = timing_declaration();
     timing["timer_resolution_ns"] = json!(timer_resolution_ns());
     Declaration {
         engine,
         experiment: String::new(),
-        level: context.level,
+        level: Level::One,
         question: String::new(),
-        timing: context.level.timing(),
+        timing: Level::timing(),
         validity: Validity::default(),
         variables: BTreeMap::new(),
         controls: BTreeMap::from([("timing".to_owned(), timing)]),
@@ -175,7 +163,6 @@ pub fn assemble(
         build,
         command: Invocation::new(&command, config),
         host,
-        refusals: Vec::new(),
         mode: Mode::Full,
     }
 }
@@ -197,14 +184,6 @@ pub fn select(declaration: &mut Declaration, arguments: &[String]) -> Result<(),
         declared.iter().find(|step| *step == item).cloned()
     })?;
     Ok(())
-}
-
-/// Turns `declaration` into its smoke: [`Mode::Smoke`] with the level's
-/// [`Level::smoke_timing`]. The engine already declared its smoke-scale
-/// fixture from [`Context::smoke`]; every step, phase, and check stays.
-pub fn smoke(declaration: &mut Declaration) {
-    declaration.mode = Mode::Smoke;
-    declaration.timing = declaration.level.smoke_timing();
 }
 
 /// The profile mode `--profile` selects: `None` without it, [`ProfileMode::Both`]
@@ -236,7 +215,7 @@ pub fn profile(arguments: &[String]) -> Result<Option<ProfileMode>, String> {
     Ok(found)
 }
 
-/// Refuses any argument that is neither a shared level flag, with
+/// Refuses any argument that is neither a shared flag, with
 /// `--profile`'s optional mode, nor one of `valued` and `switches`.
 ///
 /// # Errors
@@ -261,73 +240,6 @@ pub fn known(arguments: &[String], valued: &[&str], switches: &[&str]) -> Result
         .collect();
     let switches: Vec<&str> = SWITCHES.iter().chain(switches).copied().collect();
     flags::known(&rest, valued, &switches)
-}
-
-/// Runs a plan: seals its declaration, samples the host, runs the workload
-/// under the shared lifecycle, publishes the record, prints the report, and
-/// returns the verdict's exit code. A record that cannot be published exits
-/// 2 and is kept under the run's artifacts directory instead.
-pub async fn execute(plan: Plan, root: &Path, profile: Option<ProfileMode>) -> u8 {
-    let Plan {
-        declaration,
-        mut workload,
-    } = plan;
-    let history = match declaration.mode {
-        Mode::Full => LOCAL_DIRECTORY,
-        Mode::Smoke => SMOKE_DIRECTORY,
-    };
-    let artifacts = root
-        .join(history)
-        .join(declaration.engine.name())
-        .join(&declaration.experiment)
-        .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
-    let interrupt = CancellationToken::new();
-    let interrupted = interrupt.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("interrupted: stopping admission and draining");
-            interrupted.cancel();
-        }
-    });
-    let options = Options {
-        artifacts: artifacts.clone(),
-        profile: profile.map(|mode| Profiling {
-            mode,
-            program: PathBuf::from(SAMPLY),
-            symbols: root.join(SYMBOLS),
-        }),
-        interrupt,
-        setup_spent: std::time::Duration::ZERO,
-    };
-    let record = run(
-        declaration.seal(),
-        workload.as_mut(),
-        HostLoad::sample,
-        &options,
-    )
-    .await;
-    println!("{}", record.render());
-    match record.publish(root) {
-        Ok(path) => {
-            println!("record: {}", path.display());
-            record.exit_code()
-        }
-        Err(error) => {
-            eprintln!("INVALID: {error}");
-            let salvage = artifacts.join("unpublished-record.json");
-            let kept = std::fs::create_dir_all(&artifacts).and_then(|()| {
-                std::fs::write(
-                    &salvage,
-                    serde_json::to_vec_pretty(&record).unwrap_or_default(),
-                )
-            });
-            match kept {
-                Ok(()) => eprintln!("the unpublished record is kept at {}", salvage.display()),
-                Err(error) => eprintln!("the unpublished record could not be kept: {error}"),
-            }
-            Verdict::Invalid.exit_code()
-        }
-    }
 }
 
 /// Reads a persisted record and returns its report: an L1 sweep record's

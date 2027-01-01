@@ -437,7 +437,7 @@ impl Workload for EngineBench {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wyrd_capacity::experiment::{Level, Repetition};
+    use wyrd_capacity::experiment::Repetition;
 
     use super::{EngineBench, Executed, declare, selected};
     use crate::verification::tests::base;
@@ -474,7 +474,7 @@ mod tests {
     /// selection is accepted.
     #[test]
     fn engine_steps_are_their_own_experiment() {
-        let declaration = declare(base(Level::One));
+        let declaration = declare(base());
         let ids: Vec<&str> = declaration.steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -568,7 +568,6 @@ mod tests {
             );
             assert_eq!(selected(&arguments), Ok(true));
             let context = crate::levels::Context {
-                level: Level::One,
                 arguments: &arguments,
                 root: std::path::Path::new("."),
             };

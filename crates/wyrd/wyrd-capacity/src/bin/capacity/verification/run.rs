@@ -1464,6 +1464,7 @@ impl Bench {
             sent: direct.sent + background.sent,
             completed: answered,
             missed: direct.missed + background.missed,
+            capped: None,
             lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
         });
         population.validate(&mut repetition, "measured");
@@ -2220,6 +2221,7 @@ fn set_arrivals(repetition: &mut Repetition, measured: &Measured, pace: Pace, wi
         sent,
         completed: acknowledged,
         missed: scheduled.saturating_sub(sent),
+        capped: None,
         lateness_p99_us: Reading::percentile(&lateness, 0.99, 1.0).value,
     });
     set_late(repetition, measured);

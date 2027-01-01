@@ -32,7 +32,7 @@ use uuid::Uuid;
 use wyrd_benchmark::Distribution;
 use wyrd_capacity::capacity::{Expected, NANOS_PER_MS, Population, Usage, Window, release_binary};
 use wyrd_capacity::experiment::{
-    Arrivals, ExperimentError, Phase, Reading, Repetition, Step, Workload,
+    Arrivals, ExperimentError, Lateness, Phase, Reading, Repetition, Step, Workload,
 };
 use wyrd_capacity::gateway_upstream::{FIXTURE_ROOT, PacedUpstream, Pacing};
 use wyrd_capacity::release_server::{LocalServer, Metrics};
@@ -202,7 +202,8 @@ impl Samples {
             scheduled: driven.scheduled,
             sent: driven.sent,
             completed: self.completion_us.len() as u64,
-            missed: driven.missed + driven.capped,
+            missed: driven.missed,
+            capped: Some(driven.capped),
             lateness_p99_us: Reading::percentile(&driven.lateness_us, 0.99, 1.0).value,
         })
     }
@@ -336,28 +337,54 @@ impl Durable {
 /// What settling after arrivals stopped found.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Drain {
-    /// Seconds it waited.
+    /// Seconds from the admission stop until the last read answered, the
+    /// calls then in flight included.
     pub seconds: f64,
-    /// Active calls plus pending outbox items left when it ended: zero when
-    /// it settled, positive when [`DRAIN_LIMIT`] passed first.
+    /// Active calls plus pending outbox items that read found: positive
+    /// only when [`DRAIN_LIMIT`] passed first.
     pub remaining: f64,
 }
 
+impl Drain {
+    /// Whether everything settled within [`DRAIN_LIMIT`] of the admission
+    /// stop; a read finding nothing left after it proves no such thing.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.remaining <= 0.0 && self.seconds <= DRAIN_LIMIT.as_secs_f64()
+    }
+}
+
 /// Waits until no gateway call is active and every outbox is empty, or
-/// [`DRAIN_LIMIT`] passes.
+/// [`DRAIN_LIMIT`] passes since `stop`, when arrivals stopped.
 ///
 /// # Errors
 ///
 /// Returns scrape failures.
-pub async fn settle(server: &LocalServer) -> Result<Drain> {
-    let started = Instant::now();
-    loop {
+pub async fn settle(server: &LocalServer, stop: Instant) -> Result<Drain> {
+    drain_since(stop.into(), || async {
         let metrics = server.metrics().await?;
-        let busy =
-            metrics.sum("wyrd_gateway_active_calls", &[]) + metrics.sum("outbox_pending", &[]);
-        if busy <= 0.0 || started.elapsed() >= DRAIN_LIMIT {
+        Ok(metrics.sum("wyrd_gateway_active_calls", &[]) + metrics.sum("outbox_pending", &[]))
+    })
+    .await
+}
+
+/// Reads `outstanding` every [`POLL`] until it finds nothing or
+/// [`DRAIN_LIMIT`] passed since `stop`.
+///
+/// # Errors
+///
+/// Returns a failed read.
+async fn drain_since<F, Fut>(stop: tokio::time::Instant, mut outstanding: F) -> Result<Drain>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<f64>>,
+{
+    loop {
+        let busy = outstanding().await?;
+        let elapsed = stop.elapsed();
+        if busy <= 0.0 || elapsed >= DRAIN_LIMIT {
             return Ok(Drain {
-                seconds: started.elapsed().as_secs_f64(),
+                seconds: elapsed.as_secs_f64(),
                 remaining: busy.max(0.0),
             });
         }
@@ -525,6 +552,12 @@ impl Observed {
             repetition
                 .invalid
                 .push("no call was sent in the window".to_owned());
+        }
+        if let Some(driven) = &samples.offered {
+            match Lateness::of_micros(&driven.lateness_us) {
+                Ok(lateness) => repetition.lateness = Some(lateness),
+                Err(error) => repetition.invalid.push(format!("send lateness: {error}")),
+            }
         }
         repetition.invalid.extend(integrity.unwritten());
         if integrity.shed > 0.0 && !integrity.reset {
@@ -723,7 +756,7 @@ impl Overhead {
             let stop = Instant::now() + window;
             let samples = drive(tenant, &traffic, clients, self.pace, stop).await?;
             self.owed.extend(samples.answered.iter().map(owe));
-            let drain = settle(server).await?;
+            let drain = settle(server, stop).await?;
             warmed(&samples, drain)?;
             return Ok(Repetition::default());
         }
@@ -742,7 +775,7 @@ impl Overhead {
         let samples = samples?;
         let backlog_peak = peak?.max(stopped.sum("outbox_pending", &[]));
         self.owed.extend(samples.answered.iter().map(owe));
-        let drain = settle(server).await?;
+        let drain = settle(server, stop).await?;
         let last = server.metrics().await?;
         let settled = settled(server, &last);
         let expected: Vec<Expected<'_>> = boundaries(shape.stream)
@@ -794,12 +827,13 @@ impl Overhead {
 ///
 /// # Errors
 ///
-/// Returns the calls that did not end validated, or what was left undrained.
+/// Returns the calls that did not end validated, or what was left undrained
+/// and how long the drain took.
 fn warmed(samples: &Samples, drain: Drain) -> Result<()> {
-    if samples.error_count() > 0 || drain.remaining > 0.0 {
+    if samples.error_count() > 0 || !drain.settled() {
         return Err(format!(
-            "the warmup's own work was wrong: errors {:?}, {} items undrained",
-            samples.errors, drain.remaining
+            "the warmup's own work was wrong: errors {:?}, {} items undrained after {:.1}s",
+            samples.errors, drain.remaining, drain.seconds
         )
         .into());
     }
@@ -1047,10 +1081,7 @@ async fn paced(lanes: Vec<Caller>, traffic: &Arc<Traffic>, rate: f64, stop: Inst
         );
         async move {
             // A slot is held for every open call, so a lane is always free.
-            let lane = lanes.lock().unwrap_or_else(PoisonError::into_inner).pop();
-            let Some(caller) = lane else {
-                return;
-            };
+            let caller = lanes.lock().unwrap_or_else(PoisonError::into_inner).pop()?;
             let (sequence, timed) = traffic.call(&caller).await;
             samples
                 .lock()
@@ -1060,6 +1091,7 @@ async fn paced(lanes: Vec<Caller>, traffic: &Arc<Traffic>, rate: f64, stop: Inst
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(caller);
+            Some(timed.sent.into())
         }
     })
     .await;
@@ -1093,6 +1125,11 @@ async fn upstreams() -> std::io::Result<[PacedUpstream; 2]> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::Semaphore;
+    use tokio::task::JoinSet;
 
     use wyrd_benchmark::{
         BenchmarkSnapshot, Distribution, HistogramUnit, IntervalSeries, Method, MetricSnapshot,
@@ -1106,10 +1143,10 @@ mod tests {
     use super::{
         BUFFERED, Drain, Integrity, OUTBOX_STAGE_SECONDS, OUTBOX_STAGES, OUTBOX_WRITE_SECONDS,
         Observed, PHASE_SECONDS, PHASES, QUEUE_DELAY_SECONDS, STREAM_END, STREAM_HEAD, Samples,
-        WAIT_SECONDS, WAITS,
+        WAIT_SECONDS, WAITS, drain_since,
     };
     use crate::cases::Category;
-    use crate::gateway::schedule::Driven;
+    use crate::gateway::schedule::{Driven, Schedule, open_loop};
     use crate::summary::{self, CaseRecord};
     use crate::sweep::print_summary;
     use crate::tests::{case_record, saved_sweep};
@@ -1669,8 +1706,8 @@ mod tests {
         assert_eq!(held.verdict, Verdict::Valid, "{:?}", held.reasons);
         for (late, missed, capped, reason) in [
             (5_001, 0, 0, "send-lateness p99 5001"),
-            (0, 1, 0, "1 of 1001 scheduled arrivals were never sent"),
-            (0, 0, 1, "1 of 1001 scheduled arrivals were never sent"),
+            (0, 1, 0, "were never sent (1 missed, 0 capped,"),
+            (0, 0, 1, "were never sent (0 missed, 1 capped,"),
         ] {
             let record = paced(late, missed, capped).await;
             assert_eq!(record.verdict, Verdict::Invalid, "{reason}");
@@ -1679,6 +1716,129 @@ mod tests {
                 "{reason}: {:?}",
                 record.reasons
             );
+            let root = tempfile::tempdir().expect("root");
+            let report = crate::levels::report(&saved(root.path(), "case.json", &record))
+                .expect("regenerates");
+            assert!(
+                report.contains(&format!(
+                    "repetition 2 arrivals: {} scheduled, 1000 sent, 1000 completed, {missed} missed, {capped} capped, lateness p99 {late} µs",
+                    1_000 + missed + capped
+                )),
+                "{report}"
+            );
+        }
+    }
+
+    /// The sent-arrival lateness distribution survives the saved case file
+    /// and its regenerated report: a window whose sends ran 1 ms late but
+    /// for the slowest 4% reads every one back from its kept histogram.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the distribution is lost or misread.
+    #[tokio::test(start_paused = true)]
+    async fn the_lateness_distribution_survives_a_saved_case() {
+        let record = case("buffered-1kib-capture-metadata.c64", |window| {
+            let mut lateness_us = vec![1_000; 960];
+            lateness_us.resize(1_000, 4_000);
+            window.samples.offered = Some(Driven {
+                scheduled: 1_000,
+                sent: 1_000,
+                lateness_us,
+                ..Driven::default()
+            });
+        })
+        .await;
+        let root = tempfile::tempdir().expect("root");
+        let path = saved(root.path(), "case.json", &record);
+        let read = summary::read_case(&path).expect("reads");
+        let window = &read.record.expect("record").steps[0].repetitions[1];
+        let lateness = window.lateness.as_ref().expect("a kept histogram");
+        let counts: Vec<u64> = lateness.buckets.0.iter().map(|[_, count]| *count).collect();
+        assert_eq!(counts, [960, 40], "{lateness:?}");
+        let report = crate::levels::report(&path).expect("regenerates");
+        let line = report
+            .lines()
+            .find(|line| line.contains("repetition 2 send lateness: n 1000, p50 "))
+            .expect("the distribution");
+        assert!(line.contains(", max "), "{line}");
+    }
+
+    /// An arrival whose wake is on time but whose request starts more than
+    /// 5 ms later, held up in its own task, is late: lateness runs to the
+    /// request, so the window and case are INVALID.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the delay before a request is not charged.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_delayed_after_an_on_time_wake_invalidates_the_case() {
+        for (delay_ms, verdict) in [(5, Verdict::Valid), (6, Verdict::Invalid)] {
+            let driven = open_loop(
+                &Schedule::new(vec![(100.0, Duration::from_secs(10))]),
+                tokio::time::Instant::now(),
+                Arc::new(Semaphore::new(64)),
+                64,
+                &Mutex::new(JoinSet::new()),
+                |_| async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Some(tokio::time::Instant::now())
+                },
+            )
+            .await;
+            assert_eq!((driven.sent, driven.missed, driven.capped), (1_000, 0, 0));
+            let record = case("buffered-1kib-capture-metadata.c64", move |window| {
+                window.samples.offered = Some(driven.clone());
+            })
+            .await;
+            assert_eq!(
+                record.verdict, verdict,
+                "{delay_ms} ms: {:?}",
+                record.reasons
+            );
+        }
+    }
+
+    /// A drain runs from the admission stop: calls still in flight then and
+    /// the outbox behind them both count, and one over 60 s invalidates the
+    /// case even when the read that ends it finds nothing left.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a drain's length or the case verdict is wrong.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_runs_from_the_admission_stop_and_expires_at_its_limit() {
+        for (calls_s, outbox_s, scrape_s, drained, remaining, verdict) in [
+            (7, 0, 0, 7.0, 0.0, Verdict::Valid),
+            (7, 5, 0, 12.0, 0.0, Verdict::Valid),
+            (61, 0, 0, 61.0, 0.0, Verdict::Invalid),
+            (7, 54, 0, 60.0, 9.0, Verdict::Invalid),
+            (0, 0, 61, 61.0, 0.0, Verdict::Invalid),
+        ] {
+            let stop = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(calls_s)).await;
+            let empty = stop + Duration::from_secs(calls_s + outbox_s);
+            let drain = drain_since(stop, || async {
+                tokio::time::sleep(Duration::from_secs(scrape_s)).await;
+                Ok(if tokio::time::Instant::now() < empty {
+                    9.0
+                } else {
+                    0.0
+                })
+            })
+            .await
+            .expect("drains");
+            assert!((drain.seconds - drained).abs() < 0.2, "{drain:?}");
+            assert!(
+                (drain.remaining - remaining).abs() < f64::EPSILON,
+                "{drain:?}"
+            );
+            assert_eq!(drain.settled(), verdict == Verdict::Valid, "{drain:?}");
+            let record = case("buffered-1kib-capture-metadata.c64", move |window| {
+                window.drain = drain;
+            })
+            .await;
+            assert_eq!(record.verdict, verdict, "{drain:?}: {:?}", record.reasons);
         }
     }
 

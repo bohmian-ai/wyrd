@@ -65,14 +65,16 @@ impl Schedule {
 pub struct Driven {
     /// Arrivals scheduled.
     pub scheduled: u64,
-    /// Arrivals sent.
+    /// Arrivals whose request started.
     pub sent: u64,
-    /// Arrivals dropped for being more than [`MISS_AFTER`] late, or for
-    /// waking at or after the schedule's end, when measurement stopped.
+    /// Arrivals dropped for waking more than [`MISS_AFTER`] late, or at or
+    /// after the schedule's end, when measurement stopped, and launched ones
+    /// that ended without starting a request.
     pub missed: u64,
     /// Arrivals dropped because every in-flight slot was held.
     pub capped: u64,
-    /// Send lateness of each sent arrival, microseconds.
+    /// How long after its scheduled instant each sent arrival's request
+    /// started, microseconds.
     pub lateness_us: Vec<u64>,
     /// Most calls open at once.
     pub peak_in_flight: usize,
@@ -82,7 +84,10 @@ pub struct Driven {
 /// never waiting on a response: each sent arrival runs in `calls`, the
 /// measurement's owned task set, and holds one of `slots` (sized `cap`)
 /// until the future `launch` returns for it completes; an arrival whose
-/// wake comes at or after the schedule's end is missed, never sent. Returns
+/// wake comes at or after the schedule's end is missed, never sent. That
+/// future resolves with the instant its request started, or `None` when it
+/// started none: lateness runs to there, so task scheduling and request
+/// preparation count, and an arrival that started none is missed. Returns
 /// once every sent call has completed. Dropping the future stops launching at once;
 /// calls still in flight stay in `calls` for their owner to abort and join.
 pub async fn open_loop<F, Fut>(
@@ -95,9 +100,11 @@ pub async fn open_loop<F, Fut>(
 ) -> Driven
 where
     F: FnMut(Planned) -> Fut,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = Option<Instant>> + Send + 'static,
 {
     let mut driven = Driven::default();
+    let mut launched = 0;
+    let lateness = Arc::new(Mutex::new(Vec::new()));
     let end = start
         + schedule
             .segments
@@ -119,18 +126,27 @@ where
             continue;
         };
         driven.peak_in_flight = driven.peak_in_flight.max(cap - slots.available_permits());
-        driven.lateness_us.push(micros(late));
-        driven.sent += 1;
+        launched += 1;
         let call = launch(planned);
+        let lateness = Arc::clone(&lateness);
         let mut calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
         while calls.try_join_next().is_some() {}
         calls.spawn(async move {
-            call.await;
+            if let Some(sent) = call.await {
+                lateness
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(micros(sent.saturating_duration_since(at)));
+            }
             drop(slot);
         });
     }
     let cap = u32::try_from(cap).unwrap_or(u32::MAX);
     let _all = slots.acquire_many(cap).await;
+    driven.lateness_us =
+        std::mem::take(&mut *lateness.lock().unwrap_or_else(PoisonError::into_inner));
+    driven.sent = driven.lateness_us.len() as u64;
+    driven.missed += launched - driven.sent;
     driven
 }
 
@@ -167,10 +183,12 @@ mod tests {
             |planned| {
                 let done = Arc::clone(&done);
                 async move {
+                    let sent = Instant::now();
                     if planned.index == 98 {
                         tokio::time::advance(Duration::from_millis(25)).await;
                     }
                     done.fetch_add(1, Ordering::SeqCst);
+                    Some(sent)
                 }
             },
         )
@@ -207,8 +225,9 @@ mod tests {
                 launched.fetch_add(1, Ordering::Relaxed);
                 let held = Arc::clone(&live);
                 async move {
-                    std::future::pending::<()>().await;
+                    let sent = std::future::pending().await;
                     drop(held);
+                    sent
                 }
             },
         );
@@ -225,6 +244,35 @@ mod tests {
             .shutdown()
             .await;
         assert_eq!(Arc::strong_count(&live), 1, "no call outlives the join");
+    }
+
+    /// A launched arrival that ends without starting a request, by
+    /// returning or by panicking, is missed and never counted sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an arrival without a request counts as sent.
+    #[tokio::test(start_paused = true)]
+    async fn an_arrival_that_starts_no_request_is_missed() {
+        let calls = Mutex::new(JoinSet::new());
+        let schedule = Schedule::new(vec![(100.0, Duration::from_millis(100))]);
+        let driven = open_loop(
+            &schedule,
+            Instant::now(),
+            Arc::new(Semaphore::new(10)),
+            10,
+            &calls,
+            |planned| async move {
+                assert_ne!(planned.index, 3, "this call panics before its request");
+                (planned.index != 4).then(Instant::now)
+            },
+        )
+        .await;
+        assert_eq!(
+            (driven.scheduled, driven.sent, driven.missed, driven.capped),
+            (10, 8, 2, 0)
+        );
+        assert_eq!(driven.lateness_us, [0; 8]);
     }
 
     /// Open-loop arrivals keep the offered rate whatever responses do,
@@ -260,7 +308,11 @@ mod tests {
         runtime.block_on(async {
             let calls = Mutex::new(JoinSet::new());
             let schedule = Schedule::new(vec![(100.0, Duration::from_secs(1))]);
-            let slow = || async { tokio::time::sleep(Duration::from_secs(5)).await };
+            let slow = || async {
+                let sent = Instant::now();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Some(sent)
+            };
             let driven = open_loop(
                 &schedule,
                 Instant::now(),
@@ -305,14 +357,17 @@ mod tests {
                     if planned.index == 10 {
                         std::thread::sleep(Duration::from_millis(60));
                     }
-                    async {}
+                    async { Some(Instant::now()) }
                 },
             )
             .await;
             assert_eq!(driven.scheduled, 100);
             assert!(driven.missed >= 30, "{driven:?}");
             assert_eq!(driven.sent + driven.missed + driven.capped, 100);
-            assert!(driven.lateness_us.iter().all(|late| *late <= 20_000));
+            assert!(
+                driven.lateness_us.iter().any(|late| *late >= 50_000),
+                "the stalled arrival's own request start is late: {driven:?}"
+            );
         });
     }
 }

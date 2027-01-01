@@ -2180,7 +2180,9 @@ mod tests {
     }
 
     /// A record that cannot be kept is INVALID with no reference, and one
-    /// kept after its persist allowance is INVALID with its reference.
+    /// kept after its persist allowance is INVALID with its reference: the
+    /// case file, written VALID before that was known, is then reported
+    /// INVALID for the overrun and refused by a comparison.
     #[test]
     fn persistence_failures_invalidate_the_row() {
         let case = Category::Gateway.routine()[0];
@@ -2217,6 +2219,26 @@ mod tests {
         let sweep = sweep(Category::Gateway, &[], root.path());
         std::fs::create_dir_all(&sweep.directory).expect("directory");
         sweep.keep_case("01.json", &valid).expect("kept");
+        let file = sweep.directory.join("01.json");
+        let swept = |seconds: f64| {
+            let entry = summary::entry(&case, &valid, Ok(("01.json".to_owned(), seconds)), 20);
+            sweep
+                .keep_sweep(&sweep.record(Utc::now(), vec![entry]))
+                .expect("kept");
+            summary::report(&file).expect("reads").expect("a case")
+        };
+        let report = swept(0.1);
+        assert!(report.contains("\nVerdict: VALID\n"), "{report}");
+        let report = swept(25.5);
+        assert!(
+            report.contains("\nVerdict: INVALID\n- persisting the case record took 25.5s, over its 20s allowance\n"),
+            "{report}"
+        );
+        assert!(
+            summary::compare(&file, &file)
+                .expect_err("an INVALID case never compares")
+                .contains("is INVALID")
+        );
         assert!(
             sweep.keep_case("01.json", &valid).is_err(),
             "never overwritten"

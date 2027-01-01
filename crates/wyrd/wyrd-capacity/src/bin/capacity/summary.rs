@@ -153,10 +153,12 @@ impl CaseRecord {
         }
     }
 
-    /// Sets the engine record's persistence time from the entry naming the
-    /// case file at `path` in the sweep record beside it: keeping a case
-    /// record is timed only once it is written, so its sweep entry holds
-    /// that time. It stays unavailable without such an entry.
+    /// Applies the final disposition of the entry naming the case file at
+    /// `path` in the sweep record beside it: keeping a case record is timed
+    /// and judged only once it is written, so its sweep entry holds that
+    /// time, and a case the sweep does not hold VALID is INVALID here too,
+    /// for the entry's reasons. Without such an entry the time stays
+    /// unavailable and the verdict is the record's own.
     fn persisted(&mut self, path: &Path) {
         let name = path.file_name().and_then(|name| name.to_str());
         let sweep = path.parent().map(|directory| directory.join(SWEEP_FILE));
@@ -167,12 +169,18 @@ impl CaseRecord {
                 .cases
                 .iter()
                 .find(|entry| entry.record.as_deref() == Some(name))
-            && let Some(lifecycle) = self
+        {
+            if entry.status != CaseStatus::Valid {
+                self.verdict = Verdict::Invalid;
+                self.reasons.clone_from(&entry.reasons);
+            }
+            if let Some(lifecycle) = self
                 .record
                 .as_mut()
                 .and_then(|record| record.lifecycle.as_mut())
-        {
-            lifecycle.persist_seconds = entry.persist_seconds;
+            {
+                lifecycle.persist_seconds = entry.persist_seconds;
+            }
         }
     }
 }
@@ -851,7 +859,7 @@ fn glossary(category: Option<Category>) -> String {
         Some(Category::Gateway) => lines.extend([
             "- **Added overhead p99**: per model call, the server's time from handler entry until the answer is handed off (a buffered response, or a stream's first bytes), less the time the call waited on the model provider: what the gateway adds on top of the provider. Network and client time are excluded.",
             "- **Final frame overhead p99**: streams only: the same time until the stream's last frame is handed off, less all of its provider waits, so a fast start cannot hide a slow relay.",
-            "- **Peak backlog**: the most records waiting for the server's background writer at any one-second sample of the three windows. **Longest drain**: the longest any window took, once its calls stopped, until no call was active and no record was waiting.",
+            "- **Peak backlog**: the most records waiting for the server's background writer at any one-second sample of the three windows. **Longest drain**: the longest any window took, from when it stopped starting calls, until no call was active and no record was waiting.",
         ]),
         Some(Category::BifrostWrites) => lines.extend([
             "- **Headline latency**, *durable ACK p99*: per write request, the server's time from its gRPC handler entry until the rows are durably acknowledged (Gate's acknowledgement for native writes, the export response for OTLP): when the rows are safe to call stored. Network and client time are excluded.",
@@ -1189,7 +1197,10 @@ fn comparable(path: &Path) -> Result<Option<Vec<CaseRecord>>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| fail(error.to_string()))?;
     let cases = match parse(&text).map_err(fail)? {
         None => return Ok(None),
-        Some(Saved::Case(case)) => vec![*case],
+        Some(Saved::Case(mut case)) => {
+            case.persisted(path);
+            vec![*case]
+        }
         Some(Saved::Sweep(sweep)) => {
             let directory = path.parent().unwrap_or(Path::new("."));
             sweep
@@ -1265,8 +1276,8 @@ pub fn compare(before: &Path, after: &Path) -> Result<Option<String>, String> {
     Ok(Some(out))
 }
 
-/// Reads the case record at `path`, with its engine record's persistence
-/// time from the sweep record beside it.
+/// Reads the case record at `path`, with its persistence time and final
+/// disposition from the sweep record beside it.
 ///
 /// # Errors
 ///

@@ -13,6 +13,7 @@
 //! current scope are read per call.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -34,7 +35,7 @@ use wyrd_client::transport::trace::{benchmark_cohort, benchmark_headers};
 use wyrd_client::{Bifrost, Gateway, GlobalConfig, Principals, WyrdClient};
 use wyrd_spec::auth::CreateServicePrincipalRequest;
 
-use crate::gateway::Result;
+use crate::gateway::{LARGE_BYTES, Result};
 
 /// The builtin role whose gateway invoke scope covers every model.
 const INVOKER_ROLE: &str = "editor";
@@ -219,7 +220,7 @@ impl Caller {
     /// # Errors
     ///
     /// Returns the URL or header construction failure.
-    fn at(http: Client, base: &str, key: &SecretString) -> Result<Self> {
+    pub(super) fn at(http: Client, base: &str, key: &SecretString) -> Result<Self> {
         let mut bearer = HeaderValue::try_from(format!("Bearer {}", key.expose_secret()))?;
         bearer.set_sensitive(true);
         let mut headers = HeaderMap::with_capacity(2);
@@ -570,9 +571,17 @@ const CONTENT: &[Step] = &[
 /// Path of a buffered answer's total token usage.
 const TOTAL_TOKENS: &[Step] = &[Step::Key("usage"), Step::Key("total_tokens")];
 
-/// Validates a buffered answer: a completion with one choice of
-/// `content_bytes` content bytes, starting with `marker` when one is given,
-/// and usage.
+/// The text every marked buffered answer's content holds after its marker,
+/// as long as the longest one.
+static PROSE: LazyLock<String> = LazyLock::new(|| gateway_upstream::prose(LARGE_BYTES));
+
+/// The content of every stream data event carrying a choice.
+const CHUNK_CONTENT: &str = "x";
+
+/// Validates a buffered answer: a completion whose first choice has
+/// `content_bytes` content bytes, and usage. When a `marker` is given the
+/// content must be exactly the upstream's answer to that call: its marker,
+/// then [`PROSE`].
 ///
 /// The whole answer is read under a decoded value's rules, but only the
 /// content and the usage total are kept, the content borrowed unless it
@@ -589,6 +598,11 @@ pub fn buffered(bytes: &[u8], content_bytes: usize, marker: Option<&str>) -> Out
     }
     if marker.is_some_and(|marker| !content.starts_with(marker)) {
         return Outcome::Failed("another call's answer".to_owned());
+    }
+    if marker.is_some_and(|marker| {
+        content.as_bytes().get(marker.len()..) != PROSE.as_bytes().get(marker.len()..content_bytes)
+    }) {
+        return Outcome::Failed("corrupted buffered content".to_owned());
     }
     if !matches!(total, Some(Leaf::U64(_))) {
         return Outcome::Failed("buffered answer has no usage".to_owned());
@@ -629,8 +643,10 @@ impl EventReader {
     ///
     /// # Errors
     ///
-    /// Returns why the stream is wrong: an in-band error, a frame after
-    /// `[DONE]`, an event of another call, or a data line that is not JSON.
+    /// Returns why the stream is wrong: an in-band error, an event of
+    /// another call, a data line that is not JSON, a choice whose content or
+    /// finish is not the upstream's, or a frame out of order: choices up to
+    /// the one finishing with `stop`, one usage event, then `[DONE]`.
     pub fn push(
         &mut self,
         bytes: &[u8],
@@ -648,6 +664,9 @@ impl EventReader {
                     return Err("data after [DONE]".to_owned());
                 }
                 if data == "[DONE]" {
+                    if !self.usage {
+                        return Err("[DONE] before the usage event".to_owned());
+                    }
                     self.done = true;
                     continue;
                 }
@@ -661,12 +680,30 @@ impl EventReader {
                 {
                     return Err("another call's stream event".to_owned());
                 }
-                if let Some(choice) = frame["choices"].get(0) {
-                    self.chunks += 1;
-                    self.finished |= choice["finish_reason"] == "stop";
-                    arrivals.push(Instant::now());
+                let choices = frame["choices"].as_array().map(Vec::as_slice);
+                match choices {
+                    Some([choice]) => {
+                        if self.finished {
+                            return Err("a choice after its `stop` finish".to_owned());
+                        }
+                        if choice["delta"]["content"] != CHUNK_CONTENT {
+                            return Err("wrong stream chunk content".to_owned());
+                        }
+                        self.finished = choice["finish_reason"] == "stop";
+                        if !self.finished && !choice["finish_reason"].is_null() {
+                            return Err("a stream finish other than `stop`".to_owned());
+                        }
+                        self.chunks += 1;
+                        arrivals.push(Instant::now());
+                    }
+                    Some([]) if frame["usage"]["total_tokens"].is_u64() => {
+                        if !self.finished || self.usage {
+                            return Err("a usage event out of order".to_owned());
+                        }
+                        self.usage = true;
+                    }
+                    _ => return Err("an unexpected stream event".to_owned()),
                 }
-                self.usage |= frame["usage"]["total_tokens"].is_u64();
             }
         }
         Ok(())
@@ -772,6 +809,73 @@ mod tests {
                 .push(stream.as_bytes(), &mut Vec::new())
                 .is_err()
         );
+    }
+
+    /// A marked answer corrupted without changing its marker, its length or
+    /// its event count is wrong: one altered byte of buffered content, one
+    /// stream chunk's altered or missing content, and a stream whose frames
+    /// arrive out of order around its `stop` finish and usage.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a corrupted answer is accepted.
+    #[test]
+    fn corrupted_answers_are_wrong_at_the_same_marker_length_and_count() {
+        let content = format!("{}{}", marker(7), &gateway_upstream::prose(1_024)[8..]);
+        let judged = |content: &str| {
+            let mut answer = gateway_upstream::sized_completion(1_024);
+            answer["choices"][0]["message"]["content"] = Value::from(content);
+            buffered(answer.to_string().as_bytes(), 1_024, Some(&marker(7)))
+        };
+        assert_eq!(judged(&content), Outcome::Answered);
+        for at in [8, 600, 1_023] {
+            let mut corrupted = content.clone();
+            corrupted.replace_range(at..=at, "#");
+            assert_eq!(
+                judged(&corrupted),
+                Outcome::Failed("corrupted buffered content".to_owned()),
+                "byte {at}"
+            );
+        }
+
+        let frames = gateway_upstream::chat_event_frames(&marker(7), 4);
+        let streamed = |frames: &[String]| {
+            let mut reader = EventReader::of(Some(&marker(7)));
+            match reader.push(frames.concat().as_bytes(), &mut Vec::new()) {
+                Ok(()) => reader.finish(4),
+                Err(problem) => Outcome::Failed(problem),
+            }
+        };
+        assert_eq!(streamed(&frames), Outcome::Answered);
+        let edited = |from: &str, to: &str| {
+            let mut frames = frames.clone();
+            assert!(frames[1].contains(from), "{}", frames[1]);
+            frames[1] = frames[1].replace(from, to);
+            frames
+        };
+        let reordered = |order: [usize; 6]| order.map(|at| frames[at].clone()).to_vec();
+        for (frames, problem) in [
+            (
+                edited(r#""content":"x""#, r#""content":"y""#),
+                "wrong stream chunk content",
+            ),
+            (edited(r#""content":"x""#, ""), "wrong stream chunk content"),
+            (
+                edited(r#""finish_reason":null"#, r#""finish_reason":"length""#),
+                "a stream finish other than `stop`",
+            ),
+            (
+                reordered([0, 1, 3, 2, 4, 5]),
+                "a choice after its `stop` finish",
+            ),
+            (reordered([0, 1, 2, 4, 3, 5]), "a usage event out of order"),
+            (
+                reordered([0, 1, 2, 3, 5, 4]),
+                "[DONE] before the usage event",
+            ),
+        ] {
+            assert_eq!(streamed(&frames), Outcome::Failed(problem.to_owned()));
+        }
     }
 
     /// The former buffered predicate, over a decoded value.

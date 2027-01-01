@@ -1617,10 +1617,67 @@ pub struct Arrivals {
     pub sent: u64,
     /// Sent arrivals that completed.
     pub completed: u64,
-    /// Planned arrivals the driver never sent.
+    /// Planned arrivals the driver never sent, less any counted `capped`.
     pub missed: u64,
+    /// Planned arrivals never sent because every in-flight slot was held;
+    /// `None` when the driver does not tell them from `missed` ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped: Option<u64>,
     /// Send-lateness p99, microseconds.
     pub lateness_p99_us: Option<f64>,
+}
+
+/// The send-lateness histogram of one repetition's sent arrivals, written
+/// whole so a report regenerates the distribution from the record alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lateness {
+    /// The histogram's bounds, as [`wyrd_benchmark::Distribution::bounds`].
+    pub bounds: [u64; 3],
+    /// Its nonzero buckets, nanoseconds.
+    pub buckets: wyrd_benchmark::Buckets,
+}
+
+impl Lateness {
+    /// The histogram of `samples`, microseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns which sample is outside the histogram's duration range.
+    pub fn of_micros(samples: &[u64]) -> Result<Self, String> {
+        let nanos: Vec<u64> = samples
+            .iter()
+            .map(|sample| sample.saturating_mul(1_000))
+            .collect();
+        let distribution = wyrd_benchmark::Distribution::of_durations(&nanos)?;
+        Ok(Self {
+            bounds: distribution.bounds(),
+            buckets: distribution.buckets(),
+        })
+    }
+
+    /// The distribution as a report line: its count and nearest-rank
+    /// bucket bounds up to the largest, or why it cannot be read.
+    fn render(&self) -> String {
+        match wyrd_benchmark::Distribution::restore(self.bounds, &self.buckets) {
+            Err(error) => format!("unreadable: {error}"),
+            Ok(distribution) => {
+                let quantiles: Vec<String> = [
+                    ("p50", 0.5),
+                    ("p90", 0.9),
+                    ("p95", 0.95),
+                    ("p99", 0.99),
+                    ("max", 1.0),
+                ]
+                .iter()
+                .map(|(label, q)| {
+                    let reading = Reading::quantile(&distribution, *q, 1e3);
+                    format!("{label} {}", reading.cell("µs"))
+                })
+                .collect();
+                format!("n {}, {}", distribution.len(), quantiles.join(", "))
+            }
+        }
+    }
 }
 
 /// What a workload measured over one repetition (or warmup).
@@ -1651,6 +1708,10 @@ pub struct Repetition {
     pub metrics: BTreeMap<String, Reading>,
     /// Open-loop arrivals, for open-loop work.
     pub arrivals: Option<Arrivals>,
+    /// Every sent arrival's request-start lateness, for a driver that keeps
+    /// the whole distribution. Absent from older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lateness: Option<Lateness>,
     /// Reasons the workload found this repetition invalid.
     pub invalid: Vec<String>,
     /// Informative conditions, such as capture saturation; never verdicts.
@@ -1866,6 +1927,7 @@ impl Repetition {
                     sent: arrivals.iter().map(|a| a.sent).sum(),
                     completed: arrivals.iter().map(|a| a.completed).sum(),
                     missed: arrivals.iter().map(|a| a.missed).sum(),
+                    capped: arrivals.iter().map(|a| a.capped).sum(),
                     lateness_p99_us: arrivals
                         .iter()
                         .map(|a| a.lateness_p99_us)
@@ -3331,12 +3393,16 @@ fn repetition_reasons(repetition: &Repetition, validity: &Validity, mode: Mode) 
         Some(_) => {}
     }
     if let Some(arrivals) = repetition.arrivals {
-        if arrivals.missed > 0 {
+        let unsent = arrivals.missed + arrivals.capped.unwrap_or(0);
+        if unsent > 0 {
+            let split = arrivals.capped.map_or_else(String::new, |capped| {
+                format!("{} missed, {capped} capped, ", arrivals.missed)
+            });
             reasons.push(Reason::new(
                 "arrivals.missed",
                 format!(
-                    "{} of {} scheduled arrivals were never sent ({} sent, {} completed)",
-                    arrivals.missed, arrivals.scheduled, arrivals.sent, arrivals.completed
+                    "{unsent} of {} scheduled arrivals were never sent ({split}{} sent, {} completed)",
+                    arrivals.scheduled, arrivals.sent, arrivals.completed
                 ),
             ));
         }
@@ -4142,16 +4208,27 @@ impl Record {
                 if let Some(arrivals) = repetition.arrivals {
                     let _ = writeln!(
                         out,
-                        "  - repetition {} arrivals: {} scheduled, {} sent, {} completed, {} missed, lateness p99 {}",
+                        "  - repetition {} arrivals: {} scheduled, {} sent, {} completed, {} missed{}, lateness p99 {}",
                         index + 1,
                         arrivals.scheduled,
                         arrivals.sent,
                         arrivals.completed,
                         arrivals.missed,
+                        arrivals
+                            .capped
+                            .map_or_else(String::new, |capped| format!(", {capped} capped")),
                         arrivals.lateness_p99_us.map_or_else(
                             || "— not recorded".to_owned(),
                             |late| format!("{} µs", number(late))
                         )
+                    );
+                }
+                if let Some(lateness) = &repetition.lateness {
+                    let _ = writeln!(
+                        out,
+                        "  - repetition {} send lateness: {}",
+                        index + 1,
+                        lateness.render()
                     );
                 }
                 for observation in &repetition.observations {
@@ -4809,6 +4886,9 @@ mod tests {
         /// Real time each step's warmup blocks, so an external profiler
         /// started just before it is running when the paused clock races on.
         settle: Option<Duration>,
+        /// The artifacts directory under which each warmup waits for its
+        /// step's stand-in profiler to be interruptible.
+        ready: Option<PathBuf>,
         /// Why preparation fails, when set.
         unprepared: Option<String>,
         /// A file whose presence finish notes as the drain begins.
@@ -4824,6 +4904,7 @@ mod tests {
                 stall: Duration::ZERO,
                 interrupt: None,
                 settle: None,
+                ready: None,
                 unprepared: None,
                 watch: None,
             }
@@ -4864,6 +4945,20 @@ mod tests {
                 && let Some(settle) = self.settle
             {
                 std::thread::sleep(settle);
+            }
+            if phase == Phase::Warmup
+                && let Some(artifacts) = &self.ready
+            {
+                let capture = format!("cpu-server-{}.json.gz.ready", std::process::id());
+                let marker = artifacts.join("profiles").join(&step.id).join(capture);
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !marker.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the stand-in profiler never started"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             tokio::time::sleep(window + self.stall).await;
             self.script
@@ -5293,6 +5388,7 @@ Overloaded: do not compare languages here.
                         sent: 99,
                         completed: 99,
                         missed: 1,
+                        capped: None,
                         lateness_p99_us: Some(10.0),
                     });
                 }),
@@ -5306,6 +5402,7 @@ Overloaded: do not compare languages here.
                         sent: 100,
                         completed: 100,
                         missed: 0,
+                        capped: None,
                         lateness_p99_us: Some(5_000.1),
                     });
                 }),
@@ -5319,6 +5416,7 @@ Overloaded: do not compare languages here.
                         sent: 100,
                         completed: 100,
                         missed: 0,
+                        capped: None,
                         lateness_p99_us: Some(5_000.0),
                     });
                 }),
@@ -5369,6 +5467,7 @@ Overloaded: do not compare languages here.
                 sent: 97,
                 completed: 96,
                 missed: 3,
+                capped: None,
                 lateness_p99_us: Some(10.0),
             });
         }));
@@ -7173,7 +7272,7 @@ Overloaded: do not compare languages here.
         let silent = root.path().join("silent-profiler");
         std::fs::write(
             &silent,
-            "#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 0.02; done\n",
+            "#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 0.02 & wait $!; done\n",
         )
         .expect("script");
         let mut permissions = std::fs::metadata(&silent).expect("metadata").permissions();
@@ -7191,7 +7290,13 @@ Overloaded: do not compare languages here.
         };
         let run_with = |options: Options, repetition: Repetition| async move {
             let mut workload = Scripted::always(&repetition);
-            workload.settle = Some(Duration::from_millis(500));
+            match &options.profile {
+                Some(profile) if profile.program.ends_with("saving-profiler") => {
+                    workload.ready = Some(options.artifacts.clone());
+                }
+                Some(_) => workload.settle = Some(Duration::from_millis(500)),
+                None => {}
+            }
             execute(
                 declaration(),
                 &mut workload,
@@ -7265,7 +7370,7 @@ Overloaded: do not compare languages here.
             let symbols = artifacts.join("symbols");
             async move {
                 let mut workload = Scripted::always(&good());
-                workload.settle = Some(Duration::from_millis(500));
+                workload.ready = program.is_some().then(|| artifacts.clone());
                 workload.stall = stall;
                 workload.watch = Some(capture);
                 let options = Options {
@@ -7315,7 +7420,9 @@ Overloaded: do not compare languages here.
     /// writing artifacts under `artifacts`.
     async fn profiled_run(artifacts: &Path, program: &Path, mode: Option<ProfileMode>) -> Record {
         let mut workload = Scripted::always(&good());
-        workload.settle = Some(Duration::from_millis(500));
+        workload.ready = mode
+            .is_some_and(|mode| mode != ProfileMode::Heap)
+            .then(|| artifacts.to_path_buf());
         let options = Options {
             artifacts: artifacts.to_path_buf(),
             profile: mode.map(|mode| Profiling {

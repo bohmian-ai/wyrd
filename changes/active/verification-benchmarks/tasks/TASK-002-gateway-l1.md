@@ -162,8 +162,10 @@ job; no call, body or capture was wrong in any run.
    tests moved to `gateway/schedule.rs`, which L2 now uses. Exactly 5 ms p99
    lateness passes; more, or one missed or capped arrival, is INVALID. Pace
    alone is diagnostic in records and tables. Bare `--profile` captured server
-   and driver heaps. `samply` is not installed here: both CPU captures left a
-   note and changed no verdict. Symbolized CPU profiles remain unproven.
+   and driver heaps, which nobody has inspected: `pprof` is not installed here
+   (see [Round 1 repairs](#round-1-repairs)). Neither is `samply`: both CPU
+   captures left a note and changed no verdict. Symbolized CPU and heap
+   profiles remain unproven.
 6. **Deferred to Linux.** The five-case Fast and Full sweeps have not run.
 
 ### Remaining on Linux
@@ -173,3 +175,45 @@ job; no call, body or capture was wrong in any run.
 - Entry 1's unpaced Full readback of `buffered-64kib-capture-payload.c64` and
   `buffered-1kib-capture-metadata.c64`, within 150 s.
 - CPU profiles of the 64 KiB pair with `samply` installed.
+- `pprof` inspection of the server and driver heaps of that run: live and
+  cumulative bytes and objects, with symbols.
+
+### Round 1 repairs
+
+Every fix is in `wyrd-capacity`; no production crate changed. The functional
+runs above predate these repairs and were not repeated: the repairs are proved
+by focused tests only. A paced run may now report more lateness, because
+lateness includes the time before the request starts.
+
+| Finding | Repair | Regression test |
+|---|---|---|
+| 1. Lateness at the wake-up | `open_loop` measures from the scheduled instant to the instant each request starts. An arrival that starts no request is missed. | `a_request_delayed_after_an_on_time_wake_invalidates_the_case`: an on-time wake is VALID at 5 ms and INVALID at 6 ms. `an_arrival_that_starts_no_request_is_missed` |
+| 2. Arrival evidence discarded | The record keeps `missed` and `capped` apart and each window's lateness histogram. `capacity report` renders all three from the file. | `a_late_or_unsent_arrival_invalidates_a_paced_case`, `the_lateness_distribution_survives_a_saved_case` |
+| 3. Malformed answers accepted | Marked buffered content must match byte for byte. A stream needs exact chunk content, one `stop`, no later choice, then one usage event, then `[DONE]`. | `corrupted_answers_are_wrong_at_the_same_marker_length_and_count` |
+| 4. Drain missed client work | The drain and its 60 s limit run from the admission stop. New criterion `drained-in-time` fails a longer drain even when its last read finds nothing left. | `a_drain_runs_from_the_admission_stop_and_expires_at_its_limit`: delayed calls, delayed outbox, and an empty read after expiry |
+| 5. Late persistence ignored | Direct `report` and `compare` of a case file apply the status and reasons of its entry in the sweep record beside it. A case file moved away from its sweep has no such entry and keeps its own verdict. | `persistence_failures_invalidate_the_row`, extended to both readers |
+
+Two further defects were found and fixed:
+
+- L2 `capacity` markers held parentheses, which the fixture does not echo, so
+  marker checking from Round 0 would have refused every buffered L2 answer.
+  `contention_markers_come_back_in_every_answer` covers it against the real
+  fixture.
+- Two profiler tests failed intermittently. The stand-in profiler's shell could
+  lose the interrupt (3 of 1,099 tries; 0 of 1,121 after the fix), and the test
+  guessed its startup at 500 ms. It now waits for the stand-in to report ready.
+
+**Heap inspection: not done.** `go`, `pprof` and `samply` are not on the path,
+and `mise which` finds neither `pprof` nor `go`. The captures in
+`target/benchmarks/l1/gateway/20270101t133111880z/` are the server's
+(217,607 bytes) and the driver's (38,958 bytes). Their contents are unverified,
+so this is deferred to Linux with the CPU profiles.
+
+Checks:
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked -p wyrd-capacity -p wyrd-dev-fixtures -E 'not test(pg_)'` | 258 passed, 8 skipped |
+| `cargo nextest run --locked -p wyrd-capacity -E 'test(profil)' --stress-count 15` | 15 of 15 iterations passed |
+| `cargo clippy --locked -p wyrd-capacity -p wyrd-dev-fixtures --all-targets -- -D warnings` | clean |
+| `cargo fmt --all --check`, `git diff --check` | clean |

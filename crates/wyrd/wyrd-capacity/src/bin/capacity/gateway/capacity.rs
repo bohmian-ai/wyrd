@@ -529,7 +529,8 @@ impl Observed {
                 scheduled: self.driven.scheduled,
                 sent: self.driven.sent,
                 completed: self.calls.len() as u64,
-                missed: self.driven.missed + self.driven.capped,
+                missed: self.driven.missed,
+                capped: Some(self.driven.capped),
                 lateness_p99_us: Percentiles::raw(&self.driven.lateness_us, 1.0).p99,
             }),
             ..Repetition::default()
@@ -738,6 +739,7 @@ impl Driver {
                 )
                 .await;
                 let sends = upstream.take(&marker);
+                let started = timed.sent.into();
                 arrived
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -748,6 +750,7 @@ impl Driver {
                         timed,
                         sends,
                     });
+                Some(started)
             }
         };
         let schedule = phases.schedule(rate);
@@ -755,6 +758,12 @@ impl Driver {
         let arrived = std::mem::take(&mut *arrived.lock().unwrap_or_else(PoisonError::into_inner));
         (driven, arrived)
     }
+}
+
+/// The marker prefix of `step`'s calls in `phase`, of only the letters,
+/// digits and dashes its upstream echoes into a buffered answer.
+fn label(step: &Step, phase: Phase) -> String {
+    format!("{}-{phase:?}", step.id).replace(['(', ')'], "")
 }
 
 /// Reads [`Backlog`] every [`SAMPLE_EVERY`] from `start` until `stop`.
@@ -899,7 +908,7 @@ impl Capacity {
         let timings = server.timings().await?;
         let (traffic, baseline) = Window::open(server).await?;
         let start = Instant::now() + LEAD;
-        let label = format!("{}-{phase:?}", step.id);
+        let label = label(step, phase);
         let driving = async {
             let driven = driver
                 .drive(
@@ -924,7 +933,7 @@ impl Capacity {
         let ((driven, backlog, boundaries), usage, stopped) =
             traffic.measure(server, end, work).await?;
         let (driven, calls) = driven;
-        let drain = settle(server).await?;
+        let drain = settle(server, end).await?;
         let last = server.metrics().await?;
         if phase == Phase::Warmup {
             return Ok(Repetition::default());
@@ -1062,16 +1071,44 @@ impl Workload for Capacity {
 mod tests {
     use std::time::Duration;
 
+    use secrecy::SecretString;
     use wyrd_benchmark::{Distribution, IntervalSeries};
     use wyrd_capacity::capacity::{Population, UNLABELLED, Usage};
-    use wyrd_capacity::experiment::Reading;
+    use wyrd_capacity::experiment::{Phase, Reading, Step};
+    use wyrd_capacity::gateway_upstream::PacedUpstream;
 
     use super::{
-        Arrived, Backlog, Driven, Observed, Ownership, Period, Phases, backlog_growth, contention,
-        misattributed, worst,
+        Arrived, Backlog, Driven, Observed, Ownership, PACING, Period, Phases, backlog_growth,
+        contention, label, misattributed, worst,
     };
     use crate::gateway::run::{BUFFERED, Drain, Integrity, STREAM_END, STREAM_HEAD, SUCCEEDED};
-    use crate::gateway::workload::{Outcome, Timed};
+    use crate::gateway::workload::{Caller, Outcome, Shape, Timed, call, http};
+
+    /// A contention call's marker comes back in its upstream's buffered and
+    /// streamed answers, so each is validated as that call's own.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the upstream cannot start or a call's answer is refused.
+    #[tokio::test]
+    async fn contention_markers_come_back_in_every_answer() {
+        wyrd_tls::install_crypto_provider().expect("install rustls crypto provider");
+        let upstream = PacedUpstream::start(PACING, 2).await.expect("upstream");
+        let key = SecretString::from("wyrd_sk_contention".to_owned());
+        let caller = Caller::at(http().expect("client"), &upstream.uri(), &key).expect("caller");
+        let step = Step::measured(crate::gateway::CONTENTION, serde_json::json!({}));
+        for (stream, expected) in [(false, PACING.buffered_bytes), (true, PACING.chunks)] {
+            let shape = Shape {
+                model: "bench-chat/gpt-4o".to_owned(),
+                stream,
+                request_bytes: 64,
+                expected,
+            };
+            let marker = format!("{}-{expected}", label(&step, Phase::Repetition(1)));
+            let timed = call(&caller, &shape, shape.body(&marker), Some(&marker)).await;
+            assert_eq!(timed.outcome, Outcome::Answered, "stream {stream}");
+        }
+    }
 
     /// Arrivals spread contention 70/10/10/10 with both modes per tenant.
     ///

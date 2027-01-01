@@ -348,6 +348,13 @@ fn overhead(mut base: Declaration, pace: Option<f64>) -> Declaration {
         Criterion::every("capture-lost", "capture_lost", &every, Op::Le, 0.0),
         Criterion::every("capture-shed", "capture_shed", &every, Op::Le, 0.0),
         Criterion::every("drained", "undrained", &every, Op::Le, 0.0),
+        Criterion::every(
+            "drained-in-time",
+            "drain_s",
+            &every,
+            Op::Le,
+            run::DRAIN_LIMIT.as_secs_f64(),
+        ),
     ];
     base.steps = steps;
     base
@@ -447,7 +454,7 @@ fn overhead_metrics() -> Vec<Metric> {
         Metric::raw(
             "drain_s",
             "s",
-            "server: arrivals stopped until no gateway call is active and every outbox is empty",
+            "the window's admission stop until its calls in flight ended, no gateway call is active and every outbox is empty",
         ),
         Metric::raw(
             "undrained",
@@ -981,7 +988,7 @@ const LOSS_MARKERS: [&str; 3] = ["was lost", "items unwritten", "write task fail
 /// at the drain limit, an outbox item lost other than shed, an unclean
 /// exit, or a log that is unreadable or reports a lost item.
 pub async fn shutdown(server: LocalServer, log: &Path) -> Result<()> {
-    let drain = run::settle(&server).await?;
+    let drain = run::settle(&server, std::time::Instant::now()).await?;
     let metrics = server.metrics().await?;
     let lost = metrics.sum("outbox_events_lost_total", &[])
         - metrics.sum("outbox_events_lost_total", &["reason=\"shed\""]);
@@ -989,10 +996,10 @@ pub async fn shutdown(server: LocalServer, log: &Path) -> Result<()> {
         std::fs::create_dir_all(directory)?;
     }
     let mut problems = Vec::new();
-    if drain.remaining > 0.0 {
+    if !drain.settled() {
         problems.push(format!(
-            "{} active calls or pending outbox items before stop",
-            drain.remaining
+            "{} active calls or pending outbox items after {:.1}s, before stop",
+            drain.remaining, drain.seconds
         ));
     }
     if lost != 0.0 {
@@ -1123,7 +1130,13 @@ mod tests {
                 "streamed-1kib-capture-metadata.c64"
             ]
         );
-        for id in ["no-errors", "capture-lost", "capture-shed", "drained"] {
+        for id in [
+            "no-errors",
+            "capture-lost",
+            "capture-shed",
+            "drained",
+            "drained-in-time",
+        ] {
             let criterion = declared
                 .criteria
                 .iter()

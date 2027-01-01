@@ -208,7 +208,7 @@ latencies in their own columns:
 | Server CPU per unit | Server process CPU milliseconds (user and system, background work included) per verification, request, query or page, or per 1,000 rows for writes, with three decimals |
 | Server overhead p99, Client round trip p99 | Verification only, in place of Headline latency: each as its bucket interval with the pooled sample count. A `queued-` case shows `n/a: queued` and its submission-to-commit p99 |
 | Added overhead p99, Final frame overhead p99 | Gateway only, in place of Headline latency: the server's time less the call's provider waits, until the answer or a stream's first bytes, and until a stream's last frame, are handed off. A buffered case shows `n/a: buffered` for the second |
-| Peak backlog, Longest drain | Gateway only: the most records waiting for the background writer at any one-second sample of the three windows, and the longest any window took to finish its calls and that backlog |
+| Peak backlog, Longest drain | Gateway only: the most records waiting for the background writer at any one-second sample of the three windows, and the longest any window took, from when it stopped starting calls, to finish those in flight and that backlog; over 60 s is INVALID |
 | Headline latency | Bifrost writes durable ACK p99; Bifrost reads server query p99 (p95 for `full-scan-c1`) or UI client page p99; labelled, as its bucket interval with the pooled sample count |
 | Cold request | Bifrost reads only: the client milliseconds of the `production` case's one cold request; `n/a: forced tier` otherwise |
 | Layout before → after | Bifrost reads only: memtable MiB, staged runs and MiB, published objects, MiB and largest object, before the cold request and after the last window; `?` where a reading is unavailable, such as the largest object before anything is published; `n/a: forced tier` otherwise |
@@ -543,9 +543,9 @@ What each engine covers:
     needs 1,000 server timings behind its added overhead p99, and a stream
     another 1,000 behind its final frame's, or the case is INVALID.
   - Each call carries its own marker in its request and its answer, whose
-    sizes never change. The client checks the answer it got, and after the
-    last drain the driver reads back what Wyrd recorded, in bounded batches
-    by request id, outside measured time: one record per answered call,
+    sizes never change. The client checks the exact content it got and, for
+    a stream, the order of its events. After the last drain the driver
+    reads back what Wyrd recorded, in bounded batches by request id, outside measured time: one record per answered call,
     holding exactly that call's request and answer under payload capture
     and neither under metadata capture. A missing, extra or swapped body
     makes the case INVALID. The case record keeps the expected and matched
@@ -574,7 +574,7 @@ Flags:
 | `--soak` | `benchmark:l1:gateway` | Runs the full case clock instead of the fast one (see [The case clock](#the-case-clock)). |
 | `--steps a,b` | `bench:l2:*` | Runs a declared subset; the record lists every omitted step and never claims full coverage. |
 | `--smoke` | `bench:l2:*` | Runs the plan at smoke scale; the L1 smoke is `test:benchmark:l1`. |
-| `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, and one missed or capped arrival, or a start-lateness p99 over 5 ms, makes the case INVALID. It is a matched-load diagnostic: the record names the rate in its `workload` control, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
+| `--pace <requests/s>` | `benchmark:l1:gateway` | Offers every window open loop at that rate, at most one open call per step client, and one missed or capped arrival, or a start-lateness p99 over 5 ms, makes the case INVALID. Lateness runs from the scheduled arrival to the start of its request. It is a matched-load diagnostic: the record names the rate in its `workload` control, keeps each window's missed and capped counts and its lateness histogram, adds post-drain resident and governed memory by owner to each repetition's observations, and stays under `target/benchmarks/`. |
 
 The Bifrost experiments' server inherits `WYRD_SCRIBE_SHARD_COUNT` from the
 command's environment (default 1 shard). A set value is named in the record's

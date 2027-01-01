@@ -365,6 +365,7 @@ mod tests {
                 sent: 10_000,
                 completed: 10_000,
                 missed: 0,
+                capped: None,
                 lateness_p99_us: Some(100.0),
             }),
             ..Repetition::default()

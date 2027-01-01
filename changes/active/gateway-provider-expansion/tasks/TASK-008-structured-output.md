@@ -250,6 +250,48 @@ Responses item lifecycle. No prompt-based schema enforcement or new IO.
      a detail count, such as `cached_tokens`, has unknown usage. Gemini
      Decisions' own `total_tokens` is still not compared with its parts.
 
+9. Remediation Round 4. Tested code revision
+   `24d449dd920ebad45f3b80a54f623f711a10d32e`, with `origin/main` `25287f079e` (TASK-003) merged
+   without conflicts. The later commit changes this file only. Where it differs
+   from earlier items, this record applies.
+   - **Decisions.** `GoogleDecisionsUsage::total_tokens` now keeps whether Google
+     sent it, and `TokenCounts` judges it. An omitted total is accepted; `null`,
+     zero or any other total than input plus output leaves usage unknown. This
+     closes the limit item 8 records.
+     `decisions_totals_must_account_for_every_part` covers it.
+   - **Streams.** Each Google or OpenAI usage report replaces the one before, so
+     no malformed count or other spelling survives into a later valid report.
+     Only Anthropic, which splits usage over `message_start` and
+     `message_delta`, overlays reports.
+     `a_later_usage_report_replaces_earlier_ones` covers recovery in both
+     spellings, `each_protocol_reports_usage_its_own_way` covers OpenAI and
+     Anthropic, and `merged_usage_keeps_only_counts` was adapted.
+   - **Rustdoc.** `JevClient::send_raw_text` documents cancellation, what Jev may
+     already have received or billed, retries and the runtime it needs.
+   - **Commands, all exit 0.** `dev:test` on `wyrd-gateway` (144 passed),
+     `wyrd-spec` (851 passed), `wyrd-skald-providers` (70 passed) and
+     `wyrd-skald-spec` (132 passed). `mise run test:ingress:journey`, which also
+     rebuilt the Python extension because `wyrd-skald-spec` is linked into it.
+     Under repository Postgres: `wyrd-server-gateway --lib` (118 passed),
+     `test:gateway:native:inner` (34 passed, 2 skipped), the Rust SDK
+     `gateway_decisions` journeys (7 passed), and the Python gateway, Decisions
+     and gateway admin files (103 passed). Clippy `--all-features --all-targets
+     -- -D warnings` on `wyrd-skald-spec`, `wyrd-skald-providers`, `wyrd-spec`,
+     `wyrd-gateway` and `wyrd-server-gateway`; `lint:workspace:governance` at
+     base `25287f079e`, `fmt:check`, `codegen:check`, `check:deps`, `py:lints`,
+     `py:typecheck`, `docs:check`; `git diff --check origin/main HEAD`.
+   - **Earlier failed runs.** The first ingress run stopped because the merge made
+     the local UI bundle stale, so four gateway admin tests then failed against
+     the old extension. A Postgres run started in parallel failed to connect
+     because its port answered with HTTP. After `mise run ui:build:spa`, and run
+     one after another, all passed on the same revision.
+   - **Falsification.** Ignoring the Decisions total, accepting its `null`,
+     overlaying every protocol's reports, replacing every protocol's reports and
+     keeping counts past an Anthropic report without any each failed a matching
+     unit test.
+   - **Limits.** The supplier is the local mock. A Google or OpenAI stream that
+     spread its counts over several reports would be read from the last alone.
+
 ## Verification
 
 Run dev:test on wyrd-skald-spec and wyrd-gateway for schema, usage

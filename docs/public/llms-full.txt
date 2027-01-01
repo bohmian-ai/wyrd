@@ -6430,7 +6430,14 @@ You can upgrade directly to the new release; you do not need to install an inter
 7. With traffic still closed, connect to a replica directly and check that administration works: list the gateway deployments, then save one of them again unchanged.
 8. Restore traffic, and add configuration for new providers only now.
 
-To go back to the old release, first delete every deployment and credential that uses a provider the old release does not know, then repeat these steps with the old binary, skipping `migrate`. If the new release changed the database schema, restore the backup from step 1 instead.
+### Go back to the old release
+
+If the new release changed the database schema, stop every replica and restore the backup from step 1 instead. Otherwise:
+
+1. Close traffic and wait until no connection to a replica is open, as in step 2 above. Remove nothing before this: a call still running may be using the configuration.
+2. With traffic still closed and the new release still running, connect to a replica directly. In each tenant, delete every deployment that uses a provider the old release does not know, then every credential for such a provider, including unused ones.
+3. Stop every replica and check that none is left, as in steps 3 and 4 above.
+4. Start the old release on every replica, check that administration works, then restore traffic.
 
 ## Next
 

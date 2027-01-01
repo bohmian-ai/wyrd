@@ -64,6 +64,18 @@ async fn bind(journey: &Journey, supplier: Supplier, models: &[&str], secret: &s
     journey.settled(heard + 1).await;
 }
 
+/// Replaces the stored key of `supplier` with `secret` and waits until the
+/// running server has reloaded it.
+///
+/// # Panics
+/// Panics when the write is refused or never takes effect.
+async fn rotate(journey: &Journey, supplier: Supplier, secret: &str) {
+    let heard = journey.invalidations();
+    let route = format!("provider-credentials/{}-key", supplier.0);
+    journey.put(&route, key(supplier.0, secret)).await;
+    journey.settled(heard + 1).await;
+}
+
 /// Path, bearer and model of every supplier request after the first `earlier`.
 ///
 /// # Panics
@@ -262,8 +274,8 @@ async fn assert_second_tenant_apart(journey: &Journey) {
 
 /// A tenant binds Mistral, then Meta, beside its own providers. Each step
 /// leaves every other offer as it was, and discovery, grants, model lists,
-/// keys, a restart, a rotation and a revocation of one supplier never reach the
-/// other, the tenant's `OpenAI` model or another tenant.
+/// keys, a restart, and each supplier's own rotation and revocation never reach
+/// the other, the tenant's `OpenAI` model or another tenant.
 ///
 /// # Panics
 /// Panics when an identity crosses over, another offer changes, or a replaced or
@@ -304,20 +316,20 @@ async fn mistral_and_meta_stay_apart() {
     let journey = journey.restart().await;
     assert_apart(&journey, first).await;
 
-    let heard = journey.invalidations();
-    journey
-        .put(
-            "provider-credentials/mistral-key",
-            key(MISTRAL.0, "sk-mistral-second"),
-        )
-        .await;
-    journey.settled(heard + 1).await;
-    let rotated = (MISTRAL, Some("sk-mistral-second"));
-    assert_apart(&journey, [rotated, first[1]]).await;
+    let second = [
+        (MISTRAL, Some("sk-mistral-second")),
+        (META, Some("sk-meta-second")),
+    ];
+    rotate(&journey, MISTRAL, "sk-mistral-second").await;
+    assert_apart(&journey, [second[0], first[1]]).await;
+    rotate(&journey, META, "sk-meta-second").await;
+    assert_apart(&journey, second).await;
+    let journey = journey.restart().await;
+    assert_apart(&journey, second).await;
     assert_second_tenant_apart(&journey).await;
 
     for (revoked, left) in [
-        ("meta", [rotated, (META, None)]),
+        ("meta", [second[0], (META, None)]),
         ("mistral", [(MISTRAL, None), (META, None)]),
     ] {
         let heard = journey.invalidations();
@@ -350,10 +362,25 @@ async fn answer(journey: &Journey) {
         .await;
 }
 
+/// Records the tenant's own price of `dollars` per million input and output
+/// tokens for `supplier`'s qualified model.
+///
+/// # Panics
+/// Panics when the write is refused.
+async fn negotiate(journey: &Journey, (deployment, model): Supplier, dollars: &str) {
+    let rate =
+        |dimension: &str| json!({"dimension": dimension, "unit": "1m_tokens", "price": dollars});
+    let price = json!({"model": {"deployment": deployment, "model": model},
+        "currency": "USD", "effective_at": "2020-01-01T00:00:00Z",
+        "rates": [rate("input_tokens"), rate("output_tokens")]});
+    let (status, text) = administer(journey, Method::POST, "model-prices", Some(&price)).await;
+    assert!(status.is_success(), "{text}");
+}
+
 /// Each supplier's calls cost what its own catalog entry says, though Google
 /// lists Meta's model at another price, and a Mistral identifier no entry names
-/// has no cost. A price the tenant records for one model wins for that model
-/// alone.
+/// has no cost. A price the tenant records for either model wins for that model
+/// and leaves the other's as it was.
 ///
 /// # Panics
 /// Panics when a recorded cost differs or a refused call reaches a supplier.
@@ -385,15 +412,11 @@ async fn mistral_and_meta_calls_cost_their_own_price() {
         answered(&journey, route, model).await;
     }
 
-    let rate = |dimension: &str| json!({"dimension": dimension, "unit": "1m_tokens", "price": "2"});
-    let negotiated = json!({"model": {"deployment": MISTRAL.0, "model": MISTRAL.1},
-        "currency": "USD", "effective_at": "2020-01-01T00:00:00Z",
-        "rates": [rate("input_tokens"), rate("output_tokens")]});
-    let (status, text) =
-        administer(&journey, Method::POST, "model-prices", Some(&negotiated)).await;
-    assert!(status.is_success(), "{text}");
-    for model in [address(MISTRAL), address(META)] {
-        answered(&journey, route, &model).await;
+    for (supplier, dollars) in [(MISTRAL, "2"), (META, "3")] {
+        negotiate(&journey, supplier, dollars).await;
+        for model in [address(MISTRAL), address(META)] {
+            answered(&journey, route, &model).await;
+        }
     }
 
     let mut policy = read(&journey, "governance-policy").await;
@@ -408,7 +431,7 @@ async fn mistral_and_meta_calls_cost_their_own_price() {
     let inspector = api_key(&journey.server, "chat-inspector", &["admin"]).await;
     journey.drain_calls().await;
     let sql = "SELECT cost FROM bifrost.gateway.calls WHERE NOT refused ORDER BY started_at";
-    let rows = journey.captured_json(&inspector, sql, 5).await;
+    let rows = journey.captured_json(&inspector, sql, 7).await;
     let costs: Vec<Option<f64>> = rows
         .iter()
         .map(|row| {
@@ -417,8 +440,16 @@ async fn mistral_and_meta_calls_cost_their_own_price() {
         })
         .collect();
     // 600 x 5 + 400 x 1 per million, and 100 output at 15 for Mistral and 25
-    // for Meta; then 1100 at the negotiated 2.
-    let expected = [Some(0.0049), Some(0.0059), None, Some(0.0022), Some(0.0059)];
+    // for Meta; then 1100 at the negotiated 2 for Mistral, and next 3 for Meta.
+    let expected = [
+        Some(0.0049),
+        Some(0.0059),
+        None,
+        Some(0.0022),
+        Some(0.0059),
+        Some(0.0022),
+        Some(0.0033),
+    ];
     assert_eq!(costs, expected, "{rows:?}");
 }
 

@@ -277,8 +277,10 @@ fn text_parts(
 /// Checks that every tool is a function the caller runs without strict
 /// arguments, and that the choice among them is a mode or one function.
 ///
-/// Responses functions are strict unless the caller turns that off, so an
-/// absent `strict` asks for a guarantee Anthropic does not give here.
+/// Without `strict`, `OpenAI` attempts strict mode and may fall back to ordinary
+/// arguments. Anthropic has strict tools too, but only functions that turn
+/// strict mode off were verified through this translation, so the caller must
+/// say so rather than lose a guarantee it may expect.
 ///
 /// # Errors
 ///
@@ -298,7 +300,7 @@ fn check_tools(
         if function.strict != Some(false) {
             return Err(UnsupportedRequest::new(
                 format!("tools[{index}].strict"),
-                "must be false: the anthropic adapter does not enforce strict arguments",
+                "must be false: strict functions are not verified on the anthropic adapter",
             ));
         }
     }

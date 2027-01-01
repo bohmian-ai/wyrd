@@ -82,8 +82,8 @@ Apply shared file and Clippy caps, open baseline and evidence rules.
 ## Execution record
 
 Base and pinned reader: `25287f079e5e89c937bc017d795c652301a009ee`. Final code
-commit: `c2373c7a3742beb54e924b7b10ca82836962d8e0`; later commits change this file
-only.
+commit: `787b1de63add564f2086cb77620c4b9d6cda5191`, which includes `main` at
+`cabaf3dcb9`; later commits change this file only.
 
 - **Design.** `deepseek` leaves the `wyrd-spec` list of read-only identities and
   gains a provider binding. Grok, Mistral and Meta stay on that list. Chat and
@@ -95,28 +95,42 @@ only.
   apply. `built_in_deployment_is_put_without_a_document` covers redaction, a
   missing key and an invalid deployment leaving state unchanged, and rotation.
   Repeating the command writes only the credential. It refuses a differing
-  deployment and points at `--file`, so stored access is never overwritten. The
+  deployment and points at `--file`, so stored access is never overwritten.
+  `test_installed_cli_gateway_setup` runs the same setup, redacted readback and
+  refusals with the installed `wyrd` binary beside an already configured tenant. The
   command needs `gateway:read`. Of two concurrent first creations, the last
   committed wins.
 - **Item 2.** `built_in_and_custom_deepseek_stay_apart` covers both identities,
   crossed pairs, colon IDs, rotation, reload, revocation and a second tenant. It
   found that non-bearer authentication was accepted at write;
-  `ProviderDeployment::validate` now refuses it.
+  `ProviderDeployment::validate` now refuses it. The custom model carries a
+  negotiated price, a budget pinned to an older catalog revision than the one in
+  force, and a caller holding only an invoke grant. Its price, pin, payer and grant
+  are equal before the bind, after it and after a reload, and only its own calls
+  draw on its budget.
 - **Item 3.** `test_gateway_openai_client.py` finishes buffered and streamed tool
   turns on both routes with stock `openai`, and covers the exact paths, `store`,
-  failed terminals, refusals without dispatch and native errors. A unit test
+  failed terminals, refusals without dispatch and native errors. The receiver sees
+  the caller's `max_completion_tokens` and `max_output_tokens` unchanged, buffered
+  and streamed. A unit test
   beside the binding pins the production HTTPS destinations.
 - **Item 4.** `deepseek_usage_is_costed_once_from_the_price_in_force` refreshes the
   catalog and checks changed analytics against pinned enforcement, tenant price
   precedence, and rejecting and report-only unknown prices.
   `deepseek_on_a_tenants_own_key_is_never_debited` covers zero credit. Usage owner
-  tests cover missing, contradictory, malformed and overflowing counts.
-- **Item 5.** `mise run test:gateway:cutover 25287f079e c2373c7a37 --enabled deepseek`
+  tests cover missing, contradictory, malformed and overflowing counts. Chat and
+  Responses each decode only their own schema. The Chat decoder also reads
+  DeepSeek's `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`: a cached
+  count from either place is recorded, and counts that are malformed, exceed the
+  prompt, differ or do not add up to it leave usage unknown.
+  `test_deepseek_cache_counts_that_disagree_keep_their_reservation` shows such
+  calls keep their full reservation, buffered and streamed.
+- **Item 5.** `mise run test:gateway:cutover 25287f079e 787b1de63a --enabled deepseek`
   passed. The writer stored and served DeepSeek; the reader then ran alone, read
   the stored rows and offered no new model; the writer returned to remove them;
   and the reader served its restored traffic. Record:
-  `target/cutover/record-25287f079e-c2373c7a37-deepseek-passed.json`, SHA-256
-  `044c041f1dea7254e0c2312729f6b243a0b2419a1712ded199447df70f673680`.
+  `target/cutover/record-25287f079e-787b1de63a-deepseek-passed.json`, SHA-256
+  `4df53a15fcb02dc4695a4c050e3e0ea8a04f11e7e7192648530a8eb9b937d4d5`.
 - **Price limitation.** The live reference catalog prices `deepseek-flash` by time
   of day, which Wyrd does not represent, so the model is unpriced until an
   administrator records a price. The guide says so. Price tests use a local
@@ -133,23 +147,28 @@ test moved its mock setup to a helper.
 
 ### Checks
 
+On the final code commit:
+
 | Check | Result |
 |---|---|
-| Library and binary tests of `wyrd-spec`, `wyrd-gateway`, `wyrd-skald-providers`, `wyrd-server-gateway`, `wyrd-testing`, `wyrd-cli`, with PG | 1,293 passed; see baseline |
+| Library tests of `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, with PG | 1,138 passed |
+| Rust journeys `deepseek::` and `identities::` | 4 passed |
 | CLI `gateway_server_journey` | 4 passed |
-| Rust gateway, Vault, MCP, Rust SDK journeys | 37, 2, 1, 55 passed |
-| Python and TypeScript gateway journeys | 149, 61 passed |
-| `test:local-dev:journey` | passed |
-| `test:principals:integration` | passed |
-| `check` (format, governance, workspace-hack, workspace Clippy) | passed |
-| `check:deps`, `codegen:check`, `py:lints`, `py:typecheck`, `docs:check` | passed |
+| `test_gateway_openai_client.py`, `test_gateway_admin.py` | 87 passed |
+| `test_installed_cli_gateway_setup`, with rebuilt binaries | passed |
+| `test:gateway:cutover` | passed |
+| Clippy `-D warnings`, all features and targets, of `wyrd-cli`, `wyrd-spec`, `wyrd-gateway`, `wyrd-server-gateway`, `wyrd-testing`, `wyrd-skald-providers` | passed |
+| `fmt:check`, `lint:workspace:governance` (base `cabaf3dcb9`), `codegen:check`, `docs:check`, `py:lints`, `py:typecheck` | passed |
 | `git diff --check origin/main HEAD` | clean |
 
-The parts of `test:gateway:journey` ran separately, each on its own Postgres.
-The Vault, MCP, SDK, local setup and principals lanes, the Rust gateway lane and
-the workspace Clippy pass ran on `ad7745b0c3`. The final commit changes only two
-CLI option names, their guide text and one doc comment, so those results are
-reused. Everything else ran on the final commit or on content it does not change.
+The 87 Python tests ran one commit earlier, on `72883fb8e3`. The final commit
+changes one expected message in `test_local_development.py`, which they do not
+import, so the result is reused.
+
+Before `main` was merged, `c2373c7a37` or its parent also passed the full
+`test:gateway:journey` parts (Rust 37, Vault 2, MCP 1, Rust SDK 55, Python 149,
+TypeScript 61), `test:local-dev:journey`, `test:principals:integration`, `check`
+and `check:deps`. Those wider lanes were not repeated on the merged code.
 
 ### Baseline
 

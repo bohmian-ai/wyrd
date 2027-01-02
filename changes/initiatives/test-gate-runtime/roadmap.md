@@ -4,7 +4,7 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** **[CI selection](../../completed/2026/ci-selection.md) closed on December 26, 2026 under an explicit maintainer deferral for live hosted-runner qualification.** [Commands and compilation](#3-commands-and-compilation) is next.
+**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** **[CI selection](../../completed/2026/ci-selection.md) closed on December 26, 2026 under an explicit maintainer deferral for live hosted-runner qualification.** [Stage 3 revision 2](../../active/ci-compilation/spec.md) awaits approval. The [six tasks](../../active/ci-compilation/tasks/README.md) are proposed.
 
 ## How to use this roadmap
 
@@ -58,12 +58,14 @@ The [completion record](../../completed/2026/ci-selection.md) holds the full rec
 
 | Outcome | Work and dependency | Scope |
 |---|---|---|
-| Focused local commands | Document the [existing development commands](design.md#local-commands-and-shared-preparation) and owning lanes by change class. Remove redundant warm-up work after checking callers. Preserve standalone behavior. | REQ-13 and initiative |
+| Focused local commands | Inspect and run the CI selection locally, showing outstanding hosted checks. Document the [existing development commands](design.md#local-commands-and-shared-preparation) and owning lanes by change class. Remove redundant warm-up work after checking callers. Preserve standalone behavior. | REQ-13 and initiative |
 | Shared preparation | Resolve compatible prerequisites once per checkout across selected lanes. Start with SPA and Chromium preparation for identity and board. Verify both suites independently and together. | REQ-13, REQ-16 |
-| Smaller scoped builds | [Route a registry test to its owner](compiled-builds.md#one-test-file-in-a-pr). Carry the same selection through Clippy and execution. Keep shared fixture and environment consumers. | REQ-16 |
+| Smaller scoped builds | [Route a registry test to its owner](compiled-builds.md#one-test-file-in-a-pr). Cover every scoped Rust route. Carry affected production and test targets through compilation, Clippy and execution. Include transitive consumers, shared fixtures and required environments. | REQ-12, REQ-16 and initiative |
 | Compatible build reuse | Prepare each checkout once. Serialize writes and Cargo on shared targets. Keep embedded and unembedded binaries distinct. Execute required journeys on cache hits. | REQ-13 |
-| Smaller library builds | [Isolate one semver target](compiled-builds.md#one-library-on-a-developers-machine) while preserving server feature reuse and generated workspace consistency. | REQ-13 |
+| Smaller library builds | Audit every workspace crate and isolate all qualifying members [starting with semver](compiled-builds.md#one-library-on-a-developers-machine) while preserving server feature reuse and generated workspace consistency. Review remaining dependency, compilation and linking costs using Cargo. | REQ-13 |
 | Less repeated work | Evaluate [compiler caching](compiled-builds.md#compiler-cache-across-runs) and [archive reuse](compiled-builds.md#one-linked-binary-in-a-workflow) separately if measurements justify them. Prove relocation before adopting archives. | REQ-13, REQ-14 |
+
+Close Stage 3 with successful scoped test and production PRs, local selection parity and [evidence of reduced work](../../active/ci-compilation/design/notes.md#acceptance-evidence). Stage 4 owns full-run qualification.
 
 ## 4. Execution
 

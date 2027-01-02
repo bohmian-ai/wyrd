@@ -49,7 +49,7 @@ At `4ea2786ea`, passing just [pg_analytics.rs](../../../crates/wyrd/wyrd-testing
 
 **First useful path.** Prove from module membership, fixtures, build inputs and consumers that the edit is confined to the registry target. Have the existing selector carry that target, feature set and environment to both Clippy and nextest. Use the existing [journey owner](../../../mise.toml#L103) for repository Postgres, migrations and required server preparation. The initial conservative unit is the complete ordinary `server_registry` target. Keep the SDK, image and other Rust test binaries out unless they consume a changed input. Do not infer an exemption from a `tests/` prefix.
 
-Keep format, workspace governance, Hakari and dependency checks. Apply the maintainer's narrower Clippy decision only to proven test-only PRs. Keep existing broader checks for production edits and full or uncertain selections. Combine both sides of renames and all consumers of shared helpers. Explicit image, browser and emulator inputs retain their environments. The [existing routing examples](research/monorepo.md#routing-after-the-crate-split) give the contrasting cases.
+Keep format, workspace governance, Hakari and dependency checks. Apply focused compilation and Clippy to both production and test edits with proven consumer and feature coverage. Retain workspace checks for full and uncertain selections. Combine both sides of renames and all consumers of shared helpers. Explicit image, browser and emulator inputs retain their environments. The [existing routing examples](research/monorepo.md#routing-after-the-crate-split) give the contrasting cases.
 
 ### Carry one selection through both tools
 
@@ -80,13 +80,13 @@ The existing [dev:test](../../../mise.toml#L90) already selects one package and 
 | bifrost-execution | 609 | 682 | 73 |
 | wyrd-testing | 931 | 931 | 0 |
 
-Cargo metadata lists 71 workspace packages. Of those, 65 directly use `workspace-hack` as a dev dependency. For 13 it is the only one. [Semver](../../../crates/shared/wyrd-semver/Cargo.toml#L26) is one such case. The added graph includes Arrow and DataFusion. Conversely, [earlier server build evidence](../../active/platform-console/design/rust-build-cycle-evidence.md#L70) found one library hash per Bifrost crate across the tested targets. Global removal risks losing that reuse.
+The earlier inventory listed 71 workspace packages. Of those, 65 directly used `workspace-hack` as a dev dependency. For 13 it was the only one. [Semver](../../../crates/shared/wyrd-semver/Cargo.toml#L26) is one such case. The added graph includes Arrow and DataFusion. Conversely, [earlier server build evidence](../../active/platform-console/design/rust-build-cycle-evidence.md#L70) found one library hash per Bifrost crate across the tested targets. Global removal risks losing that reuse.
 
-**First exclusion.** Add only `wyrd-semver` to `[final-excludes].workspace-members` in [Hakari configuration](../../../.config/hakari.toml). [Hakari distinguishes two exclusions](https://docs.rs/cargo-hakari/latest/cargo_hakari/config/index.html). A final exclusion removes the member's dependency on the generated crate while still considering its dependencies during analysis. A traversal exclusion also changes what Hakari traverses. Leave the SDK traversal exclusions and SQL rules alone.
+**First checkpoint.** Preserve the existing exclusions and start with `wyrd-semver` to `[final-excludes].workspace-members` in [Hakari configuration](../../../.config/hakari.toml). [Hakari distinguishes two exclusions](https://docs.rs/cargo-hakari/latest/cargo_hakari/config/index.html). A final exclusion removes the member's dependency on the generated crate while still considering its dependencies during analysis. A traversal exclusion also changes what Hakari traverses. Leave the SDK traversal exclusions and SQL rules alone.
 
 ```toml
 [final-excludes]
-workspace-members = ["wyrd-semver"]
+workspace-members = ["vala-verify-eval", "vala-verify-history", "wyrd-semver"]
 ```
 
 During implementation use the pinned generator and dependency manager, review the generated diff and refresh Cargo's lock through Cargo if necessary. Keep the config, member edge, generated output and any necessary lock update together.
@@ -100,7 +100,7 @@ mise exec -- cargo tree --locked -p wyrd-semver -e normal,build,dev
 mise run dev:test -- wyrd-semver 'all()'
 ```
 
-Compare the same case IDs and actual compiler outputs for a focused library run, a repeated edit and the compatible family and server builds. Arrow and DataFusion should disappear from the focused semver test graph. Do not use 26 as a fixed target. Check for new duplicate heavy library hashes or feature variants on the full path. If the tradeoff loses, restore the single edge through Hakari. Consider another package only after review. A production change to this shared library still needs downstream testing.
+Compare the same case IDs and actual compiler outputs for a focused library run, a repeated edit and the compatible family and server builds. Arrow and DataFusion should disappear from the focused semver test graph. Do not use 26 as a fixed target. Check for new duplicate heavy library hashes or feature variants on the full path. Repeat the analysis for every workspace member and apply all qualifying exclusions under the [workspace decision](../../active/ci-compilation/design/notes.md#4-reduce-dependency-cost-before-adding-infrastructure). Check the combined feature graph. Retain beneficial unification and document the evidence. A production change to this shared library still needs downstream testing.
 
 ## When to share outputs across workers
 
@@ -188,7 +188,7 @@ Keep each lane's nextest groups, qualification exclusion, Postgres setup and tea
 
 ## Build system decision
 
-**Recommendation — retain Cargo and nextest.** The existing [change detector](../../../.github/scripts/detect-changes.sh) and [consumer traversal](../../../.github/scripts/select-ci.py#L318) already solve the package-level part of affected selection. [cargo-rail](https://github.com/loadingalias/cargo-rail) would need to replace that responsibility and preserve non-Cargo consumers to earn its cost. Adding another detector in parallel risks conflicting selections. The Rust SDK already groups its integration tests, and the server split lets CI choose a narrower executable. Avoid merging those targets into one always-linked binary.
+**Decision.** Retain Cargo, nextest and mise. The existing [change detector](../../../.github/scripts/detect-changes.sh) and [consumer traversal](../../../.github/scripts/select-ci.py#L318) already solve the package-level part of affected selection. [cargo-rail](https://github.com/loadingalias/cargo-rail) would need to replace that responsibility and preserve non-Cargo consumers to earn its cost. Adding another detector in parallel risks conflicting selections. The Rust SDK already groups its integration tests, and the server split lets CI choose a narrower executable. Avoid merging those targets into one always-linked binary.
 
 | Alternative | What Wyrd gains | Cost to establish equivalent behavior |
 |---|---|---|
@@ -196,4 +196,4 @@ Keep each lane's nextest groups, qualification exclusion, Postgres setup and tea
 | Buck2 | [Native Rust test rules](https://buck2.build/docs/prelude/rules/rust/rust_test/) and [remote execution](https://buck2.build/docs/users/remote_execution/) | Maintain Buck targets and dependency translation. [Reindeer](https://github.com/facebookincubator/reindeer/blob/main/docs/MANUAL.md) documents package-specific build script handling. |
 | Pants | Orchestration for a mixed-language repository | The [upstream experimental Rust registration](https://github.com/pantsbuild/pants/blob/main/src/python/pants/backend/experimental/rust/register.py) covers toolchains, target discovery and formatting. It does not supply the Rust compile and test path this decision needs. |
 
-Revisit Bazel first if repeated compilation across compatible workers still determines the finish after narrowing targets and testing Cargo-native reuse. At that point compare one representative real server journey, including [embedded assets](../../../crates/wyrd/wyrd-server/build.rs#L458), with the same Cargo path. Require equivalent case discovery, isolation, failure reporting and clean builds. Compare wall time and runner-minutes with transfer and setup included. The workspace currently has seven first-party custom builds and three native binding library targets. A fast leaf binary alone cannot justify a migration.
+Stage 3 excludes a replacement build system. If repeated compilation still determines the last finish, record the measured cost and evaluate Cargo-native reuse against the [agreed acceptance evidence](../../active/ci-compilation/design/notes.md#acceptance-evidence).

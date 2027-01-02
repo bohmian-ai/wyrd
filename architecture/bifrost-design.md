@@ -1412,8 +1412,9 @@ the total. Calendar estimates use actual calendar duration. Hosted
 anniversary boundaries. A range of exactly
 one UTC calendar month with a pricing revision in effect at its start also
 carries `estimate`: the base fee, ingress overage above `included_bytes` at its
-`ByteRate`, and standalone storage-time overage in GiB-months of the full
+`ByteRate`, and standalone storage-time overage in GB-months of the full
 calendar month, each exact and rendered with 12 fractional digits, truncated.
+One GB-month is 1,000,000,000 bytes held for the entire month.
 An unpriced category charges zero; any priced category whose usage is
 incomplete (predates `accounting_start`, clipped by `retained_from`, or missing
 reconciled storage hours) is `null`, and so is the total. `usage_hourly` and

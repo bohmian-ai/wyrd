@@ -1501,8 +1501,9 @@ enterprise billing owns agreements, invoices and payments.
   has a `currency`, a monthly `base_fee`, an optional `bifrost_ingress`
   (`IngressPricing`: `included_bytes` plus an overage `ByteRate`, an exact
   `amount` per explicit `per_bytes` denominator) and an optional
-  `object_storage` (`StoragePricing`: `included_gib_month` and
-  `overage_per_gib_month`). Zero amounts are valid. An absent category has no
+  `object_storage` (`StoragePricing`: `included_gb_month` and
+  `overage_per_gb_month`). One GB is 1,000,000,000 bytes. Zero amounts are
+  valid. An absent category has no
   configured charge, and no pricing means no estimate. Included amounts never
   refuse work; only budgets do. For calendar estimates, one pricing revision applies to a whole UTC
   calendar month, and a change takes effect the next month without
